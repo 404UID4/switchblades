@@ -1,0 +1,92 @@
+namespace switchblade
+
+test "Import appends without rewriting comments, rejects duplicate triggers and skips unsupported fields" {
+    let items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Hello", keyword: ";hi", value: "A\tB\nC" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Different", keyword: ";HI", value: "Other" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Unknown", keyword: "", value: "{foo}", warning: "Unsupported field" },
+    ]
+    let before = "# Keep\r\n# existing text"
+    let plan = import_plan(items, true, before)
+    assert plan.ready == 1 && plan.skipped == 2 && plan.triggers == 1
+    assert plan.after.starts_with("$before\r\n")
+    assert SnippetStore.decode_tsv(plan.after).items[0].content == "A\tB\nC"
+    let repeated = import_plan(items, true, plan.after)
+    assert repeated.ready == 0 && repeated.after == plan.after
+}
+
+test "Quicklinks without a keyword get a previewed keyword and survive reload" {
+    let items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Reference", keyword: "", value: "https://example.org/{query}" },
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Bad", keyword: "bad", value: "file:///tmp" },
+    ]
+    let before = "# Tools\n"
+    let plan = import_plan(items, false, before)
+    assert plan.ready == 1 && plan.skipped == 1
+    assert plan.review.contains("example")
+    assert merge_quicklinks_tsv(plan.after).len() == merge_quicklinks_tsv(before).len() + 1
+    assert import_plan(items, false, plan.after).ready == 0
+    assert import_plan(items, true, before).after == before
+}
+
+test "Import and undo compare the exact destination, preserving intervening edits" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-import-${std.sys.Process.pid()}"
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let file = "quicklinks.tsv"
+            let original = "# Keep\n"
+            let after = "# Keep\nwiki\tWiki\thttps://example.org\tglobe\n"
+            assert save_config_if_unchanged(home, file, .None, original)
+            assert !save_config_if_unchanged(home, file, .None, after)
+            assert save_config_if_unchanged(home, file, .Some(original.clone()), after)
+            assert save_config_if_unchanged(home, file, .Some(after.clone()), original)
+            assert host_read_config_text(home, file) == original
+            assert !save_config_if_unchanged(home, file, .Some(after), "")
+            assert host_read_config_text(home, file) == original
+            let stat = std.sys.Fs.lstat(host_config_path(home, file))?
+            if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
+        }
+    }
+}
+
+test "Preview skips padded triggers and unknown format letters, preserves quoted text and named browsers" {
+    let trigger = "{\"name\":\"T\",\"text\":\"Thanks\",\"keyword\":\"ty \"}"
+    let date = mig_t_snip_json("Date", "{date format=\"yyyy-'W'ww\"}")
+    let time = mig_t_snip_json("Time", "{time format=\"h:mm a zzz\"}")
+    let ok = mig_t_snip_json("Valid", "{date format=\"yyyy 'year'\"}")
+    let sn = import_plan(import_items("[$trigger,$date,$time,$ok]").items, true, "")
+    assert sn.ready == 1 && sn.skipped == 3 && sn.triggers == 0
+    let link = "{\"name\":\"Docs\",\"link\":\"https://example.org/\",\"keyword\":\"docs2\",\"openWith\":\"Safari\"}"
+    let bad = mig_t_link_json("My folder", "~/Downloads")
+    let links = import_items("[$link,$bad]")
+    assert links.rejected == 1 && links.skips[0].contains("My folder") && links.skips[0].contains("HTTPS")
+    let plan = import_plan(links.items, false, "")
+    assert plan.ready == 1 && plan.review.contains("Open in Safari")
+    assert quicklink_parse_line(plan.after) is .Some(QuicklinkTsvRow { app: "Safari", .. })
+    assert import_items(bad).rejected == 1
+    let second = std.text.replace(std.text.replace(link, "docs2", "docs3"), "Safari", "Firefox")
+    assert import_plan(import_items("[$link,$second]").items, false, "").ready == 2
+    let malformed = import_items("{\"snippets\":[$trigger],\"quicklinks\":\"bad\"}")
+    assert malformed.rejected == 0 && malformed.items.len() == 0
+    let empty = import_items("{\"name\":\"My snippet\",\"text\":\"\"}")
+    assert empty.rejected == 1 && empty.skips[0].contains("My snippet")
+    let archive = import_items("ALFRED\n{\"alfredsnippet\":{\"name\":\"Greeting\",\"snippet\":\"Hi\",\"keyword\":\"ty\\t\"}}\n")
+    assert archive.rejected == 1 && archive.skips[0].contains("Greeting")
+}
+
+test "Review counts malformed siblings and keeps manual and named snippets out of global expansion" {
+    let valid = mig_t_link_json("Link", "https://example.org/?org={argument name=\"Team\"}&q={Query}")
+    let batch = import_items("[$valid,{}]")
+    assert batch.rejected == 1 && batch.items.len() == 1
+    let links = import_plan(batch.items, false, "")
+    assert links.ready == 1 && links.triggers == 0
+    assert links.after.contains("{query}") && tpl_has_args(links.after)
+    let disabled = "{\"alfredsnippet\":{\"name\":\"Hi\",\"snippet\":\"Hello\",\"keyword\":\";hi\",\"dontautoexpand\":true}}"
+    let named = "{\"alfredsnippet\":{\"name\":\"Name\",\"snippet\":\"Hello {argument name=\\\"Who\\\"}\",\"keyword\":\";name\"}}"
+    let other = import_items("ALFRED\n$disabled\n$named\n{}\n")
+    let plan = import_plan(other.items, true, "")
+    assert other.rejected == 1 && plan.ready == 2 && plan.triggers == 0
+    assert snippet_encode_expander_tsv(SnippetStore.decode_tsv(plan.after)).len() == 0
+}

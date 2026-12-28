@@ -1,0 +1,56 @@
+/// Snippet edits from the running launcher and offline commands share the editor's validation.
+namespace switchblade
+
+priv struct CtlSnippetMutation {
+    ok: bool = false
+    reply: str = ""
+    next: SnippetStore = SnippetStore.new()
+    select_id: Option<SnippetId> = Option<SnippetId>.None
+}
+
+priv fn ctl_mutate_snippets(
+    move store: SnippetStore,
+    op: ControlOp,
+    req: std.json.Value,
+    home: str,
+    persist: bool,
+) -> CtlSnippetMutation needs { Store, std.sys.Fs } {
+    let change = SnippetChange.Append
+    let (select_id, reply) = match op {
+        ControlOp.SnippetsAdd => {
+            let content = json_str(req, "content")
+            if std.text.trim(content).len() == 0 {
+                return CtlSnippetMutation { reply: ctl_err_json("content is required") }
+            }
+            let name = json_trimmed(req, "name")
+            let kw_in = json_trimmed(req, "keyword")
+            let kw = if kw_in.len() > 0 { kw_in } else { SnippetStore.fresh_keyword(store, content) }
+            let nm = if name.len() > 0 { name } else { snippet_preview_line(content) }
+            let ed = SnippetEditorState {
+                keyword: SnipEdField { text: kw },
+                name: SnipEdField { text: nm },
+                symbol: SnipEdField { text: json_str(req, "symbol") },
+                content: SnipEdField { text: content },
+            }
+            let id = match snippet_edit_verdict(store, ed) {
+                SnippetEditVerdict.Refused { note, .. } => return CtlSnippetMutation { reply: ctl_err_json(note) }
+                SnippetEditVerdict.Save { keyword, name, symbol, content } => SnippetStore.add(mut store, SnippetInput { keyword: keyword.clone(), name: name.clone(), symbol: symbol.clone(), content: content.clone() })
+            }
+            (Option<SnippetId>.Some(id), ctl_ok_saved_snippet(store, id))
+        }
+        ControlOp.SnippetsRemove => {
+            let kw = json_trimmed(req, "keyword")
+            if kw.len() == 0 { return CtlSnippetMutation { reply: ctl_err_json("keyword is required") } }
+            let id = ctl_find_snippet_by_kw(store, kw) ?? return CtlSnippetMutation { reply: ctl_err_json("snippet not found: $kw") }
+            let index = SnippetStore.index_of(store, id) ?? return CtlSnippetMutation { reply: ctl_err_json("snippet not found: $kw") }
+            change = SnippetChange.Remove { index }
+            let _ = SnippetStore.delete(mut store, id)
+            (Option<SnippetId>.None, ctl_ok_json("{\"removed\":${jstr(kw)}}"))
+        }
+        _ => return CtlSnippetMutation { reply: ctl_err_json("unsupported snippet mutation") }
+    }
+    if persist && !save_snippet_change(home, mut store, change) {
+        return CtlSnippetMutation { reply: ctl_err_json("failed to persist snippets") }
+    }
+    CtlSnippetMutation { ok: true, reply, next: store, select_id }
+}

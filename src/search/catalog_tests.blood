@@ -1,0 +1,103 @@
+/// Unit tests for CatalogIndex: bundle-ID deduplication, colliding-title disambiguation, and live running refresh.
+namespace switchblade
+
+test "catalog dedupes identical bundle IDs by running, icon, root prio, and mtime" {
+    let a = "/Users/alex/Applications/NotesOld.app\t/Users/alex/Applications/NotesOld.app\t/Users/alex/Applications\tcom.apple.Notes\tNotesOld\t\t\t1\t0\t0\t100"
+    let b = "/System/Applications/Notes.app\t/System/Applications/Notes.app\t/System/Applications\tcom.apple.Notes\tNotes\t\t\t2\t1\t1\t200"
+    let cat = CatalogIndex.parse_tsv("$a\n$b\n", "/Users/alex")
+    assert cat.apps.len() == 1
+    assert cat.apps[0].title == "Notes"
+    assert cat.apps[0].is_running
+}
+
+test "Finder keeps its system path over a newer Applications copy in either scan order" {
+    let path = "/System/Library/CoreServices/Finder.app"
+    let sys = "$path\t$path\t/System/Library/CoreServices\tcom.apple.finder\tFinder\t\t\t1\t1\t0\t100"
+    let other = "/Applications/Copy.app\t/Applications/Copy.app\t/Applications\tcom.apple.finder\tCopy\t\t\t3\t1\t1\t200"
+    for raw in ["$sys\n$other\n", "$other\n$sys\n"] {
+        let cat = CatalogIndex.parse_tsv(raw, "")
+        assert cat.apps.len() == 1 && cat.apps[0].path == path
+        assert cat.apps[0].title == "Finder" && cat.apps[0].has_icon
+        CatalogIndex.refresh_running(mut cat, "$path\tcom.apple.finder\n")
+        assert cat.apps[0].is_running && cat.apps[0].uri_key == "app:$path"
+    }
+}
+
+test "catalog disambiguates colliding app titles with distinct bundle IDs via dir_display" {
+    let a = "/System/Applications/Notes.app\t/System/Applications/Notes.app\t/System/Applications\tcom.apple.Notes\tNotes\t\t\t2\t1\t0\t100"
+    let b = "/Users/alex/Applications/Notes.app\t/Users/alex/Applications/Notes.app\t/Users/alex/Applications\tcom.custom.notes\tNotes\t\t\t1\t1\t1\t200"
+    let cat = CatalogIndex.parse_tsv("$a\n$b\n", "/Users/alex")
+    assert cat.apps.len() == 2
+    assert cat.apps[0].dir_display == "/System/Applications"
+    assert cat.apps[1].dir_display == "~/Applications"
+}
+
+
+test "catalog parses 11-column Linux .desktop rows and blanks vendor application dirs" {
+    let a = "/usr/share/applications/firefox.desktop\t/usr/share/applications/firefox.desktop\t/usr/share/applications\torg.mozilla.firefox\tFirefox\tWeb Browser\tbrowser web internet\t1\t1\t0\t300"
+    let b = "/usr/local/share/applications/tool.desktop\t/usr/local/share/applications/tool.desktop\t/usr/local/share/applications\ttool.desktop\tTool\tDeveloper Tool\tdev cli developer\t2\t0\t1\t301"
+    let cat = CatalogIndex.parse_tsv("$a\n$b\n", "/home/alex")
+    assert cat.apps.len() == 2
+    let firefox = cat.apps[0]
+    assert firefox.title == "Firefox"
+    assert firefox.path == "/usr/share/applications/firefox.desktop"
+    assert firefox.parent_dir == "/usr/share/applications"
+    assert firefox.dir_display == ""
+    assert firefox.bundle_id == "org.mozilla.firefox"
+    assert firefox.alts.len() == 1 && firefox.alts[0] == "Web Browser"
+    assert firefox.kws_lower.len() == 3
+    assert firefox.root_prio == 1
+    assert firefox.has_icon
+    assert !firefox.is_running
+    assert firefox.mtime_s == 300
+    let tool = cat.apps[1]
+    assert tool.dir_display == ""
+    assert tool.root_prio == 2
+    assert tool.is_running
+    assert tool.mtime_s == 301
+}
+
+test "catalog drops legacy 3-column Linux rows that lack the 11-column wire format" {
+    let legacy = "/usr/share/applications/x.desktop\tX\tx.desktop\n"
+    let cat = CatalogIndex.parse_tsv(legacy, "/home/alex")
+    assert cat.apps.len() == 0
+}
+
+test "catalog prefers the user XDG desktop file over a system copy of the same app" {
+    let user = "/home/alex/.local/share/applications/firefox.desktop\t/home/alex/.local/share/applications/firefox.desktop\t/home/alex/.local/share/applications\torg.mozilla.firefox\tFirefox\tWeb Browser\tbrowser web\t3\t1\t0\t300"
+    let system = "/usr/share/applications/firefox.desktop\t/usr/share/applications/firefox.desktop\t/usr/share/applications\torg.mozilla.firefox\tFirefox\tWeb Browser\tbrowser web\t1\t1\t0\t400"
+    let cat = CatalogIndex.parse_tsv("$user\n$system\n", "/home/alex")
+    assert cat.apps.len() == 1
+    assert cat.apps[0].path == "/home/alex/.local/share/applications/firefox.desktop"
+    assert cat.apps[0].dir_display == "~/.local/share/applications"
+}
+
+test "catalog disambiguates colliding Linux titles in a normally blank vendor dir" {
+    let a = "/usr/share/applications/notes-a.desktop\t/usr/share/applications/notes-a.desktop\t/usr/share/applications\tnotes.a\tNotes\t\tnotes\t1\t1\t0\t100"
+    let b = "/usr/share/applications/notes-b.desktop\t/usr/share/applications/notes-b.desktop\t/usr/share/applications\tnotes.b\tNotes\t\tnotes\t1\t1\t0\t101"
+    let cat = CatalogIndex.parse_tsv("$a\n$b\n", "/home/alex")
+    assert cat.apps.len() == 2
+    assert cat.apps[0].dir_display == "/usr/share/applications"
+    assert cat.apps[1].dir_display == "/usr/share/applications"
+}
+
+test "catalog keeps macOS application roots blank and user roots explicit" {
+    let mac = "/Applications/Safari.app\t/Applications/Safari.app\t/Applications\tcom.apple.Safari\tSafari\t\tbrowser\t3\t1\t0\t100"
+    let sys = "/System/Applications/Notes.app\t/System/Applications/Notes.app\t/System/Applications\tcom.apple.Notes\tNotes\t\tnotes\t2\t1\t0\t101"
+    let home = "/Users/alex/Applications/Local.app\t/Users/alex/Applications/Local.app\t/Users/alex/Applications\tlocal.app\tLocal\t\tlocal\t1\t1\t0\t102"
+    let cat = CatalogIndex.parse_tsv("$mac\n$sys\n$home\n", "/Users/alex")
+    assert cat.apps.len() == 3
+    assert cat.apps[0].dir_display == ""
+    assert cat.apps[1].dir_display == ""
+    assert cat.apps[2].dir_display == "~/Applications"
+}
+
+test "catalog refreshes live running apps and preserves Info.plist alternates" {
+    let raw = "/System/Applications/System Settings.app\t/System/Applications/System Settings.app\t/System/Applications\tcom.apple.systempreferences\tSystem Settings\tSystem Preferences|Preferences\tSettings\t2\t1\t0\t100\n"
+    let cat = CatalogIndex.parse_tsv(raw, "/Users/alex")
+    assert cat.apps.len() == 1
+    assert !cat.apps[0].is_running
+    assert cat.apps[0].alts.len() == 2
+    CatalogIndex.refresh_running(mut cat, "/System/Applications/System Settings.app\tcom.apple.systempreferences\n")
+    assert cat.apps[0].is_running
+}

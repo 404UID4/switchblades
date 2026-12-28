@@ -1,0 +1,393 @@
+/// End-to-end ranking regression suite proving cold accuracy, Apps vs Files promotion, contrastive learning, overrides, and hl_mask64.
+namespace switchblade
+
+priv fn rk_file(name: str, dir_path: str, home: str, depth: u32) -> FileEntry {
+    new_entry_prelowered(name, std.text.lower(name), IndexDir { path: dir_path.clone(), lower: std.text.lower(dir_path), disp: format_dir_display(dir_path, home) }, false, depth)
+}
+
+priv fn rk_calender_index(count: u64) -> SearchIndex {
+    let entries: Vec<FileEntry> = []
+    for i: u64 in 0..count {
+        entries.push(rk_file("calender_notes_${i}.txt", "/Users/alex/Documents", "/Users/alex", 2))
+    }
+    SearchIndex.from_entries(entries)
+}
+
+priv fn rk_fixture_files() -> SearchIndex {
+    SearchIndex.from_entries([
+        rk_file("main.blood", "/Users/alex/code/switchblade/src", "/Users/alex", 3),
+        rk_file("shell_mac.m", "/Users/alex/code/switchblade/libs/ui/mac", "/Users/alex", 4),
+        rk_file("run_helper.txt", "/Users/alex/code/tmp", "/Users/alex", 3),
+        rk_file("rune_notes.md", "/Users/alex/Documents", "/Users/alex", 2),
+        rk_file("safari_bookmarks.json", "/Users/alex/Documents", "/Users/alex", 2),
+    ])
+}
+
+test "cold ranking hits #1 on run, rune, ocr, saf, safr, opnecode, set, and pref with zero stray file leakage" {
+    let cat = CatalogIndex.demo()
+    let idx = rk_fixture_files()
+    let cmds = builtin_commands()
+    let emojis = builtin_emojis()
+    let qls = builtin_quicklinks()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+
+    let r_run = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "run", SearchScope.Root, ctx)
+    assert r_run.len() >= 1 && r_run[0].title == "OpenCode (Rune)"
+    assert r_run[0].hl_mask64 != 0
+
+    let r_rune = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "rune", SearchScope.Root, ctx)
+    assert r_rune.len() >= 1 && r_rune[0].title == "OpenCode (Rune)"
+
+    let r_ocr = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "ocr", SearchScope.Root, ctx)
+    assert r_ocr.len() >= 1 && r_ocr[0].title == "OpenCode (Rune)"
+    assert r_ocr[0].hl_mask64 != 0
+
+    let r_saf = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "saf", SearchScope.Root, ctx)
+    assert r_saf.len() >= 1 && r_saf[0].title == "Safari"
+
+    let r_safr = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "safr", SearchScope.Root, ctx)
+    assert r_safr.len() >= 1 && r_safr[0].title == "Safari"
+
+    let r_typo = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "opnecode", SearchScope.Root, ctx)
+    assert r_typo.len() >= 1 && r_typo[0].title == "OpenCode (Rune)"
+    assert r_typo[0].receipt.class is MatchClass.TypoSwap
+
+    let r_osa = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "safary", SearchScope.Root, ctx)
+    assert r_osa.len() >= 1 && r_osa[0].title == "Safari"
+    assert r_osa[0].receipt.stratum == 2
+
+    let r_set = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "set", SearchScope.Root, ctx)
+    assert r_set.len() >= 1 && r_set[0].title == "System Settings"
+
+    let r_pref = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "pref", SearchScope.Root, ctx)
+    assert r_pref.len() >= 1 && r_pref[0].title == "System Settings"
+}
+
+test "one-edit calendar correction survives 0, 2, and 3 matching files while exact, alias, Files, and path queries do not guess" {
+    let cat = CatalogIndex.demo()
+    let cmds = builtin_commands()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+
+    for n: u64 in [0u64, 2u64, 3u64] {
+        let idx = rk_calender_index(n)
+        let rows = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "calender", SearchScope.Root, ctx)
+        let has_cal = for r in rows {
+            if r.kind is DisplayRowKind.App && r.title == "Calendar" {
+                break r.receipt.class is MatchClass.TypoOsa1 && r.receipt.stratum == 2
+            }
+        } else { false }
+        assert has_cal
+        let file_rows: u64 = 0
+        for r in rows { if r.kind is DisplayRowKind.Entry { file_rows = file_rows + 1 } }
+        assert file_rows == n
+    }
+
+    let idx3 = rk_calender_index(3)
+    let exact = build_root_rows(cat, idx3, cmds, [], [], [], [], [], usage, ov, "calendar", SearchScope.Root, ctx)
+    assert exact[0].uri_key == "cmd:schedule"
+    let exact_guess = for r in exact { if r.receipt.class is MatchClass.TypoOsa1 { break true } } else { false }
+    assert !exact_guess
+
+    let alias_ov = OverrideStore.new()
+    OverrideStore.set_alias(mut alias_ov, "calender", "cmd:clipboard")
+    let aliased = build_root_rows(cat, idx3, cmds, [], [], [], [], [], usage, alias_ov, "calender", SearchScope.Root, ctx)
+    assert aliased[0].uri_key == "cmd:clipboard"
+    let alias_guess = for r in aliased { if r.kind is DisplayRowKind.App && r.title == "Calendar" { break true } } else { false }
+    assert !alias_guess
+
+    let files = build_root_rows(cat, idx3, cmds, [], [], [], [], [], usage, ov, "calender", SearchScope.Files, ctx)
+    assert files.len() == 3
+    for r in files { assert r.kind is DisplayRowKind.Entry }
+
+    let path_rows = build_root_rows(cat, idx3, cmds, [], [], [], [], [], usage, ov, "calender_notes_0.txt", SearchScope.Root, ctx)
+    let path_guess = for r in path_rows { if r.kind is DisplayRowKind.App && r.title == "Calendar" { break true } } else { false }
+    assert !path_guess
+}
+
+test "one-edit typo app and command survive file floods without displacing strong or exact file hits" {
+    let cat = CatalogIndex.demo()
+    let cmds = builtin_commands()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let now = 1795608000
+    let ctx = RootQueryContext { now_s: now, tz_offset_s: 0, limit: 12 }
+
+    // Cold and warm floods of >= limit non-exact file matches keep the typo app in a reserved tail slot.
+    let flood = rk_calender_index(15)
+    let cold_rows = build_root_rows(cat, flood, cmds, [], [], [], [], [], usage, ov, "calender", SearchScope.Root, ctx)
+    assert cold_rows.len() == 12
+    assert cold_rows[0].kind is DisplayRowKind.Entry && cold_rows[0].title == "calender_notes_0.txt"
+    assert cold_rows[11].kind is DisplayRowKind.App && cold_rows[11].title == "Calendar"
+    assert cold_rows[11].receipt.class is MatchClass.TypoOsa1 && cold_rows[11].receipt.stratum == 2
+
+    let warm_usage = UsageStore.new()
+    UsageStore.record_launch(mut warm_usage, "app:/Applications/Safari.app", "saf", now - 60)
+    let warm_rows = build_root_rows(cat, flood, cmds, [], [], [], [], [], warm_usage, ov, "calender", SearchScope.Root, ctx)
+    assert warm_rows.len() == 12
+    assert warm_rows[0].kind is DisplayRowKind.Entry && warm_rows[0].title == "calender_notes_0.txt"
+    assert warm_rows[11].kind is DisplayRowKind.App && warm_rows[11].title == "Calendar"
+    assert warm_rows[11].receipt.class is MatchClass.TypoOsa1 && warm_rows[11].receipt.stratum == 2
+
+    // A direct exact file stays #1 ahead of a path-only flood while Calendar still keeps the tail slot.
+    let mixed_entries: Vec<FileEntry> = [rk_file("calender", "/Users/alex/Documents", "/Users/alex", 2)]
+    for i: u64 in 0..15 {
+        mixed_entries.push(rk_file("item_${i}.txt", "/Users/alex/calender", "/Users/alex", 2))
+    }
+    let mixed_rows = build_root_rows(cat, SearchIndex.from_entries(mixed_entries), cmds, [], [], [], [], [], usage, ov, "calender", SearchScope.Root, ctx)
+    assert mixed_rows.len() == 12
+    assert mixed_rows[0].kind is DisplayRowKind.Entry && mixed_rows[0].title == "calender"
+    assert mixed_rows[0].receipt.class is MatchClass.Exact
+    assert mixed_rows[11].kind is DisplayRowKind.App && mixed_rows[11].title == "Calendar"
+
+    // Exact filename matches fill the whole list instead of being dropped for a typo guess.
+    let exact_entries: Vec<FileEntry> = []
+    for i: u64 in 0..15 {
+        exact_entries.push(rk_file("calender", "/Users/alex/dir_${i}", "/Users/alex", 2))
+    }
+    let exact_rows = build_root_rows(cat, SearchIndex.from_entries(exact_entries), cmds, [], [], [], [], [], usage, ov, "calender", SearchScope.Root, ctx)
+    assert exact_rows.len() == 12
+    for r in exact_rows {
+        assert (r.kind is DisplayRowKind.Entry) && (r.receipt.class is MatchClass.Exact)
+    }
+
+    // Files scope stays strictly files even when flooded.
+    let files_only = build_root_rows(cat, flood, cmds, [], [], [], [], [], usage, ov, "calender", SearchScope.Files, ctx)
+    assert files_only.len() == 12
+    for r in files_only { assert r.kind is DisplayRowKind.Entry }
+
+    // One-edit command typos survive the same path-only file flood.
+    let cmd_entries: Vec<FileEntry> = []
+    for i: u64 in 0..15 {
+        cmd_entries.push(rk_file("doc_${i}.txt", "/Users/alex/confetty", "/Users/alex", 2))
+    }
+    let cmd_rows = build_root_rows(cat, SearchIndex.from_entries(cmd_entries), cmds, [], [], [], [], [], usage, ov, "confetty", SearchScope.Root, ctx)
+    assert cmd_rows.len() == 12
+    assert cmd_rows[0].kind is DisplayRowKind.Entry
+    assert cmd_rows[11].kind is DisplayRowKind.Command && cmd_rows[11].title == "Confetti"
+    assert cmd_rows[11].receipt.class is MatchClass.TypoOsa1 && cmd_rows[11].receipt.stratum == 2
+
+    // Reservation caps at 2 (and at most limit / 2) and never overrides slot 0 when limit == 1.
+    let multi_cat = CatalogIndex.parse_tsv(
+        "/Applications/Calendar.app\t/Applications/Calendar.app\t/Applications\tcom.example.cal\tCalendar\t\t\t2\t1\t1\t1795500000\n/Applications/Calendor.app\t/Applications/Calendor.app\t/Applications\tcom.example.cal2\tCalendor\t\t\t2\t1\t0\t1795500000\n/Applications/Calendur.app\t/Applications/Calendur.app\t/Applications\tcom.example.cal3\tCalendur\t\t\t2\t0\t0\t1795500000\n",
+        "/Users/alex",
+    )
+    let r12 = build_root_rows(multi_cat, flood, [], [], [], [], [], [], usage, ov, "calender", SearchScope.Root, ctx)
+    assert r12.len() == 12 && r12[10].title == "Calendar" && r12[11].title == "Calendor"
+    let r3 = build_root_rows(multi_cat, flood, [], [], [], [], [], [], usage, ov, "calender", SearchScope.Root, RootQueryContext { now_s: now, limit: 3 })
+    assert r3.len() == 3 && r3[0].kind is DisplayRowKind.Entry && r3[1].kind is DisplayRowKind.Entry && r3[2].title == "Calendar"
+    let r1 = build_root_rows(multi_cat, flood, [], [], [], [], [], [], usage, ov, "calender", SearchScope.Root, RootQueryContext { now_s: now, limit: 1 })
+    assert r1.len() == 1 && r1[0].kind is DisplayRowKind.Entry
+    let r1_empty = build_root_rows(multi_cat, SearchIndex.from_entries([]), [], [], [], [], [], [], usage, ov, "calender", SearchScope.Root, RootQueryContext { now_s: now, limit: 1 })
+    assert r1_empty.len() == 1 && r1_empty[0].title == "Calendar"
+}
+
+test "finder selects one launchable Mac app ahead of Finder keyword commands" {
+    let cat = CatalogIndex.demo_for(Platform.MacOS)
+    let idx = rk_fixture_files()
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+    let rows = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "finder", SearchScope.Root, ctx)
+    assert rows.len() >= 3 && rows[0].kind is DisplayRowKind.App
+    assert rows[0].title == "Finder" && rows[0].receipt.class is MatchClass.Exact
+    assert rows[0].copy_text == "/System/Library/CoreServices/Finder.app"
+    assert rows.any(|r: DisplayRow| -> bool { r.title == "Search Files" })
+    assert rows.any(|r: DisplayRow| -> bool { r.title == "Toggle Hidden Files" })
+    for i: u64 in 1..rows.len() { assert rows[i].title != "Finder" }
+    let actions = build_actions_for_row(rows[0], idx, usage, ov, "finder", ctx.now_s, Platform.MacOS)
+    assert actions[0].kind is RowActionKind.Open
+    assert actions.any(|a: RowAction| -> bool { a.kind is RowActionKind.RevealInFinder })
+    assert !actions.any(|a: RowAction| -> bool { a.kind is RowActionKind.UninstallApp })
+    for platform in [Platform.Linux, Platform.Windows] {
+        assert CatalogIndex.demo_for(platform).resolve_app("Finder") == ""
+    }
+}
+
+test "clear file queries (main.blood, switchblade main, smac) promote to #1 in Root while [Files] scope isolates files" {
+    let cat = CatalogIndex.demo()
+    let idx = rk_fixture_files()
+    let cmds = builtin_commands()
+    let emojis = builtin_emojis()
+    let qls = builtin_quicklinks()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+
+    let r_ext = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "main.blood", SearchScope.Root, ctx)
+    assert r_ext.len() >= 1 && r_ext[0].title == "main.blood"
+
+    let r_path = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "switchblade main", SearchScope.Root, ctx)
+    assert r_path.len() >= 1 && r_path[0].title == "main.blood"
+
+    let r_smac = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "smac", SearchScope.Root, ctx)
+    assert r_smac.len() >= 1 && r_smac[0].title == "shell_mac.m"
+
+    let r_fscope = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "saf", SearchScope.Files, ctx)
+    assert r_fscope.len() == 1 && r_fscope[0].title == "safari_bookmarks.json"
+}
+
+test "contrastive 2-pick override flips veteran cleanly and conditional Cmd+K Reset Ranking tracks usage" {
+    let cat = CatalogIndex.demo()
+    let idx = rk_fixture_files()
+    let cmds = builtin_commands()
+    let emojis = builtin_emojis()
+    let qls = builtin_quicklinks()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let now = 1795608000
+    let ctx = RootQueryContext { now_s: now, tz_offset_s: 0, limit: 12 }
+
+    let cold = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "cal", SearchScope.Root, ctx)
+    let cold_acts = build_actions_for_row(cold[0], idx, usage, ov, "cal", now, Platform.MacOS)
+    let has_reset_cold = for a in cold_acts { if a.kind is RowActionKind.ResetItemRanking { break true } } else { false }
+    assert !has_reset_cold
+
+    for _: u64 in 0..25 { UsageStore.record_launch(mut usage, "app:/System/Applications/Calendar.app", "cal", now) }
+    let vet = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "cal", SearchScope.Root, ctx)
+    assert vet[0].title == "Calendar"
+    let vet_acts = build_actions_for_row(vet[0], idx, usage, ov, "cal", now, Platform.MacOS)
+    let has_reset_q = for a in vet_acts { if a.kind is RowActionKind.ResetQueryRanking { break true } } else { false }
+    let has_reset_i = for a in vet_acts { if a.kind is RowActionKind.ResetItemRanking { break true } } else { false }
+    assert has_reset_q && has_reset_i
+
+    UsageStore.record_launch(mut usage, "app:/System/Applications/Calculator.app", "cal", now + 10)
+    let after1 = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "cal", SearchScope.Root, RootQueryContext { now_s: now + 10, tz_offset_s: 0, limit: 12 })
+    assert after1[0].title == "Calendar"
+
+    UsageStore.record_launch(mut usage, "app:/System/Applications/Calculator.app", "cal", now + 20)
+    let after2 = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "cal", SearchScope.Root, RootQueryContext { now_s: now + 20, tz_offset_s: 0, limit: 12 })
+    assert after2[0].title == "Calculator"
+}
+
+test "OverrideStore pins lift items to empty suggestions and hide filters them until unhidden" {
+    let cat = CatalogIndex.demo()
+    let idx = rk_fixture_files()
+    let cmds = builtin_commands()
+    let emojis = builtin_emojis()
+    let qls = builtin_quicklinks()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+
+    let _ = OverrideStore.toggle_pin(mut ov, "app:/Applications/Slack.app")
+    let sug = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "", SearchScope.Root, ctx)
+    assert sug[0].title == "Slack" && sug[0].is_pinned
+
+    let _ = OverrideStore.hide(mut ov, "app:/Applications/Slack.app")
+    let hidden_q = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "slack", SearchScope.Root, ctx)
+    let found_slack = for r in hidden_q { if r.title == "Slack" { break true } } else { false }
+    assert !found_slack
+
+    assert OverrideStore.unhide_all(mut ov) == 1
+    let restored_q = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "slack", SearchScope.Root, ctx)
+    assert restored_q[0].title == "Slack"
+}
+
+test "snippet user aliases promote to Stratum 6/5 and unified 62% keyword scorer keeps multi-term pane class" {
+    let cat = CatalogIndex.demo()
+    let idx = rk_fixture_files()
+    let cmds = builtin_commands()
+    let snips = SnippetStore.demo().items
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    OverrideStore.set_alias(mut ov, "signoff", "snip:;sig")
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+
+    let exact_a = build_root_rows(cat, idx, cmds, [], [], snips, [], [], usage, ov, "signoff", SearchScope.Root, ctx)
+    assert exact_a.len() >= 1 && exact_a[0].kind is DisplayRowKind.Snippet
+    assert exact_a[0].title == "Email Sign-off" && exact_a[0].receipt.stratum == 6
+
+    let pref_a = build_root_rows(cat, idx, cmds, [], [], snips, [], [], usage, ov, "signo", SearchScope.Root, ctx)
+    assert pref_a.len() >= 1 && pref_a[0].kind is DisplayRowKind.Snippet
+    assert pref_a[0].title == "Email Sign-off" && pref_a[0].receipt.stratum == 5
+
+    let pane_q = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "wifi network", SearchScope.Root, ctx)
+    let wifi_cls = for r in pane_q {
+        if r.kind is DisplayRowKind.Pane && r.uri_key == "pane:wifi" { break r.receipt.class }
+    } else {
+        MatchClass.None
+    }
+    assert wifi_cls is MatchClass.Exact
+}
+
+test "PATH commands rank below apps when unused, beat Capture Screenshot once used, and dedupe matching File rows" {
+    let home = "/home/alex"
+    let cat = CatalogIndex.parse_tsv(
+        "/usr/share/applications/capture-screenshot.desktop\t/usr/share/applications/capture-screenshot.desktop\t/usr/share/applications\torg.gnome.Screenshot\tCapture Screenshot\t\tcapture screen\t2\t1\t0\t1795500000\n/Applications/Safari.app\t/Applications/Safari.app\t/Applications\tcom.apple.Safari\tSafari\t\tbrowser\t3\t1\t1\t1795500000\n",
+        home,
+    )
+    let script_path = "/home/alex/.local/bin/screenshot"
+    let idx = SearchIndex.from_entries([
+        rk_file("screenshot", "/home/alex/.local/bin", home, 2),
+        rk_file("notes.md", "/home/alex/Documents", home, 2),
+    ])
+    let path_scripts: Vec<ScriptCmd> = [
+        new_path_script_cmd(ScriptId { raw: 0 }, script_path, "~/.local/bin"),
+        new_path_script_cmd(ScriptId { raw: 1 }, "/usr/bin/safari", "/usr/bin"),
+    ]
+    assert script_prior_cb(path_scripts[0], false) == 350 && script_prior_cb(path_scripts[0], true) == 850
+    let explicit_sc = parse_script_metadata(ScriptId { raw: 2 }, "/home/alex/.config/switchblade/scripts/custom.sh", "#!/bin/sh\n# @switchblade.title Custom Shot\n")
+    assert script_prior_cb(explicit_sc, false) == 1150
+
+    let cmds = builtin_commands()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let now = 1795608000
+    let ctx = RootQueryContext { now_s: now, tz_offset_s: 0, limit: 12 }
+
+    // 1. Unused PATH commands stay below installed Apps and never clutter empty-query Root suggestions.
+    let cold_saf = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "safari", SearchScope.Root, ctx)
+    assert cold_saf.len() >= 2
+    assert cold_saf[0].kind is DisplayRowKind.App && cold_saf[0].title == "Safari"
+    assert cold_saf[1].kind is DisplayRowKind.Script && cold_saf[1].copy_text == "/usr/bin/safari"
+
+    let cold_scr = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "screenshot", SearchScope.Root, ctx)
+    assert cold_scr.len() >= 2
+    assert cold_scr[0].kind is DisplayRowKind.App && cold_scr[0].title == "Capture Screenshot"
+
+    // Duplicate File row for ~/.local/bin/screenshot is suppressed in Root while [Files] scope still shows it.
+    let dup_file_in_root = for r in cold_scr {
+        if r.kind is DisplayRowKind.Entry && r.copy_text == script_path { break true }
+    } else {
+        false
+    }
+    assert !dup_file_in_root
+    let files_only = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "screenshot", SearchScope.Files, ctx)
+    assert files_only.len() == 1 && files_only[0].kind is DisplayRowKind.Entry && files_only[0].copy_text == script_path
+
+    let empty_cold = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "", SearchScope.Root, ctx)
+    let unused_path_in_empty = for r in empty_cold {
+        if r.kind is DisplayRowKind.Script { break true }
+    } else {
+        false
+    }
+    assert !unused_path_in_empty
+
+    // 2. Once run by the user, the PATH `screenshot` command shoots comfortably above "Capture Screenshot"
+    // and legacy `file:` usage entries for the same path stay deduplicated on empty Root too.
+    UsageStore.record_launch(mut usage, "file:$script_path", "screenshot", now)
+    UsageStore.record_launch(mut usage, "script:screenshot", "screenshot", now + 5)
+    let after_one_ctx = RootQueryContext { now_s: now + 5, tz_offset_s: 0, limit: 12 }
+    let after_one = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "screenshot", SearchScope.Root, after_one_ctx)
+    assert after_one.len() >= 2 && (after_one[0].kind is DisplayRowKind.Script) && after_one[0].title == "screenshot"
+
+    UsageStore.record_launch(mut usage, "script:screenshot", "screenshot", now + 10)
+    let warm_ctx = RootQueryContext { now_s: now + 10, tz_offset_s: 0, limit: 12 }
+    let warm_scr = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "screenshot", SearchScope.Root, warm_ctx)
+    assert warm_scr.len() >= 2
+    assert warm_scr[0].kind is DisplayRowKind.Script && warm_scr[0].title == "screenshot"
+    assert warm_scr[1].kind is DisplayRowKind.App && warm_scr[1].title == "Capture Screenshot"
+
+    let warm_empty = build_root_rows(cat, idx, cmds, [], [], [], path_scripts, [], usage, ov, "", SearchScope.Root, warm_ctx)
+    let dup_empty_file = for r in warm_empty {
+        if r.kind is DisplayRowKind.Entry && r.copy_text == script_path { break true }
+    } else {
+        false
+    }
+    assert !dup_empty_file
+}

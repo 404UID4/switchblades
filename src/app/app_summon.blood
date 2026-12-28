@@ -1,0 +1,130 @@
+/// Summon lifecycle and post-summon refresh fingerprinting extracted from app_actions.blood.
+namespace switchblade
+
+/// Stage cached state before `app_present`; refresh after frame 0 in `app_post_summon_refresh`.
+priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_clear_root_back(mut st)
+    st.rt.tz_offset_s = host_tz_offset_s()
+    app_refresh_reduced_motion(mut st)
+    st.live.chat_ctx_dismissed = false
+    st.release_cmd()
+    st.live.strip_sel = Option<u64>.None
+    app_chat_check_idle_reset(mut st, host, now_ns)
+    let resume = summon_resume_mode(st.mode, st.panel.reset_to_root_on_show, st.panel.last_hidden_ns, std.sys.Clock.now())
+    if st.is_live() {
+        st.live.ai.awaiting = .None
+        st.input.context_sel = ""
+        if st.platform.is_windows() && !st.visible { let _ = host_ai_capture_selection(host) }
+        if !(resume is ViewMode.Chat) && !st.chat.ctx.from_clipboard { st.chat.ctx = ContextAttachment.empty() }
+    }
+    st.panel.blur_deferred = false
+    st.visible = true
+    st.panel.pending_show = true
+    st.panel.pending_summon_refresh = st.is_live()
+    if resume is ViewMode.Root {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    } else {
+        if resume is ViewMode.MenuItems { app_menu_items_resume(mut st, host, now_epoch_s()) }
+        st.input.query_sel_all = st.query.len() > 0
+        app_sync_query_metrics(mut st, host)
+        app_clear_toast(mut st)
+        st.dirty = true
+    }
+    st.panel.reset_to_root_on_show = false
+    LauncherViewState.settle_motion(mut vs)
+}
+
+priv fn summon_push_lp(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_str("${s.len()}:")
+    buf.push_str(s)
+}
+
+/// Snapshot of live external state refreshed after summon frame 0 so steady-state summons skip a second encode.
+@derive(Eq)
+pub struct SummonFingerprint {
+    pub clip_len: u64
+    pub clip_next_id: u32
+    pub clip_top_id: u32
+    pub clip_top_copied_s: i64
+    pub snippet_clip: str
+    pub running_apps: Vec<bool>
+    pub oc_sessions_len: u64
+    pub audio_sig: str
+    pub bt_sig: str
+    pub quicklinks_tsv: str
+    pub snippets_tsv: str
+    pub exts_sig: str
+    pub perm_bits: u64
+    pub spotlight_cmd_space: bool
+}
+
+pub fn SummonFingerprint.capture(st: LauncherState) -> SummonFingerprint {
+    let cn = st.clipboard.items.len()
+    let running_apps: Vec<bool> = Vec.with_capacity(st.catalog.cat.apps.len())
+    for a in st.catalog.cat.apps { running_apps.push(a.is_running) }
+    let abuf = std.bytes.Bytes.with_capacity(256)
+    abuf.push_str("${st.live.audio.volume_pct}:${st.live.audio.muted}:${st.live.audio.has_volume}")
+    for d in st.live.audio.devices {
+        abuf.push_str("|${d.id.raw}:${d.direction is AudioDirection.Output}:${d.is_default}:${d.dup_ordinal}:")
+        summon_push_lp(mut abuf, d.name)
+        summon_push_lp(mut abuf, audio_transport_wire(d.transport))
+        summon_push_lp(mut abuf, d.uid_hash)
+    }
+    let bbuf = std.bytes.Bytes.with_capacity(256)
+    bbuf.push_str("${st.live.bt.status is BluetoothStatus.Ready}:${st.live.bt.devices.len()}")
+    for d in st.live.bt.devices {
+        bbuf.push_str("|${d.addr48}:${d.connected}:${d.battery ?? 0}:${d.battery_left ?? 0}:${d.battery_right ?? 0}:${d.battery_case ?? 0}")
+    }
+    let ebuf = std.bytes.Bytes.with_capacity(512)
+    for e in st.catalog.exts.items {
+        summon_push_lp(mut ebuf, e.uri_key)
+        summon_push_lp(mut ebuf, e.pack_title)
+        ebuf.push_byte(if e.ai_group { 1 } else { 0 })
+        summon_push_lp(mut ebuf, e.title)
+        summon_push_lp(mut ebuf, e.subtitle)
+        summon_push_lp(mut ebuf, e.keyword_lower)
+        summon_push_lp(mut ebuf, e.symbol)
+    }
+    SummonFingerprint {
+        clip_len: cn,
+        clip_next_id: st.clipboard.next_id,
+        clip_top_id: if cn > 0 { st.clipboard.items[0].id.raw } else { 0 },
+        clip_top_copied_s: if cn > 0 { st.clipboard.items[0].copied_at_s } else { 0 },
+        snippet_clip: st.catalog.snippet_clip.clone(),
+        running_apps,
+        oc_sessions_len: st.live.oc_sessions.len(),
+        audio_sig: bytes_into_str(abuf),
+        bt_sig: bytes_into_str(bbuf),
+        quicklinks_tsv: quicklinks_encode_tsv(st.catalog.quicklinks),
+        snippets_tsv: SnippetStore.encode_tsv(st.catalog.snippets),
+        exts_sig: bytes_into_str(ebuf),
+        perm_bits: st.panel.perm_bits,
+        spotlight_cmd_space: st.panel.spotlight_owns_cmd_space,
+    }
+}
+
+/// Refresh live sources on the next host turn. The filesystem walk has its
+/// own worker; changes to the file index never trigger this second encode.
+priv fn app_post_summon_refresh(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mut clip_buf: [u8], now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let _ = vs
+    let was_dirty = st.dirty
+    let before = SummonFingerprint.capture(st)
+    st.live.last_clip_poll_ns = now_ns
+    app_poll_clipboard(mut st, host, mut clip_buf)
+    if st.mode is ViewMode.Snippets { app_snippets_refresh_clip(mut st, host) }
+    host_refresh_running_apps(mut st.catalog.cat)
+    app_oc_refresh_sessions(mut st, host, now_ns)
+    app_prefetch_live_widgets(mut st, host)
+    app_audio_reload(mut st)
+    let selected_key = settings_hotkey_selection(st)
+    app_reload_user_config(mut st, host)
+    app_reload_extensions(mut st, host)
+    settings_restore_hotkey_selection(mut st, selected_key)
+    if st.mode is ViewMode.Settings { app_refresh_permissions(mut st) }
+    if SummonFingerprint.capture(st) != before {
+        app_refresh_catalog_targets(mut st, host, now_ns)
+        if !(st.mode is ViewMode.Root) { app_rebuild_rows(mut st, host) }
+    } else {
+        st.dirty = was_dirty
+    }
+}

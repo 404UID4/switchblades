@@ -1,0 +1,210 @@
+namespace switchblade
+
+priv fn storage_home(st: LauncherState) -> str {
+    if st.is_live() { st_user_home(st) } else { "/Demo" }
+}
+
+priv fn app_storage_stop(mut st: LauncherState, host: HostHandle) needs { System } {
+    if st.storage.request != 0 { let _ = host_storage_scan(host, "") }
+    st.storage.request = 0
+}
+
+priv fn app_storage_read(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { System } {
+    if !(st.mode is ViewMode.Storage) || st.storage.request == 0 { return }
+    let raw = host_storage_read(host)
+    if st.storage.cleanup.moving { app_storage_receipt(mut st, mut vs, host, raw, now_ns) }
+    else { app_storage_update(mut st, mut vs, raw) }
+}
+
+/// Partial ranks change as folders grow. Keep the user's selection on the same
+/// item, and re-hit the pointer against the exact geometry of the new page.
+priv fn app_storage_update(mut st: LauncherState, mut vs: LauncherViewState, raw: str) {
+    let follow = st.storage.page.track_selection || st.selected > 0 || st.overlay.actions.open
+    let old = if storage_selected(st.storage.page, st.selected) is .Some(t) {
+        st.storage.page.rows[t.row].item.name.clone()
+    } else { "" }
+    if !st.storage.accept(raw, st.query) { return }
+    let page = st.storage.page
+    let lv = storage_viewport(page.visible.len())
+    let pos = page.visible.find_index(|i: u64| -> bool { page.rows[i].item.name == old })
+    if pos is .None && old.len() > 0 { ActionsMenuState.close(mut st.overlay.actions) }
+    if follow {
+        let old_index = st.selected
+        st.selected = pos ?? 0
+        if st.selected != old_index { st.scroll_y = lv.reveal(st.scroll_y, st.selected) }
+    }
+    st.scroll_y = lv.clamp(st.scroll_y)
+    if vs.ptr_in && !st.overlay.actions.open {
+        vs.hover_row = storage_hover_row(page, vs.ptr_x, vs.ptr_y, st.scroll_y)
+    }
+    st.storage.page.track_selection = follow && pos is .Some
+    st.dirty = true
+}
+
+priv fn app_storage_request(mut st: LauncherState, host: HostHandle) needs { System } {
+    st.dirty = true
+    st.storage.page.status = .Scanning
+    st.storage.page.visited = 0
+    st.storage.page.skipped = 0
+    st.storage.page.skip_denied = 0
+    st.storage.page.skip_unreadable = 0
+    st.storage.page.skip_deep = 0
+    st.storage.page.measuring = ""
+    if st.is_live() {
+        st.storage.request = host_storage_scan(host, st.storage.page.path)
+        if st.storage.request == 0 {
+            st.storage.page.rows.clear()
+            st.storage.page.visible.clear()
+            st.storage.page.arcs.clear()
+            st.storage.page.status = .Failed
+        }
+    } else {
+        st.storage.request = 1
+        let demo = storage_demo(st.storage.page.path, st.storage.request)
+        let _ = st.storage.accept(demo, st.query)
+    }
+}
+
+priv fn app_storage_enter(mut st: LauncherState, host: HostHandle) needs { System } {
+    if st.storage.page.path.len() == 0 { st.storage.page = StoragePage { path: storage_home(st), title: "Home" } }
+    st.storage.parents.clear()
+    app_storage_request(mut st, host)
+}
+
+priv fn app_storage_leave_page(st: LauncherState, mut vs: LauncherViewState, path: str, back: bool) {
+    vs.storage.leave(st.storage.page, st.scroll_y, st.selected, vs.hover_row, path, back)
+    for row in mut vs.storage.departure.rows {
+        row.marked = storage_is_marked(st.storage, row.item)
+    }
+}
+
+priv fn app_storage_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.storage.cleanup.reviewing {
+        app_storage_resume(mut st, mut vs, host)
+        return ()
+    }
+    if (try st.storage.parents.pop()).ok() is .Some(parent) {
+        app_storage_leave_page(st, mut vs, parent.page.path, true)
+        app_storage_stop(mut st, host)
+        st.storage.page = parent.page
+        app_set_query_plain(mut st, parent.query)
+        app_sync_query_metrics(mut st, host)
+        st.selected = parent.selected
+        let lv = storage_viewport(st.storage.page.visible.len())
+        st.scroll_y = if st.storage.page.track_selection && st.selected < lv.count {
+            lv.reveal(parent.scroll, st.selected)
+        } else { parent.scroll }
+        if st.storage.page.status == StorageStatus.Scanning { app_storage_request(mut st, host) }
+        LauncherViewState.clear_pointer(mut vs)
+        st.dirty = true
+    } else {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    }
+}
+
+priv fn app_storage_folder(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, move next: StoragePage) needs { AppServices } {
+    app_storage_leave_page(st, mut vs, next.path, false)
+    if st.storage.page.status == StorageStatus.Ready || st.storage.page.rows.len() > 0 {
+        if st.storage.parents.len() >= 32 { let _ = (try st.storage.parents.remove(0)).ok() }
+        st.storage.parents.push(StorageBack { page: st.storage.page.clone(), query: st.query.clone(), selected: st.selected, scroll: st.scroll_y })
+    }
+    app_set_query_plain(mut st, "")
+    app_sync_query_metrics(mut st, host)
+    LauncherViewState.clear_pointer(mut vs)
+    st.storage.page = next
+    st.selected = 0
+    st.scroll_y = 0.0
+    app_storage_request(mut st, host)
+}
+
+priv fn storage_actions(st: LauncherState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if storage_selected(st.storage.page, st.selected) is .Some(t) {
+        let folder = st.storage.page.rows[t.row].item.folder
+        if folder { out.push(act_make(.Open, "Explore Folder", "folder", "↵")) }
+        out.push(act_make(.RevealInFinder, "Reveal in Finder", "magnifyingglass", if folder { "⌘↵" } else { "↵" }))
+        let marked = storage_is_marked(st.storage, st.storage.page.rows[t.row].item)
+        if marked || (st.storage.page.status == StorageStatus.Ready && (!st.is_live() || st.storage.page.rows[t.row].item.inode != 0)) {
+            out.push(act_make(.StorageMark, if marked { "Unmark" } else { "Mark for Trash" }, "checkmark.circle", "⌘D"))
+        }
+        out.push(act_make(.CopyPath, "Copy Path", "doc.on.doc", "⌘⇧C"))
+    }
+    if st.storage.cleanup.marks.len() > 0 { out.push(act_make(.StorageReview, "Review Marked Items", "trash", "⌘L")) }
+    out.push(act_make(.StorageRefresh, "Rescan", "arrow.clockwise", "⌘R"))
+    out.push(act_make(.StorageHome, "Scan Home Folder", "house", ""))
+    out.push(act_make(.StorageDisk, "Scan Data Volume", "internaldrive", ""))
+    out
+}
+
+priv fn app_storage_activate(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, target: StorageTarget, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if action is RowActionKind.Open && storage_part(st.storage.page, target).folder {
+        if storage_selected(st.storage.page, st.selected) is .Some(t) && t.row == target.row {
+            st.storage.page.track_selection = true
+        }
+        let next = storage_drill(st.storage.page, target)
+        app_storage_folder(mut st, mut vs, host, next)
+        return ()
+    }
+    let path = storage_target_path(st.storage.page, target)
+    if action is RowActionKind.CopyPath {
+        host_write_clipboard(host, path)
+        app_set_toast(mut st, "Path copied", now_ns)
+    } else if !st.is_live() {
+        app_set_toast(mut st, "Reveal in Finder", now_ns)
+    } else if open_path_ok(path, true) {
+        app_hide(mut st, host)
+    } else {
+        app_set_toast(mut st, "Item no longer available", now_ns)
+    }
+}
+
+priv fn app_storage_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.storage.cleanup.reviewing { return }
+    if action is RowActionKind.StorageMark {
+        app_storage_mark(mut st, now_ns)
+    } else if action is RowActionKind.StorageReview {
+        app_storage_review(mut st, mut vs, host, now_ns)
+    } else if action is RowActionKind.StorageRefresh {
+        LauncherViewState.clear_pointer(mut vs)
+        app_storage_request(mut st, host)
+    } else if action is RowActionKind.StorageHome | RowActionKind.StorageDisk {
+        let disk = action is RowActionKind.StorageDisk
+        let path = if disk { STORAGE_DISK } else { storage_home(st) }
+        app_storage_folder(mut st, mut vs, host, StoragePage { path, title: if disk { "Data volume" } else { "Home" } })
+    } else if storage_selected(st.storage.page, st.selected) is .Some(t) {
+        app_storage_activate(mut st, mut vs, host, t, action, now_ns)
+    }
+}
+
+priv fn app_storage_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, x: f32, y: f32, reveal: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.storage.cleanup.reviewing {
+        let lv = storage_review_viewport(st.storage.cleanup.marks.len())
+        if hit_test_list_row(lv, x, y, st.scroll_y) is .Some(i) {
+            app_storage_remove_mark(mut st, mut vs, host, i)
+        }
+        return ()
+    }
+    let primary: RowActionKind = if reveal { .RevealInFinder } else { .Open }
+    if st.storage.cleanup.marks.len() > 0 && hit_test_header_pill(storage_review_rect(), x, y) {
+        app_storage_review(mut st, mut vs, host, now_ns)
+    } else if hit_test_footer_actions(x, y) {
+        app_open_actions(mut st, host)
+    } else if vs.storage.pick(st.storage.page, x, y) is .Some(t) {
+        // Back should restore the row that owns a clicked child, even in a filtered list.
+        if st.storage.page.visible.find_index(|i: u64| -> bool { i == t.row }) is .Some(row) {
+            st.selected = row
+            st.storage.page.track_selection = true
+        }
+        app_storage_activate(mut st, mut vs, host, t, primary, now_ns)
+    } else if st.storage.parents.len() > 0 && storage_in_hub(x, y) {
+        app_storage_back(mut st, mut vs, host)
+    } else if vs.storage.hit_row(st.storage.page, x, y, st.scroll_y) is .Some(i) {
+        st.selected = i
+        st.storage.page.track_selection = true
+        if !reveal && x < SPINE_X + 17.0 {
+            app_storage_mark(mut st, now_ns)
+        } else {
+            app_storage_action(mut st, mut vs, host, primary, now_ns)
+        }
+    }
+}

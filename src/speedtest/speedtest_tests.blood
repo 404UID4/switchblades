@@ -1,0 +1,265 @@
+/// Recorded output shapes and simulated script jobs only. No external programs.
+namespace switchblade
+
+priv fn speed_result(tag: str, code: u32, output: str) -> ScriptRunResult {
+    ScriptRunResult { exit_code: code, mode: ScriptMode.Silent, path: tag.clone(), output: output.clone() }
+}
+
+test "Speedtest parses Apple bit rates and idle RTT despite stderr, without copying private metadata" {
+    let raw = "Warning: interface changed\n{\n \"base_rtt\" : 12.304, \"dl_throughput\" : 523456000,\n \"ul_throughput\" : 41234000, \"responsiveness\": 1425, \"interface_name\": \"en0\"\n}\n"
+    let s = SpeedTest {}
+    assert SpeedTest.begin(mut s, 10, false)
+    let result = speed_result(s.tag(), 0, raw)
+    assert SpeedTest.finish(mut s, result, 75_000_000_010)
+    assert s.phase is SpeedPhase.Complete && s.elapsed_s == 75
+    assert s.summary() == "Download: 523.46 Mbps · Upload: 41.23 Mbps · Idle latency: 12.3 ms"
+    let zero = speedtest_metrics("{\"dl_throughput\":0,\"ul_throughput\":-1,\"base_rtt\":null}")
+    assert zero.down == "" && zero.up == "" && zero.latency == ""
+}
+
+test "Speedtest recognizes Apple, Ookla and Python summaries without progress, loaded latency, RPM or jitter" {
+    let nq = "==== SUMMARY ====\nUplink capacity: 41.234 Mbps\nDownlink capacity: 523.456 Mbps\nResponsiveness: High (42.100 milliseconds | 1425 RPM)\nIdle Latency: 12.300 milliseconds | 4878 RPM\n"
+    let m = speedtest_metrics(nq)
+    assert m.down == "523.46" && m.up == "41.23" && m.latency == "12.3"
+    let ookla = "   Speedtest by Ookla\n\n   Server: Example ISP (City)\n   Latency: 9.81 ms\n   Download: 745.12 Mbps\n   Upload: 94.50 Mbps\n"
+    let o = speedtest_metrics(ookla)
+    assert o.down == "745.12" && o.up == "94.5" && o.latency == "9.81"
+    let cli = "Retrieving speedtest.net configuration...\nTesting from Example (192.0.2.1)...\nDownload: 612.84 Mbit/s\nUpload: 88.19 Mbit/s\nHosted by FiberNet (City) [1.23 km]: 11.428 ms\n"
+    let c = speedtest_metrics(cli)
+    assert c.down == "612.84" && c.up == "88.19" && c.latency == "11.43"
+    let progress = "Idle Latency:   6.24 ms   (jitter: 1.42ms)\r\nDownload: 12 Mbps\rDownload: 1,25 Gbps (data used: 1.1 GB)\n  74.33 ms (jitter: 6 ms)\nUpload: 875 Kbps\n"
+    let p = speedtest_metrics(progress)
+    assert p.down == "1250" && p.up == "0.88" && p.latency == "6.24"
+}
+
+test "Speedtest Apple events update independently, and only final measurements become copyable" {
+    let st = test_launcher(ViewMode.Speedtest, true)
+    st.visible = true
+    assert SpeedTest.begin(mut st.live.speed, 1, false)
+    let tag = st.live.speed.tag()
+    let events = """
+    {"event_type":"progress","downlink_capacity_mbps":412.34,"uplink_capacity_mbps":0,"downlink_responsiveness_rpm":811}
+    {"event_type":"progress","idle_latency_ms":9.81,"uplink_capacity_mbps":3.5}
+    """
+    let sample = speed_result("$tag:live", 0, events)
+    assert app_speedtest_result(mut st, sample, 2)
+    assert st.live.speed.phase is SpeedPhase.Running && st.live.speed.metrics.down == "412.34"
+    assert st.live.speed.metrics.up == "3.5" && st.live.speed.metrics.latency == "9.81"
+    assert app_copy_shortcut_action(st, false) is .None
+    let final = """
+    {"event_type":"final","downlink_capacity_mbps":599.12,"idle_latency_ms":8,"test_endpoint":"https://edge.example.com:443/test?private=1","client_asn_name":"Example Telecom","interface_name":"en0"}
+    """
+    assert app_speedtest_result(mut st, speed_result(tag, 0, "$events\n$final"), 3)
+    assert st.live.speed.phase is SpeedPhase.Partial
+    assert st.live.speed.metrics.asn_name == "Example Telecom" && st.live.speed.metrics.isp == ""
+    assert st.live.speed.metrics.server == "edge.example.com" && st.live.speed.metrics.location == ""
+    assert app_speedtest_result(mut st, sample, 4)
+    assert st.live.speed.summary() == "Download: 599.12 Mbps · Idle latency: 8 ms"
+    assert SpeedTest.begin(mut st.live.speed, 5, false)
+    assert app_speedtest_result(mut st, sample, 6)
+    assert st.live.speed.summary() == "" && st.live.speed.metrics.server == ""
+    assert app_speedtest_result(mut st, speed_result(st.live.speed.tag(), 0, events), 7)
+    assert st.live.speed.phase is SpeedPhase.Failed
+}
+
+test "Speedtest terminal redraws are live while off-panel, preserve valid readings, and never reopen the panel" {
+    let st = test_launcher(ViewMode.Root, true)
+    assert SpeedTest.begin(mut st.live.speed, 1, false)
+    let tag = st.live.speed.tag()
+    let line = "Downlink: 94.4 Mbps, 501 RPM - Uplink: 4.5 Mbps, 621 RPM\r"
+    let next = "\x1b[2KDownlink: capacity 127.1 Mbps, responsiveness 532 RPM (2 flows) - Uplink: capacity 0 Mbps, responsiveness 0 RPM\r"
+    assert app_speedtest_result(mut st, speed_result("$tag:live", 0, "$line$next"), 2)
+    assert st.live.speed.metrics.down == "127.1" && st.live.speed.metrics.up == "4.5"
+    assert st.live.speed.metrics.latency == "" && st.mode is ViewMode.Root && st.overlay.toast == ""
+    assert app_speedtest_result(mut st, speed_result(tag, EXT_EXIT_TIMED_OUT, line), 3)
+    assert st.live.speed.phase is SpeedPhase.Failed && st.live.speed.summary() == ""
+    assert app_speedtest_result(mut st, speed_result("$tag:live", 0, next), 4)
+    assert st.live.speed.summary() == ""
+}
+
+test "Speedtest keeps ISP, server and server location distinct and discards addresses and unrelated output" {
+    let st = SpeedTest {}
+    assert SpeedTest.begin(mut st, 1, true)
+    let cli = "Testing from Example Fiber (192.0.2.1)...\nHosted by Metro Exchange (São Paulo) [2.5 km]: 12.2 ms\n"
+    assert SpeedTest.progress(mut st, speed_result("${st.tag()}:live", 0, cli))
+    assert st.metrics.latency == "12.2" && st.metrics.isp == "Example Fiber"
+    assert SpeedTest.finish(mut st, speed_result(st.tag(), 0, "Download: 88 Mbit/s\nUpload: 5 Mbit/s"), 10)
+    assert st.metrics.server == "Metro Exchange" && st.metrics.location == "São Paulo"
+    assert st.summary() == "Download: 88 Mbps · Upload: 5 Mbps"
+    let ookla = speedtest_metrics("Server: Carrier - West - Madrid (id: 123)\nISP: My Fiber\nResult URL: https://example.com\n")
+    assert ookla.server == "Carrier - West" && ookla.location == "Madrid" && ookla.isp == "My Fiber"
+    let structured = speedtest_metrics("""
+    {"type":"result","isp":"My Fiber","interface":{"internalIp":"192.0.2.2"},"server":{"name":"Example","location":"Paris","ip":"192.0.2.3"},"download":{"bandwidth":2000000},"ping":{"latency":3}}
+    """)
+    assert structured.server == "Example" && structured.location == "Paris" && structured.isp == "My Fiber"
+    assert structured.down == "16" && structured.latency == "3"
+    let python = speedtest_metrics("""
+    {"client":{"isp":"My Fiber","ip":"192.0.2.1"},"server":{"sponsor":"Example","name":"Berlin"},"upload":3100000}
+    """)
+    assert python.isp == "My Fiber" && python.server == "Example" && python.location == "Berlin" && python.up == "3.1"
+    let ip = speedtest_metrics("ISP: Provider 192.0.2.1\nServer: [2001:db8::1] - https://private.example.com\n")
+    assert ip.isp == "" && ip.server == "" && ip.location == ""
+    let hidden = speedtest_metrics("""
+    {"test_endpoint":"https://192.0.2.2/","client_asn_name":"Provider\\nBad","isp":"Local\\u202eName","base_rtt":4.2}
+    """)
+    assert hidden.server == "" && hidden.isp == "" && hidden.asn_name == "" && hidden.latency == "4.2"
+}
+
+test "Speedtest partial results survive but empty, malformed, killed and failed runs never report success" {
+    let st = test_launcher(ViewMode.Speedtest, true)
+    let s = SpeedTest {}
+    for partial in ["Downlink capacity: 3.100 Mbps\nUpload: n/a\nPing: 190 RPM", "{\"dl_throughput\":3100000,\"ul_throughput\":null}"] {
+        assert SpeedTest.begin(mut s, 1, false)
+        let res = speed_result(s.tag(), 0, partial)
+        assert SpeedTest.finish(mut s, res, 2)
+        assert s.phase is SpeedPhase.Partial && s.summary() == "Download: 3.1 Mbps"
+    }
+    for bad in ["", "no metrics here\n", "Download: unavailable\nUpload: NaN Mbps\nPing: -3 ms", "{\"dl_throughput\":"] {
+        assert SpeedTest.begin(mut s, 1, false)
+        let res = speed_result(s.tag(), 0, bad)
+        assert SpeedTest.finish(mut s, res, 2)
+        assert s.phase is SpeedPhase.Failed && s.advice.contains("No usable") && s.summary() == ""
+    }
+    for code: u32 in [EXT_EXIT_TIMED_OUT, 127, 1, 2, 137] {
+        assert SpeedTest.begin(mut s, 10, false)
+        let msg = if code == 1 { "The Internet connection appears to be offline." } else if code == 2 { "" } else { "Timed out after 120 s\nDownlink capacity: 3.100 Mbps\n" }
+        let res = speed_result(s.tag(), code, msg)
+        assert SpeedTest.finish(mut s, res, 20)
+        assert s.phase is SpeedPhase.Failed && !s.has_results() && s.summary() == ""
+        assert s.advice.contains(match code { 124 => "Timed out", 127 => "executable", 1 => "offline", 2 => "code 2", _ => "code 137" })
+    }
+    st.live.speed = s
+    assert app_copy_shortcut_action(st, false) is .None
+}
+
+test "Speedtest only recommends reviewing Ookla’s terms for its own CLI" {
+    let s = SpeedTest {}
+    for fallback in [false, true] {
+        assert SpeedTest.begin(mut s, 10, fallback)
+        let res = speed_result(s.tag(), 1, "License required (GDPR)")
+        assert SpeedTest.finish(mut s, res, 20)
+        assert s.phase is SpeedPhase.Failed && !s.has_results()
+        assert s.advice.contains(if fallback { "speedtest" } else { "networkQuality" })
+        assert s.advice.contains("Terminal") == fallback
+    }
+}
+
+test "Speedtest dropped delivery expires, late generations are consumed and dismissed runs never summon or toast" {
+    let st = test_launcher(ViewMode.Root, true)
+    assert SpeedTest.begin(mut st.live.speed, 10, true)
+    let old = speed_result(st.live.speed.tag(), 0, "Download: 41 Mbps")
+    app_speedtest_tick(mut st, 130_000_000_000)
+    assert st.live.speed.phase is SpeedPhase.Failed
+    assert SpeedTest.begin(mut st.live.speed, 140_000_000_000, true)
+    assert app_speedtest_result(mut st, old, 141_000_000_000)
+    assert st.live.speed.phase is SpeedPhase.Running
+    let fresh = speed_result(st.live.speed.tag(), 0, "Upload: 96 Mbps")
+    assert app_speedtest_result(mut st, fresh, 142_000_000_000)
+    assert app_speedtest_result(mut st, old, 143_000_000_000)
+    assert !app_speedtest_result(mut st, speed_result("ext:other/run", 0, ""), 150_000_000_000)
+    assert st.live.speed.summary() == "Upload: 96 Mbps" && st.mode is ViewMode.Root && st.overlay.toast == ""
+}
+
+test "Run Speedtest honors registry gates, suppresses duplicates and keeps results until explicit rerun or Back" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.platform = Platform.MacOS
+            st.catalog.exts = ExtRegistry.demo()
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:speedtest", false)
+            app_run_ext_hotkey(mut st, mut vs, host, SPEEDTEST_URI, 10)
+            assert st.mode is ViewMode.Root && st.live.speed.phase is SpeedPhase.Idle
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:speedtest", true)
+            app_set_query_plain(mut st, "speedtest")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() > 0 && st.rows[0].uri_key == SPEEDTEST_URI
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            assert st.mode is ViewMode.Speedtest && st.live.speed.phase is SpeedPhase.Running
+            let first = st.live.speed.tag()
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 200)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 250)
+            assert st.live.speed.tag() == first
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 300)
+            assert st.mode is ViewMode.Root
+            app_run_ext_hotkey(mut st, mut vs, host, SPEEDTEST_URI, 400)
+            assert st.mode is ViewMode.Speedtest && st.live.speed.tag() == first
+            app_handle_text(mut st, mut vs, host, 'x', 500)
+            assert st.query == "" && st.overlay.toast == ""
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 600)
+            assert st.overlay.actions.open && st.overlay.actions.filtered.len() == 1
+            app_handle_text(mut st, mut vs, host, 'c', 700)
+            app_speedtest_tick(mut st, 4_000_000_000)
+            assert st.live.speed.phase is SpeedPhase.Complete && st.overlay.actions.query == "c"
+            assert st.overlay.actions.filtered.len() > 0 && st.overlay.toast == ""
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 5_000_000_000)
+            app_speedtest_tick(mut st, 300_000_000_000)
+            assert st.live.speed.phase is SpeedPhase.Complete && st.overlay.toast == ""
+            assert summon_resume_mode(st.mode, false, 1, 300_000_000_000) is ViewMode.Speedtest
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 300_000_000_010)
+            assert st.overlay.toast == "Results copied"
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 300_000_000_020)
+            assert st.live.speed.phase is SpeedPhase.Running && st.live.speed.tag() != first
+            assert st.live.speed.summary() == "" && st.overlay.toast == ""
+            let failure = speed_result(st.live.speed.tag(), 1, "Offline")
+            assert app_speedtest_result(mut st, failure, 301_000_000_000)
+            let failed_tag = st.live.speed.tag()
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 301_500_000_000)
+            assert st.live.speed.phase is SpeedPhase.Running && st.live.speed.tag() != failed_tag
+            let failure2 = speed_result(st.live.speed.tag(), 1, "Offline")
+            assert app_speedtest_result(mut st, failure2, 301_600_000_000)
+            let _ = OverrideStore.set_ext_on(mut st.overrides, SPEEDTEST_URI, false)
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 302_000_000_000)
+            assert st.live.speed.phase is SpeedPhase.Failed && st.live.speed.advice.contains("Settings")
+        }
+    }
+}
+
+test "Speedtest inspect, hover and click use rendered footer geometry in every state" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            for scenario in ["speedtest-idle", "speedtest-start", "speedtest-running", "speedtest-failed", "speedtest-partial", "speedtest-result", "speedtest-ookla"] {
+                let st = test_launcher(ViewMode.Speedtest, true)
+                st.visible = true
+                st.catalog.exts = ExtRegistry.demo()
+                st.live.speed = speedtest_demo(scenario)
+                let vs = LauncherViewState.new()
+                LauncherViewState.settle_motion(mut vs)
+                let snap = provide { TextMeasure.Proportional } {
+                    render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true }, 1234, 1234)
+                    build_ui_snapshot(st, vs)
+                }
+                assert snap.audit_warnings.len() == 0
+                let n: u64 = 0
+                let metrics: u64 = 0
+                let info: u64 = 0
+                let run = ui.Rect.zero()
+                for el in snap.elements {
+                    assert !(el.role is UiRole.SearchBox | UiRole.ModalCard)
+                    if el.ref_id.starts_with("speedtest:metric:") { metrics = metrics + 1 }
+                    if el.ref_id.starts_with("speedtest:connection:") { info = info + 1 }
+                    if scenario == "speedtest-running" && el.ref_id == "speedtest:metric:1" { assert el.value == "Pending" }
+                    if scenario == "speedtest-result" && el.ref_id == "speedtest:connection:0" { assert el.label == "Network (ASN)" }
+                    if el.role is UiRole.Button && el.ref_id != "chrome:back" {
+                        let x = el.rect.x + el.rect.w * 0.5
+                        let y = el.rect.y + el.rect.h * 0.5
+                        assert view_hover_sig(vs, x, y, true) != 0
+                        assert (hit_test_footer_hint(vs, x, y) ?? "") == el.label
+                        if el.ref_id == "speedtest:run" { run = el.rect }
+                        n = n + 1
+                    }
+                }
+                assert metrics == (if st.live.speed.has_results() || st.live.speed.phase is SpeedPhase.Running { 3 } else { 0 })
+                assert info == metrics
+                assert n == (if st.live.speed.has_results() { 3 } else if st.live.speed.phase is SpeedPhase.Running { 1 } else { 2 })
+                if run.w > 0.0 {
+                    app_handle_mouse_down(mut st, mut vs, host, run.x + run.w * 0.5, run.y + run.h * 0.5, 0, 1000)
+                    assert st.live.speed.phase is SpeedPhase.Running
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,358 @@
+/// Unit tests for Switchblade's automatic updater policy, cadence/backoff, idle install gate,
+/// legacy settings.toml migration, watchdog/unwedge recovery, Linux Ed25519 verification,
+/// and full fetch->stage->ready->install flow.
+namespace switchblade
+
+priv const UPD_TEST_SHA1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const UPD_TEST_LIN_SHA: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const UPD_ED_SEED_HEX: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+priv const UPD_ED_PUB_HEX: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+priv fn upd_sample_manifest(ver: str, sha: str, rollout: u64) -> str {
+    "{\"schema\":1,\"app\":\"switchblade\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"sequence\":24,\"published_at\":\"2026-11-28T00:00:00Z\",\"release\":{\"version\":\"$ver\",\"rollout_percent\":$rollout,\"targets\":{\"macos-arm64\":{\"url\":\"/release/switchblade/files/$sha/Switchblade-$ver-macos-arm64.zip\",\"size\":2600000,\"sha256\":\"$sha\"}},\"distributions\":[{\"kind\":\"direct\"}]}}"
+}
+
+priv fn upd_multi_target_manifest(ver: str, mac_sha: str, lin_sha: str, rollout: u64) -> str {
+    "{\"schema\":1,\"app\":\"switchblade\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"sequence\":25,\"published_at\":\"2026-12-01T00:00:00Z\",\"release\":{\"version\":\"$ver\",\"rollout_percent\":$rollout,\"targets\":{\"macos-arm64\":{\"url\":\"/release/switchblade/files/$mac_sha/Switchblade-$ver-macos-arm64.zip\",\"size\":2600000,\"sha256\":\"$mac_sha\"},\"linux-x64\":{\"url\":\"/release/switchblade/files/$lin_sha/switchblade-$ver-linux-x64\",\"size\":19500000,\"sha256\":\"$lin_sha\"}},\"distributions\":[{\"kind\":\"direct\"}]}}"
+}
+
+priv fn upd_signed_linux_manifest(ver: str, lin_sha: str, sig_val: str) -> str {
+    let sig_part = if sig_val.len() > 0 { ",\"ed25519_sig\":\"$sig_val\"" } else { "" }
+    "{\"schema\":1,\"app\":\"switchblade\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"sequence\":26,\"published_at\":\"2026-12-02T00:00:00Z\",\"release\":{\"version\":\"$ver\",\"rollout_percent\":100,\"targets\":{\"linux-x64\":{\"url\":\"/release/switchblade/files/$lin_sha/switchblade-$ver-linux-x64\",\"size\":19500000,\"sha256\":\"$lin_sha\"$sig_part}},\"distributions\":[{\"kind\":\"direct\"}]}}"
+}
+
+priv fn upd_test_release_state(auto: bool) -> UpdateState {
+    let env = parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t0\t1\t\t")
+    let st = update_init_state(env, "/Users/test", auto, "dev", 5, 1000, .Live)
+    st.version = "0.2.0"
+    st.build_channel = "dev"
+    st
+}
+
+test "updater cadence and failure backoff cap at 60 minutes" {
+    assert update_check_interval_s("dev") == 600
+    assert update_check_interval_s("stable") == 3600
+    assert update_check_interval_s("beta") == 3600
+    assert update_next_check_after_s("dev", 0) == 600
+    assert update_next_check_after_s("stable", 0) == 3600
+    let expected: Vec<i64> = [300, 600, 1200, 2400, 3600, 3600]
+    for i: u64 in 0..expected.len() {
+        assert update_next_check_after_s("stable", i + 1) == expected[i]
+    }
+    assert update_next_check_after_s("stable", 99) == 3600
+}
+
+test "unattended install requires Ready, automatic, hidden panel, no display-sleep assertion, and 5 min idle" {
+    let ready = UpdateStatus.Ready { version: "0.2.1" }
+    assert update_may_install_unattended(ready, idle_s: 300)
+    assert !update_may_install_unattended(ready, idle_s: 300, display_sleep_prevented: true)
+    assert !update_may_install_unattended(ready, automatic: false, idle_s: 300)
+    assert !update_may_install_unattended(ready, panel_visible: true, idle_s: 300)
+    assert !update_may_install_unattended(ready, idle_s: 299)
+    assert !update_may_install_unattended(UpdateStatus.Available { version: "0.2.1" }, idle_s: 999)
+    assert !update_may_install_unattended(UpdateStatus.UpToDate, idle_s: 999)
+
+    assert !parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t400\t1\t\t").display_sleep_prevented
+    assert !parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t400\t1\t\t\t0").display_sleep_prevented
+    assert !parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t400\t1\t\t\t").display_sleep_prevented
+    assert !parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t400\t1\t\t\t2").display_sleep_prevented
+    assert parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t400\t1\t\t\t1").display_sleep_prevented
+    let esc_env = parse_update_env("5NZ4Q7NXJ4\t/Applications/My\\tApp.app\t0\t400\t1\tnot\\nwritable\thttps://anoma.ly/release\t1")
+    assert esc_env.bundle_path == "/Applications/My\tApp.app" && esc_env.display_sleep_prevented
+}
+
+test "macOS updater relaunches silently in the background and probes display-sleep assertions" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/update_mac.m")?
+        assert std.text.contains(m, "exec \\\"$3\\\" -g -n \\\"$2\\\" --args --background")
+        assert std.text.contains(m, "UPD_HEALTHY_UPTIME_NS")
+        assert std.text.contains(m, "upd_cleanup_previous_if_healthy")
+        assert std.text.contains(m, "upd_restore_previous_bundle")
+        assert std.text.contains(m, "IOPMCopyAssertionsStatus")
+        assert std.text.contains(m, "kIOPMAssertionTypePreventUserIdleDisplaySleep")
+        assert std.text.contains(m, "kIOPMAssertionTypeNoDisplaySleep")
+    }
+}
+
+test "legacy ~/.config/knife/settings.toml [updates] parses automatic and channel" {
+    let p1 = update_parse_legacy_settings_toml("[hotkeys]\ntoggle = \"alt+space\"\n\n[updates]\nautomatic = false # user\nchannel = \"beta\"\n")
+    assert p1.automatic == Option<bool>.Some(false)
+    assert p1.channel == Option<str>.Some("beta")
+
+    let p2 = update_parse_legacy_settings_toml("[updates]\nautomatic = \"no\"\nchannel = \"Beta!\"\n")
+    assert p2.automatic is .None && p2.channel is .None
+
+    let p3 = update_parse_legacy_settings_toml("[appearance]\nautomatic = false\n")
+    assert p3.automatic is .None
+}
+
+test "update_init_state gates on Anomaly Team ID, MDM policy, home dir, and demo/headless" {
+    let local_env = parse_update_env("LOCALDEV01\t/Applications/Switchblade.app\t0\t42\t1\t\t")
+    assert !update_init_state(local_env, "/Users/test", true, "dev", 12, 1000, .Live).enabled
+
+    let rel_env = parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t0\t42\t1\t\t")
+    let rel = update_init_state(rel_env, "/Users/test", true, "dev", 12, 1000, .Live)
+    assert rel.enabled && rel.status == UpdateStatus.Idle && rel.next_check_s == 1010
+    assert !update_init_state(rel_env, "", true, "dev", 12, 1000, .Live).enabled
+
+    let mdm_env = parse_update_env("5NZ4Q7NXJ4\t/Applications/Switchblade.app\t1\t42\t1\t\t")
+    assert !update_init_state(mdm_env, "/Users/test", true, "dev", 12, 1000, .Live).enabled
+    assert !update_init_state(rel_env, "/Users/test", true, "dev", 12, 1000, .Demo).enabled
+    assert !update_init_state(rel_env, "/Users/test", true, "dev", 12, 1000, .Headless).enabled
+    assert update_work_root_for_env(rel_env, "SWITCHBLADE_HOME=/tmp/sb-iso") == "/tmp/sb-iso/cache/updates"
+}
+
+test "updater state machine: check -> stage -> ready -> 304 -> install -> refused clears on new sha" {
+    let st = upd_test_release_state(true)
+    let a1 = update_begin_check(mut st, true, 1000)
+    assert st.status == UpdateStatus.Checking && st.busy_since_s == 1000
+    assert a1 == UpdateAction.Fetch {
+        url: "https://anoma.ly/release/switchblade/desktop/dev.json",
+        ua: "switchblade/dev/0.2.0",
+        etag: "",
+    }
+
+    let m1 = upd_sample_manifest("0.9.0-dev.1", UPD_TEST_SHA1, 100)
+    let r1 = update_apply_wire_event(mut st, "MANIFEST\t\"etag-1\"\t$m1", 1010)
+    assert st.status == UpdateStatus.Downloading { version: "0.9.0-dev.1" }
+    assert r1.action == UpdateAction.Stage {
+        url: "https://anoma.ly/release/switchblade/files/$UPD_TEST_SHA1/Switchblade-0.9.0-dev.1-macos-arm64.zip",
+        ua: "switchblade/dev/0.2.0",
+        sha256: UPD_TEST_SHA1,
+        size: 2600000,
+        version: "0.9.0-dev.1",
+        work_root: "/Users/test/Library/Caches/Switchblade/Updates",
+    }
+
+    let r2 = update_apply_wire_event(mut st, "STAGED\t0.9.0-dev.1\t$UPD_TEST_SHA1\t/tmp/switchblade-update-1\t/tmp/switchblade-update-1/unpacked/Switchblade.app", 1020)
+    assert st.status == UpdateStatus.Ready { version: "0.9.0-dev.1" }
+    assert r2.toast == "Switchblade 0.9.0-dev.1 is ready to install" && st.busy_since_s == 0
+
+    let a2 = update_begin_check(mut st, false, 1620)
+    assert a2 == UpdateAction.Fetch {
+        url: "https://anoma.ly/release/switchblade/desktop/dev.json",
+        ua: "switchblade/dev/0.2.0",
+        etag: "\"etag-1\"",
+    }
+    let r3 = update_apply_wire_event(mut st, "NOT_MODIFIED", 1621)
+    assert st.status == UpdateStatus.Ready { version: "0.9.0-dev.1" } && r3.action == UpdateAction.None
+
+    let a3 = update_begin_install(mut st, 1625)
+    assert st.status == UpdateStatus.Installing { version: "0.9.0-dev.1" }
+    assert a3 == UpdateAction.Install {
+        staged_app: "/tmp/switchblade-update-1/unpacked/Switchblade.app",
+        staged_dir: "/tmp/switchblade-update-1",
+        dest_app: "/Applications/Switchblade.app",
+        version: "0.9.0-dev.1",
+        sha256: UPD_TEST_SHA1,
+    }
+
+    let r4 = update_apply_wire_event(mut st, "INSTALL_ERR\t$UPD_TEST_SHA1\tswap refused", 1630)
+    assert st.status == UpdateStatus.Failed { message: "swap refused" }
+    assert r4.discard_dir == "/tmp/switchblade-update-1"
+
+    let sha2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let m2 = upd_sample_manifest("0.9.0-dev.2", sha2, 100)
+    let _ = update_begin_check(mut st, false, 2000)
+    let r5 = update_apply_wire_event(mut st, "MANIFEST\t\"etag-2\"\t$m2", 2005)
+    assert st.status == UpdateStatus.Downloading { version: "0.9.0-dev.2" } && r5.action is UpdateAction.Stage
+}
+
+test "updater rejects malformed manifest without poisoning ETag and unwedges on dispatch failure or timeout" {
+    let st = upd_test_release_state(true)
+    let _ = update_begin_check(mut st, true, 1000)
+    let r1 = update_apply_wire_event(mut st, "MANIFEST\t\"bad-etag\"\t{not json", 1005)
+    assert st.etag == "" && st.cached_manifest == "" && !st.status.is_busy() && r1.toast.len() > 0
+
+    let _ = update_begin_check(mut st, true, 1100)
+    let r2 = update_on_dispatch_failed(mut st, "host refused", 1100)
+    assert !st.status.is_busy() && r2.toast == "Couldn't update: host refused"
+
+    let _ = update_begin_check(mut st, false, 1200)
+    assert update_check_busy_timeout(mut st, 1500).toast == ""
+    assert st.status.is_busy()
+    let _ = update_check_busy_timeout(mut st, 1200 + UPDATE_BUSY_TIMEOUT_S)
+    assert !st.status.is_busy()
+}
+
+test "updater manual mode stops at Available and protocol rejects duplicate targets and // URLs" {
+    let st = upd_test_release_state(false)
+    let _ = update_begin_check(mut st, true, 1000)
+    let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let manifest = upd_sample_manifest("0.9.0-dev.2", sha, 100)
+    let r1 = update_apply_wire_event(mut st, "MANIFEST\t\"etag-2\"\t$manifest", 1010)
+    assert st.status == UpdateStatus.Available { version: "0.9.0-dev.2" } && r1.action == UpdateAction.None
+    let a2 = update_begin_install(mut st, 1015)
+    assert st.status == UpdateStatus.Downloading { version: "0.9.0-dev.2" } && a2 is UpdateAction.Stage
+
+    assert release_resolve_target_url("https://anoma.ly/release", "//evil.com/x") is .None
+    assert release_resolve_target_url("http://anoma.ly/release", "/release/switchblade/files/$sha/a.zip") is .None
+    let dup = "{\"schema\":1,\"app\":\"switchblade\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"sequence\":1,\"published_at\":\"2026-11-28T00:00:00Z\",\"release\":{\"version\":\"0.2.1\",\"rollout_percent\":100,\"targets\":{\"macos-arm64\":{\"url\":\"/release/switchblade/files/$sha/a.zip\",\"size\":10,\"sha256\":\"$sha\"},\"macos-arm64\":{\"url\":\"/release/switchblade/files/$sha/b.zip\",\"size\":10,\"sha256\":\"$sha\"}},\"distributions\":[{\"kind\":\"direct\"}]}}"
+    assert release_parse_manifest(dup) is .None
+}
+
+test "CLI accepts --background and --version and overrides round-trip auto_updates" {
+    let bg = parse_cli(["switchblade", "--demo", "--background"])
+    assert bg.demo && bg.start_hidden && bg.problem is .None
+
+    let ver = parse_cli(["switchblade", "--version"])
+    assert ver.show_version && ver.problem is .None
+
+    let o = OverrideStore.new()
+    o.auto_updates = false
+    o.auto_updates_set = true
+    let dec = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o))
+    assert !dec.auto_updates && dec.auto_updates_set
+}
+
+test "Linux UpdateEnv parsing, replaceable_ok and build_channel gating, rollout, and linux-x64 stage->install" {
+    let env_ok = parse_update_env("linux\t/home/alex/.local/bin/switchblade\t0\t320\t1\t\t")
+    assert env_ok.running_team == "linux"
+    assert env_ok.bundle_path == "/home/alex/.local/bin/switchblade"
+    assert !env_ok.disabled_by_policy && env_ok.idle_secs == 320 && env_ok.replaceable_ok
+
+    let local_off = update_init_state_with_build(env_ok, "/home/alex", true, "local", "local", 12, 1000, .Live)
+    assert !local_off.enabled && local_off.status == UpdateStatus.Off && local_off.target == "linux-x64"
+
+    let env_ov = parse_update_env("linux\t/home/alex/.local/bin/switchblade\t0\t320\t1\t\thttps://anoma.ly/release/switchblade")
+    let local_ov = update_init_state_with_build(env_ov, "/home/alex", true, "local", "local", 12, 1000, .Live)
+    assert local_ov.enabled && local_ov.channel == "dev" && local_ov.target == "linux-x64"
+    assert release_manifest_url(ReleaseManifestKey { service: local_ov.service.clone(), app: SWITCHBLADE_RELEASE_APP.clone(), artifact: SWITCHBLADE_RELEASE_ARTIFACT.clone(), channel: local_ov.channel.clone() }) == "https://anoma.ly/release/switchblade/desktop/dev.json"
+
+    let env_ro = parse_update_env("linux\t/usr/bin/switchblade\t0\t320\t0\t/usr/bin is not writable\t")
+    assert !update_init_state_with_build(env_ro, "/home/alex", true, "stable", "stable", 12, 1000, .Live).enabled
+
+    let env_off = parse_update_env("linux\t/home/alex/.local/bin/switchblade\t1\t320\t1\t\t")
+    assert !update_init_state_with_build(env_off, "/home/alex", true, "dev", "dev", 12, 1000, .Live).enabled
+
+    let mac_sha = "1111111111111111111111111111111111111111111111111111111111111111"
+    let manifest = upd_multi_target_manifest("0.1.0-dev.9", mac_sha, UPD_TEST_LIN_SHA, 25)
+
+    let st_def = update_init_state_with_build(env_ok, "/home/alex", true, "dev", "dev", 30, 1000, .Live)
+    st_def.version = "0.1.0-dev.8"
+    let _ = update_begin_check(mut st_def, false, 1000)
+    let r_def = update_apply_wire_event(mut st_def, "MANIFEST\t\"e1\"\t$manifest", 1005)
+    assert st_def.status == UpdateStatus.UpToDate && r_def.action == UpdateAction.None
+
+    let st = update_init_state_with_build(env_ok, "/home/alex", true, "dev", "dev", 10, 1000, .Live)
+    st.version = "0.1.0-dev.8"
+    assert st.enabled && st.target == "linux-x64" && st.work_root == "/home/alex/.cache/switchblade/updates"
+    let a1 = update_begin_check(mut st, true, 1000)
+    assert a1 == UpdateAction.Fetch {
+        url: "https://anoma.ly/release/switchblade/desktop/dev.json",
+        ua: "switchblade/dev/0.1.0-dev.8",
+        etag: "",
+    }
+    let r1 = update_apply_wire_event(mut st, "MANIFEST\t\"e1\"\t$manifest", 1005)
+    assert st.status == UpdateStatus.Downloading { version: "0.1.0-dev.9" }
+    assert r1.action == UpdateAction.Stage {
+        url: "https://anoma.ly/release/switchblade/files/$UPD_TEST_LIN_SHA/switchblade-0.1.0-dev.9-linux-x64",
+        ua: "switchblade/dev/0.1.0-dev.8",
+        sha256: UPD_TEST_LIN_SHA,
+        size: 19500000,
+        version: "0.1.0-dev.9",
+        work_root: "/home/alex/.cache/switchblade/updates",
+    }
+
+    let r2 = update_apply_wire_event(mut st, "STAGED\t0.1.0-dev.9\t$UPD_TEST_LIN_SHA\t/home/alex/.cache/switchblade/updates/stage-0.1.0-dev.9-abc123\t/home/alex/.cache/switchblade/updates/stage-0.1.0-dev.9-abc123/switchblade", 1015)
+    assert st.status == UpdateStatus.Ready { version: "0.1.0-dev.9" }
+    assert r2.toast == "Switchblade 0.1.0-dev.9 is ready to install"
+
+    let a2 = update_begin_install(mut st, 1020)
+    assert a2 == UpdateAction.Install {
+        staged_app: "/home/alex/.cache/switchblade/updates/stage-0.1.0-dev.9-abc123/switchblade",
+        staged_dir: "/home/alex/.cache/switchblade/updates/stage-0.1.0-dev.9-abc123",
+        dest_app: "/home/alex/.local/bin/switchblade",
+        version: "0.1.0-dev.9",
+        sha256: UPD_TEST_LIN_SHA,
+    }
+}
+
+test "Linux Ed25519 signature policy flips Required on pinned pubkey, fails closed on missing/tampered sigs, and stages valid sigs" {
+    assert update_sig_policy(true, "") == SignaturePolicy.Optional { pubkey_hex: "" }
+    assert update_sig_policy(true, UPD_ED_PUB_HEX) == SignaturePolicy.Required { pubkey_hex: UPD_ED_PUB_HEX }
+    assert update_sig_policy(false, UPD_ED_PUB_HEX) == SignaturePolicy.Optional { pubkey_hex: UPD_ED_PUB_HEX }
+
+    let env_ok = parse_update_env("linux\t/home/alex/.local/bin/switchblade\t0\t320\t1\t\t")
+    let st = update_init_state_with_build(env_ok, "/home/alex", true, "dev", "dev", 10, 1000, .Live)
+    st.version = "0.1.0-dev.8"
+    st.sig_policy = update_sig_policy(true, UPD_ED_PUB_HEX)
+
+    // Missing signature under Required fails closed without caching ETag or staging
+    let unsigned_m = upd_signed_linux_manifest("0.1.0-dev.9", UPD_TEST_LIN_SHA, "")
+    let _ = update_begin_check(mut st, true, 1000)
+    let r_miss = update_apply_wire_event(mut st, "MANIFEST\t\"e-unsig\"\t$unsigned_m", 1005)
+    assert st.status == UpdateStatus.Failed { message: "release manifest signature verification failed" }
+    assert r_miss.action == UpdateAction.None && st.etag == "" && st.cached_manifest == ""
+
+    // Valid signature over canonical linux-x64 target payload stages cleanly
+    let seed = release_decode_ed25519_pubkey(UPD_ED_SEED_HEX) ?? [0; 32]
+    let payload = release_target_payload("0.1.0-dev.9", "linux-x64", UPD_TEST_LIN_SHA, 19500000)
+    let sig_bytes = std.crypto.ed25519_sign(seed, std.bytes.of_str(payload))
+    let sig_hex = std.text.to_hex(sig_bytes)
+    let signed_m = upd_signed_linux_manifest("0.1.0-dev.9", UPD_TEST_LIN_SHA, sig_hex)
+
+    // Tampered signature also fails under Optional
+    let bad_bytes = sig_bytes.clone()
+    bad_bytes[0] = bad_bytes[0] ^ 0x80
+    let tampered_m = upd_signed_linux_manifest("0.1.0-dev.9", UPD_TEST_LIN_SHA, std.text.to_hex(bad_bytes))
+    let st_opt = update_init_state_with_build(env_ok, "/home/alex", true, "dev", "dev", 10, 1000, .Live)
+    st_opt.version = "0.1.0-dev.8"
+    st_opt.sig_policy = SignaturePolicy.Optional { pubkey_hex: UPD_ED_PUB_HEX }
+    let _ = update_begin_check(mut st_opt, true, 1000)
+    let r_tamp = update_apply_wire_event(mut st_opt, "MANIFEST\t\"e-tamp\"\t$tampered_m", 1005)
+    assert st_opt.status == UpdateStatus.Failed { message: "release manifest signature verification failed" }
+    assert r_tamp.action == UpdateAction.None && st_opt.etag == ""
+
+    let _ = update_begin_check(mut st, true, 1310)
+    let r_ok = update_apply_wire_event(mut st, "MANIFEST\t\"e-sig\"\t$signed_m", 1315)
+    assert st.etag == "\"e-sig\"" && st.status == UpdateStatus.Downloading { version: "0.1.0-dev.9" }
+    assert r_ok.action is UpdateAction.Stage
+}
+
+test "updater retries same SHA after transient INSTALL_ERR and permanently refuses verification failures" {
+    assert update_is_verification_failure("invalid code signature")
+    assert update_is_verification_failure("release manifest signature verification failed")
+    assert update_is_verification_failure("signed by team EVILTEAM01, not 5NZ4Q7NXJ4")
+    assert update_is_verification_failure("SHA-256 verification failed")
+    assert update_is_verification_failure("staged executable failed SHA-256 or ELF verification")
+    assert update_is_verification_failure("Gatekeeper rejected the update")
+    assert update_is_verification_failure("unexpected bundle id com.example.bad")
+    assert update_is_verification_failure("version mismatch (got 0.1.0, expected 0.2.0)")
+    assert !update_is_verification_failure("/Applications/Switchblade.app is not writable")
+    assert !update_is_verification_failure("atomic swap failed (Resource busy)")
+    assert !update_is_verification_failure("relaunch failed, rolled back (spawn error)")
+    assert !update_is_verification_failure("Switchblade 0.9.0-dev.1 is installed; quit and reopen (relaunch failed)")
+
+    let st = upd_test_release_state(true)
+    let m1 = upd_sample_manifest("0.9.0-dev.1", UPD_TEST_SHA1, 100)
+    let _ = update_begin_check(mut st, false, 1000)
+    let _ = update_apply_wire_event(mut st, "MANIFEST\t\"etag-1\"\t$m1", 1005)
+    let _ = update_apply_wire_event(mut st, "STAGED\t0.9.0-dev.1\t$UPD_TEST_SHA1\t/tmp/sb-upd-1\t/tmp/sb-upd-1/Switchblade.app", 1010)
+    let _ = update_begin_install(mut st, 1015)
+
+    // Transient error: must NOT latch st.refused, and next 304 check must re-stage the same SHA.
+    let tr = update_apply_wire_event(mut st, "INSTALL_ERR\t$UPD_TEST_SHA1\t/Applications/Switchblade.app is not writable", 1020)
+    assert tr.discard_dir == "/tmp/sb-upd-1"
+    assert st.refused is .None
+    assert st.failures == 1 && st.next_check_s == 1320
+    let _ = update_begin_check(mut st, false, 1320)
+    let retry_res = update_apply_wire_event(mut st, "NOT_MODIFIED", 1321)
+    assert st.status == UpdateStatus.Downloading { version: "0.9.0-dev.1" }
+    assert retry_res.action is UpdateAction.Stage
+
+    // Verification failure: MUST permanently latch st.refused for UPD_TEST_SHA1 until a new SHA ships.
+    let _ = update_apply_wire_event(mut st, "STAGED\t0.9.0-dev.1\t$UPD_TEST_SHA1\t/tmp/sb-upd-2\t/tmp/sb-upd-2/Switchblade.app", 1330)
+    let _ = update_begin_install(mut st, 1335)
+    let vf = update_apply_wire_event(mut st, "INSTALL_ERR\t$UPD_TEST_SHA1\tsigned by team EVILTEAM01, not 5NZ4Q7NXJ4", 1340)
+    assert vf.discard_dir == "/tmp/sb-upd-2"
+    if st.refused is .Some(rf) {
+        assert rf.sha256 == UPD_TEST_SHA1
+    } else {
+        assert false
+    }
+    let _ = update_begin_check(mut st, true, 1700)
+    let blocked = update_apply_wire_event(mut st, "NOT_MODIFIED", 1701)
+    assert st.status == UpdateStatus.Failed { message: "signed by team EVILTEAM01, not 5NZ4Q7NXJ4" }
+    assert blocked.action == UpdateAction.None
+}

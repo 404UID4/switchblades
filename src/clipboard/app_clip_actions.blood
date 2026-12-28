@@ -1,0 +1,86 @@
+/// Clipboard History's #182 actions at the app layer: capturing the RTF and HTML that came with a
+/// recorded clip, pasting and copying a clip with them (or as plain text), Save as Snippet, and Ask AI
+/// About This Clip, which opens Ask AI with the clip attached as context.
+namespace switchblade
+
+/// Keep the RTF and HTML beside the text the poll just recorded on the newest clip.
+priv fn app_clip_capture_rich(mut st: LauncherState, host: HostHandle) needs { Clipboard } {
+    let rtf = host_clipboard_read_rich(host, ClipRichFormat.Rtf)
+    let html = host_clipboard_read_rich(host, ClipRichFormat.Html)
+    let _ = ClipboardHistory.set_top_rich(mut st.clipboard, rtf, html)
+}
+
+/// Paste text with its rich flavors and hide; without Accessibility the primer copies them, and a
+/// refused paste copies them instead.
+priv fn app_paste_back_rich(mut st: LauncherState, host: HostHandle, e: ClipEntry, label: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Pasted $label", now_ns)
+    } else if app_ax_primer_if_untrusted(mut st, host, e.text, false) {
+        let _ = host_write_clipboard_rich(host, e.text, e.rtf, e.html)
+    } else if host_ax_paste_back_rich(host, e.text, e.rtf, e.html) {
+        app_hide(mut st, host)
+    } else if host_write_clipboard_rich(host, e.text, e.rtf, e.html) || host_write_clipboard_as(host, e.text, ClipboardWriteKind.Standard) {
+        app_set_toast(mut st, "Copied $label", now_ns)
+    } else {
+        app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+    }
+}
+
+/// Paste clip `ci` into the app Switchblade was summoned over: an image its file, text with its RTF and
+/// HTML when `style` is Rich and it has them, else its plain text. False when an image file is missing.
+priv fn app_paste_clip(mut st: LauncherState, host: HostHandle, ci: u64, style: ClipPasteStyle, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let e = st.clipboard.items[ci].clone()
+    if e.kind is ClipKind.Image {
+        app_paste_back_image(mut st, host, e.image_path, now_ns)
+    } else if style is ClipPasteStyle.Rich && clip_has_rich(e) {
+        app_paste_back_rich(mut st, host, e, label, now_ns)
+        true
+    } else {
+        app_paste_back_text(mut st, host, e.text, label, false, now_ns)
+        true
+    }
+}
+
+/// Copy text clip `ci` with its rich flavors when it has them.
+priv fn app_copy_clip_text(st: LauncherState, host: HostHandle, ci: u64) needs { Clipboard } {
+    let e = st.clipboard.items[ci].clone()
+    if !(clip_has_rich(e) && host_write_clipboard_rich(host, e.text, e.rtf, e.html)) {
+        host_write_clipboard(host, e.text)
+    }
+}
+
+/// Save as Snippet: open the snippet editor over Clipboard, prefilled from text clip `ci`.
+priv fn app_clip_save_snippet(mut st: LauncherState, ci: u64, now_ns: u64) {
+    let e = st.clipboard.items[ci].clone()
+    if (e.kind is ClipKind.Image) || clip_is_blank(e.text) {
+        app_set_toast(mut st, "No text to save as a snippet", now_ns)
+    } else {
+        ActionsMenuState.close(mut st.overlay.actions)
+        SnippetEditorState.open_from_text(mut st.overlay.snip_ed, st.catalog.snippets, e.text)
+        st.dirty = true
+    }
+}
+
+/// Ask AI About This Clip on the selected Clipboard row (⌘J or ⌘K).
+priv fn app_clip_ask_selected(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_selected_item_idx(st) ?? return ()
+    app_clip_ask_ai(mut st, mut vs, host, ci, now_ns)
+}
+
+/// Ask AI About This Clip: open Ask AI on a fresh thread with clip `ci` attached as clipboard context,
+/// ready for a question. A run in progress or an AI command result is set aside the way New Thread does.
+priv fn app_clip_ask_ai(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ci: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ctx_text = clip_ai_context(st.clipboard.items[ci])
+    if ctx_text.len() == 0 {
+        app_set_toast(mut st, "No text to ask about", now_ns)
+        return ()
+    }
+    app_ai_cancel_paste(mut st, host)
+    if st.chat.turns.len() > 0 || ChatState.is_live(st.chat) || app_ai_result_open(st) || ChatState.is_adopted(st.chat) {
+        app_chat_new_thread(mut st, host, now_ns)
+    }
+    st.chat.ctx = ContextAttachment.from_clipboard_text(ctx_text)
+    st.live.chat_ctx_dismissed = false
+    app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+    app_set_toast(mut st, "Attached the clip · ask anything", now_ns)
+}

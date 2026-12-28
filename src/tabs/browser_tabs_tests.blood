@@ -1,0 +1,257 @@
+/// Unit tests for Open Browser Tabs: TABS_V1 parsing, host extraction, filtering and ranking, the
+/// Root trigger, optimistic close shifting, and the demo fixture.
+namespace switchblade
+
+test "Windows accessibility tabs match by title without offering an empty URL or close command" {
+    let list = tabs_parse_tsv("TABS_V1\nTAB\tmsedge.exe\tEdge\t5189\t17\t1\tSwitchblade docs\t\tfocus\n")
+    assert list.len() == 1 && list[0].active && list[0].tab_idx == 17
+    let filtered = tabs_filter(list, "edge docs")
+    assert filtered.len() == 1
+    let tabs = TabsState { status: .Ready, items: list, filtered }
+    let actions = build_tabs_view_actions(tabs)
+    assert actions.len() == 2 && actions[0].kind is RowActionKind.TabFocus
+    assert actions[1].kind is RowActionKind.TabRefresh && actions[1].shortcut == "⌘R"
+    let rows = tabs_parse_tsv("TAB\tbrave.exe\tBrave\t9\t40\t1\tA\t\tclose\nTAB\tbrave.exe\tBrave\t9\t43\t0\tB\t\tclose\n")
+    let state = TabsState { items: rows }
+    TabsState.remove_tab(mut state, "brave.exe", 9, 40)
+    assert state.items.len() == 1 && state.items[0].tab_idx == 43 && state.items[0].can_close
+}
+
+/// A small TABS_V1 payload with a Chromium window, a second Chromium window, and a Safari window.
+priv fn tabs_test_payload() -> str {
+    let raw: str = "TABS_V1\n"
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t1\t0\tRelease notes\thttps://example.com/rust\n")
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t2\t1\tRust ownership deep dive\thttps://blog.example.com/post\n")
+    raw.push("TAB\tcom.apple.Safari\tSafari\t1\t1\t0\tReading list\thttps://rust-lang.org/learn\n")
+    raw.push("TAB\tcom.apple.Safari\tSafari\t1\t2\t1\tUnrelated title\thttps://example.com/rust-weekly\n")
+    raw
+}
+
+/// The position of `v` in `xs`, or 999 when it is absent.
+priv fn tabs_test_pos(xs: Vec<u64>, v: u64) -> u64 {
+    for i: u64 in 0..xs.len() {
+        if xs[i] == v { break i }
+    } else {
+        999
+    }
+}
+
+test "tabs_parse_tsv decodes TABS_V1 rows with clean hosts, indices and lowercase needles" {
+    let raw: str = "TABS_V1\r\n"
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t2\t1\tPull Requests · GitHub\tHTTPS://WWW.GitHub.com/anomalyco/switchblade/pulls?q=open\r\n")
+    raw.push("TAB\tcom.apple.Safari\tSafari\t2\t1\t0\tKagi Search\thttps://kagi.com/search#tabs\r\n")
+    let tabs = tabs_parse_tsv(raw)
+    assert tabs.len() == 2
+    assert tabs[0].bundle == "com.brave.Browser"
+    assert tabs[0].browser == "Brave Browser"
+    assert tabs[0].win_idx == 1
+    assert tabs[0].tab_idx == 2
+    assert tabs[0].active
+    assert tabs[0].title == "Pull Requests · GitHub"
+    assert tabs[0].title_lower == "pull requests · github"
+    assert tabs[0].url == "HTTPS://WWW.GitHub.com/anomalyco/switchblade/pulls?q=open"
+    assert tabs[0].url_lower == "https://www.github.com/anomalyco/switchblade/pulls?q=open"
+    assert tabs[0].host == "github.com"
+    assert tabs[1].bundle == "com.apple.Safari"
+    assert !tabs[1].active
+    assert tabs[1].host == "kagi.com"
+}
+
+test "tabs_parse_tsv drops short, blank, header-only and index-less rows" {
+    let raw: str = "TABS_V1\n"
+    raw.push("TAB\tonly\tthree\n")
+    raw.push("TAB\t\tBrave Browser\t1\t1\t0\tEmpty bundle\thttps://example.com/\n")
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t0\t1\t0\tNo window\thttps://example.com/\n")
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t0\t0\tNo tab\thttps://example.com/\n")
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t3\t0\t\t\n")
+    raw.push("HELLO\tworld\n")
+    let tabs = tabs_parse_tsv(raw)
+    assert tabs.len() == 0
+    assert tabs_parse_tsv("").len() == 0
+    assert tabs_parse_tsv("TABS_V1\n").len() == 0
+}
+
+test "tabs_host_from_url keeps a clean lowercase host and rejects non-web URLs" {
+    assert tabs_host_from_url("https://github.com/anomalyco/switchblade") == "github.com"
+    assert tabs_host_from_url("https://www.Example.COM/Path?q=1#frag") == "example.com"
+    assert tabs_host_from_url("http://localhost:5173/tabs") == "localhost"
+    assert tabs_host_from_url("https://user:pw@Example.COM:8443/x") == "example.com"
+    assert tabs_host_from_url("https://example.com") == "example.com"
+    assert tabs_host_from_url("ftp://example.com/x") == ""
+    assert tabs_host_from_url("about:blank") == ""
+    assert tabs_host_from_url("") == ""
+}
+
+test "tabs_subtitle drops the scheme for www. hosts and bare hosts alike" {
+    let raw: str = "TABS_V1\n"
+    raw.push("TAB\tcom.apple.Safari\tSafari\t1\t1\t1\tVideo\thttps://www.youtube.com/watch?v=abc123\n")
+    raw.push("TAB\tcom.apple.Safari\tSafari\t1\t2\t0\tDocs\thttps://blood-lang.dev/docs\n")
+    raw.push("TAB\tcom.apple.Safari\tSafari\t1\t3\t0\tPlain\thttp://www.example.org/path\n")
+    let tabs = tabs_parse_tsv(raw)
+    assert tabs.len() == 3
+    assert tabs[0].host == "youtube.com"
+    assert tabs_subtitle(tabs[0]) == "www.youtube.com/watch?v=abc123"
+    assert tabs_subtitle(tabs[1]) == "blood-lang.dev/docs"
+    assert tabs[2].host == "example.org"
+    assert tabs_subtitle(tabs[2]) == "www.example.org/path"
+}
+
+test "tabs_filter ranks the active tab and title matches above URL-only matches" {
+    let items = tabs_parse_tsv(tabs_test_payload())
+    assert items.len() == 4
+    let hits = tabs_filter(items, "rust")
+    assert tabs_test_pos(hits, 1) == 0
+    assert tabs_test_pos(hits, 3) < tabs_test_pos(hits, 2)
+    assert tabs_test_pos(hits, 2) < tabs_test_pos(hits, 0)
+    assert hits.len() == 4
+    let none = tabs_filter(items, "zebra")
+    assert none.len() == 0
+}
+
+test "tabs_filter matches every term across title, host, URL and browser, case-insensitively" {
+    let items = tabs_parse_tsv(tabs_test_payload())
+    let title_only = tabs_filter(items, "OWNERSHIP")
+    assert title_only.len() == 1
+    assert title_only[0] == 1
+    let host_only = tabs_filter(items, "RUST-LANG")
+    assert host_only.len() == 1
+    assert host_only[0] == 2
+    let browser_only = tabs_filter(items, "safari")
+    assert browser_only.len() == 2
+    let two_terms = tabs_filter(items, "rust blog")
+    assert two_terms.len() == 1
+    assert two_terms[0] == 1
+    assert tabs_filter(items, "").len() == 4
+}
+
+test "tabs_parse_root_trigger accepts tab and tabs and ignores ordinary words" {
+    if tabs_parse_root_trigger("tab rust ownership") is .Some(q) {
+        assert q == "rust ownership"
+    } else {
+        assert false
+    }
+    if tabs_parse_root_trigger("  TABS  pull request  ") is .Some(q) {
+        assert q == "pull request"
+    } else {
+        assert false
+    }
+    if tabs_parse_root_trigger("browser metal") is .Some(q) {
+        assert q == "metal"
+    } else {
+        assert false
+    }
+    assert tabs_parse_root_trigger("tab") is .None
+    assert tabs_parse_root_trigger("tabs") is .None
+    assert tabs_parse_root_trigger("table view") is .None
+    assert tabs_parse_root_trigger("tabbed interface") is .None
+    assert tabs_parse_root_trigger("hello world") is .None
+}
+
+test "TabsState.remove_tab shifts later siblings in its window and clamps selection" {
+    let st = TabsState.demo()
+    assert st.items.len() == 6
+    st.selected = 5
+    TabsState.remove_tab(mut st, "com.brave.Browser", 1, 2)
+    assert st.items.len() == 5
+    assert st.filtered.len() == 5
+    assert st.selected == 4
+    assert st.items[0].tab_idx == 1
+    assert st.items[1].tab_idx == 2
+    assert st.items[1].title_lower == "metal best practices — resource storage modes"
+    assert st.items[2].bundle == "com.apple.Safari"
+    assert st.items[2].tab_idx == 1
+    assert st.items[4].tab_idx == 3
+}
+
+test "TabsState.remove_tab leaves another window's indices alone" {
+    let raw: str = "TABS_V1\n"
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t1\t1\tOne\thttps://example.com/one\n")
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t1\t2\t0\tTwo\thttps://example.com/two\n")
+    raw.push("TAB\tcom.brave.Browser\tBrave Browser\t2\t1\t1\tOther window\thttps://example.com/three\n")
+    let st = TabsState {
+        status: TabsStatus.Ready,
+        items: tabs_parse_tsv(raw),
+        filtered: [],
+        selected: 0,
+        last_fetched_s: 0,
+    }
+    st.filtered = tabs_filter(st.items, "")
+    TabsState.remove_tab(mut st, "com.brave.Browser", 1, 1)
+    assert st.items.len() == 2
+    assert st.items[0].win_idx == 1
+    assert st.items[0].tab_idx == 1
+    assert st.items[0].title == "Two"
+    assert st.items[1].win_idx == 2
+    assert st.items[1].tab_idx == 1
+    let missing = TabsState.demo()
+    TabsState.remove_tab(mut missing, "com.brave.Browser", 9, 9)
+    assert missing.items.len() == 6
+    assert missing.filtered.len() == 6
+    let empty_filtered = TabsState.demo()
+    empty_filtered.filtered = []
+    empty_filtered.selected = 3
+    TabsState.remove_tab(mut empty_filtered, "com.brave.Browser", 1, 1)
+    assert empty_filtered.items.len() == 5 && empty_filtered.selected == 0
+}
+
+test "render_browser_tabs_view draws rows, a right-aligned count and the footer under a fixed measure" {
+    let vs = LauncherViewState.new()
+    let tabs = TabsState.demo()
+    let full_clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    provide { TextMeasure.Fixed } {
+        render_browser_tabs_view(mut vs, GlassConfig {}, tabs, "", 0.0, 0.0, FrameOptions { mode: ViewMode.Root, headless: true }, ActionsMenuState {}, "", full_clip)
+    }
+    assert vs.buffers.quads.len() > 8
+    assert vs.buffers.runs.len() > 8
+    assert vs.icons.len() > 0
+    let txt = bytes_into_str(vs.text)
+    assert std.text.contains(txt, "Pull request #482")
+    assert std.text.contains(txt, "github.com/anomalyco/switchblade/pull/482")
+    assert std.text.contains(txt, "Brave")
+    assert std.text.contains(txt, "Switch")
+    assert std.text.contains(txt, "Copy URL")
+    assert tabs_list_viewport(6).count == 6
+    if hit_test_tab_row(PANEL_W * 0.5, LIST_TOP + 10.0, 0.0, 6) is .Some(row) {
+        assert row == 0
+    } else {
+        assert false
+    }
+    assert hit_test_tab_row(4.0, LIST_TOP + 10.0, 0.0, 6) is .None
+    assert vt_find_run(vs, "6") is .Some(count) && vt_rect(count.rect).right() == PANEL_W - SPINE_X
+    assert !txt.contains("Refresh") && view_hover_sig(vs, PANEL_W - 42.0, HEADER_H * 0.5, true) == 0
+}
+
+test "render_browser_tabs_view explains an unsupported platform and still draws its footer" {
+    let vs = LauncherViewState.new()
+    let tabs = TabsState { status: TabsStatus.Unsupported, items: [], filtered: [], selected: 0, last_fetched_s: 0 }
+    let full_clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    provide { TextMeasure.Fixed } {
+        render_browser_tabs_view(mut vs, GlassConfig {}, tabs, "", 0.0, 0.0, FrameOptions { mode: ViewMode.Root, headless: true }, ActionsMenuState {}, "", full_clip)
+    }
+    let txt = bytes_into_str(vs.text)
+    assert std.text.contains(txt, "Browser tabs unavailable")
+    assert txt.contains("Actions") && !txt.contains("Refresh")
+    assert vs.buffers.runs.len() > 2
+}
+
+test "TabsState.demo is six public developer tabs across Brave and Safari" {
+    let st = TabsState.demo()
+    assert st.status is TabsStatus.Ready
+    assert st.items.len() == 6
+    assert st.filtered.len() == 6
+    assert st.selected == 0
+    let active: u64 = 0
+    for t in st.items {
+        if t.active { active = active + 1 }
+        assert t.bundle == "com.brave.Browser" || t.bundle == "com.apple.Safari"
+        assert t.win_idx == 1
+        assert t.tab_idx >= 1 && t.tab_idx <= 3
+        assert t.host.len() > 0
+        assert std.text.starts_with(t.url, "https://") || std.text.starts_with(t.url, "http://")
+        assert std.text.contains(t.url_lower, t.host)
+    }
+    assert active == 2
+    assert st.items[0].host == "github.com"
+    assert st.items[1].host == "blood-lang.dev"
+    assert st.items[4].host == "localhost"
+}

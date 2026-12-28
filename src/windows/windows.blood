@@ -1,0 +1,237 @@
+/// Switch Window domain model: the WINS_V1 wire parser, MRU-preserving multi-term filtering and
+/// ranking, cyclic stepping for the opt-in app switcher (Cmd+Tab / Cmd+` on macOS, Alt+Tab /
+/// Alt+Shift+Tab on Windows), optimistic close/minimize bookkeeping, and privacy-safe demo fixtures.
+/// Pure Blood with no host dependencies.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum WindowsStatus {
+    Idle,
+    Loading,
+    Ready,
+    Unsupported,
+}
+
+priv const WIN_FLAG_ON_SCREEN: u64 = 1
+priv const WIN_FLAG_MINIMIZED: u64 = 2
+priv const WIN_FLAG_FRONTMOST: u64 = 4
+priv const WIN_FLAG_HIDDEN_APP: u64 = 8
+
+/// The most rows one WINS_V1 payload may contribute.
+priv const WINDOWS_MAX_ITEMS: u64 = 256
+
+pub struct OpenWindow {
+    pub wid: u64 = 0
+    pub pid: u64 = 0
+    pub bundle: str = ""
+    pub app: str = ""
+    pub app_lower: str = ""
+    pub app_path: str = ""
+    pub title: str = ""
+    pub title_lower: str = ""
+    pub on_screen: bool = true
+    pub minimized: bool = false
+    pub frontmost_app: bool = false
+    pub hidden_app: bool = false
+    pub mru_rank: u64 = 0
+}
+
+pub struct WindowsState {
+    pub status: WindowsStatus = WindowsStatus.Idle
+    pub items: Vec<OpenWindow> = []
+    pub filtered: Vec<u64> = []
+    pub selected: u64 = 0
+    pub last_fetched_s: i64 = 0
+    /// True while the user is holding Cmd (macOS) or Alt (Windows) during an opt-in app-switcher
+    /// gesture: releasing it focuses the selected window and hides the panel unless pinned open.
+    pub cmd_tab_hold: bool = false
+    /// When non-zero, filters to windows belonging to this process (Cmd+` same-app switcher).
+    pub same_app_pid: u64 = 0
+    /// Deferred selection step for an ultra-fast Cmd+Tab before the first enumeration lands.
+    pub pending_step: i64 = 0
+    /// Deferred commit if Cmd was already released before the first enumeration finished.
+    pub commit_on_ready: bool = false
+    /// Save-layout naming editor over the Switch Window list (macOS ⌘K).
+    pub layout_ed: WinLayoutEditorState = WinLayoutEditorState {}
+}
+
+@derive(Copy)
+pub struct WinHit {
+    pub idx: u64
+    pub score: i64
+}
+
+/// Parse a WINS_V1 payload from `windows_mac.m`:
+/// `WINS_V1\n` then `WIN\t<wid>\t<pid>\t<bundle>\t<app>\t<app_path>\t<title>\t<flags>\t<mru_rank>\n`.
+priv fn windows_parse_tsv(raw: str) -> Vec<OpenWindow> {
+    let out: Vec<OpenWindow> = []
+    if raw.len() == 0 { return out }
+    for raw_ln in std.text.split(raw, "\n") {
+        let ln = strip_cr(raw_ln)
+        if ln.len() == 0 || ln == "WINS_V1" { continue }
+        if !std.text.starts_with(ln, "WIN\t") { continue }
+        let f = std.text.split(ln, "\t")
+        if f.len() < 9 { continue }
+        let wid = std.num.parse_u64(f[1]) ?? 0
+        let pid = std.num.parse_u64(f[2]) ?? 0
+        if pid == 0 { continue }
+        let app = f[4]
+        let title = f[6]
+        if app.len() == 0 && title.len() == 0 { continue }
+        let flags = std.num.parse_u64(f[7]) ?? 0
+        let mru_rank = std.num.parse_u64(f[8]) ?? out.len()
+        if out.len() >= WINDOWS_MAX_ITEMS { break () }
+        out.push(OpenWindow {
+            wid,
+            pid,
+            bundle: f[3].clone(),
+            app: app.clone(),
+            app_lower: std.text.lower(app),
+            app_path: f[5].clone(),
+            title: title.clone(),
+            title_lower: std.text.lower(title),
+            on_screen: (flags & WIN_FLAG_ON_SCREEN) != 0,
+            minimized: (flags & WIN_FLAG_MINIMIZED) != 0,
+            frontmost_app: (flags & WIN_FLAG_FRONTMOST) != 0,
+            hidden_app: (flags & WIN_FLAG_HIDDEN_APP) != 0,
+            mru_rank,
+        })
+    }
+    out
+}
+
+priv fn windows_matches(it: OpenWindow, terms: Vec<str>) -> bool {
+    let bundle_low = std.text.lower(it.bundle)
+    for term in terms {
+        if !std.text.contains(it.title_lower, term)
+            && !std.text.contains(it.app_lower, term)
+            && !std.text.contains(bundle_low, term) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+/// Relevance score for a matched window: app prefix/word hits and title hits outrank bundle hits,
+/// with MRU rank as a gentle tiebreaker so recent windows stay near the top.
+priv fn windows_match_score(it: OpenWindow, terms: Vec<str>) -> i64 {
+    let score: i64 = 0
+    let title_hits: u64 = 0
+    for term in terms {
+        if std.text.starts_with(it.app_lower, term) {
+            score = score + 50
+        } else if std.text.contains(it.app_lower, term) {
+            score = score + 30
+        }
+        if std.text.starts_with(it.title_lower, term) {
+            score = score + 45
+            title_hits = title_hits + 1
+        } else if std.text.contains(it.title_lower, term) {
+            score = score + 28
+            title_hits = title_hits + 1
+        } else {
+            score = score + 4
+        }
+    }
+    if terms.len() > 0 && title_hits == terms.len() { score = score + 25 }
+    if it.on_screen && !it.minimized { score = score + 10 }
+    score
+}
+
+/// Filter and rank `items` by `query` (and optional `same_app_pid` when `!= 0`).
+/// When `query` is blank, exact MRU order from `items` is preserved.
+priv fn windows_filter(items: Vec<OpenWindow>, query: str, same_app_pid: u64) -> Vec<u64> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 {
+        let out: Vec<u64> = []
+        for i: u64 in 0..items.len() {
+            if same_app_pid == 0 || items[i].pid == same_app_pid {
+                out.push(i)
+            }
+        }
+        return out
+    }
+    let terms = split_query_terms(std.text.lower(trimmed))
+    let hits: Vec<WinHit> = []
+    for i: u64 in 0..items.len() {
+        if same_app_pid != 0 && items[i].pid != same_app_pid { continue }
+        if windows_matches(items[i], terms) {
+            hits.push(WinHit { idx: i, score: windows_match_score(items[i], terms) })
+        }
+    }
+    for i: u64 in 1..hits.len() {
+        let cur = hits[i]
+        let j: u64 = i
+        while j > 0 && (hits[j - 1].score < cur.score
+            || (hits[j - 1].score == cur.score && hits[j - 1].idx > cur.idx)) {
+            hits[j] = hits[j - 1]
+            j = j - 1
+        }
+        hits[j] = cur
+    }
+    let out: Vec<u64> = []
+    for h in hits { out.push(h.idx) }
+    out
+}
+
+/// Cyclic selection step used by Cmd+Tab (+1) and Cmd+Shift+Tab (-1).
+priv fn windows_step_index(cur: u64, count: u64, delta: i64) -> u64 {
+    if count == 0 { return 0 }
+    let n = count.to_i64()
+    let rem = ((cur.to_i64() + delta) % n + n) % n
+    rem.to_u64()
+}
+
+/// The frontmost external process PID in `items` (for Cmd+` same-app filtering), or 0 if empty.
+priv fn windows_frontmost_pid(items: Vec<OpenWindow>) -> u64 {
+    for it in items {
+        if it.frontmost_app && it.pid != 0 { return it.pid }
+    }
+    if items.len() > 0 { items[0].pid } else { 0 }
+}
+
+/// Optimistically remove a closed window from `items` so the row disappears immediately.
+pub fn WindowsState.remove_window(mut w: WindowsState, wid: u64, pid: u64) {
+    let next: Vec<OpenWindow> = []
+    for it in w.items {
+        if it.wid == wid && it.pid == pid { continue }
+        next.push(it.clone())
+    }
+    w.items = next
+}
+
+/// Optimistically remove every window belonging to a quit application.
+pub fn WindowsState.remove_app(mut w: WindowsState, pid: u64) {
+    let next: Vec<OpenWindow> = []
+    for it in w.items {
+        if it.pid == pid { continue }
+        next.push(it.clone())
+    }
+    w.items = next
+}
+
+/// Optimistically flip the minimized badge of a window.
+pub fn WindowsState.toggle_minimized(mut w: WindowsState, wid: u64, pid: u64) {
+    for i: u64 in 0..w.items.len() {
+        if w.items[i].wid == wid && w.items[i].pid == pid {
+            w.items[i].minimized = !w.items[i].minimized
+            if w.items[i].minimized { w.items[i].on_screen = false } else { w.items[i].on_screen = true }
+            break ()
+        }
+    }
+}
+
+/// Privacy-safe synthetic fixture for `--demo` and headless proofs.
+pub fn WindowsState.demo() -> WindowsState {
+    let raw = "WINS_V1\nWIN\t101\t2001\tcom.apple.Terminal\tTerminal\t\t~/projects/switchblade — zsh\t5\t0\nWIN\t102\t2002\tcom.apple.Safari\tSafari\t\tDesign Tokens — Documentation\t1\t1\nWIN\t103\t2003\tcom.apple.Notes\tNotes\t\tRelease Checklist\t1\t2\nWIN\t104\t2001\tcom.apple.Terminal\tTerminal\t\tLogs — tail -f\t1\t3\nWIN\t105\t2004\tcom.apple.Music\tMusic\t\tFocus Playlist\t2\t4\n"
+    let items = windows_parse_tsv(raw)
+    let filtered = windows_filter(items, "", 0)
+    WindowsState {
+        status: WindowsStatus.Ready,
+        items,
+        filtered,
+        selected: 0,
+        last_fetched_s: 0,
+    }
+}

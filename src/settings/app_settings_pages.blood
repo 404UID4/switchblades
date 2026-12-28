@@ -1,0 +1,331 @@
+/// Settings navigation: switching tabs, drilling into Widgets or App Icon and back, and the full-panel
+/// sub-views (ignored apps, ignored patterns, the OpenCode server password) with their typing, paste,
+/// keyboard and pointer handling. The password lives only in its page's draft until it reaches
+/// `app_oc_set_password`; nothing else (overrides, snapshots, logs, toasts) ever holds it.
+namespace switchblade
+
+/// Longest password draft the editor accepts, in bytes.
+priv const OC_PASSWORD_MAX: u64 = 256
+/// Longest ignore-list draft, in bytes.
+priv const SETTINGS_IGNORED_DRAFT_MAX: u64 = 128
+
+/// Open glass tuning: Windows selects Settings › Appearance › Backdrop, macOS toggles the native Knobs HUD.
+priv fn app_open_glass_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_windows() {
+        app_return_to_settings(mut st, mut vs, host, SettingRow.GlassKnobs)
+    } else {
+        st.panel.knobs_open = host_toggle_knobs(host, 2)
+        st.dirty = true
+    }
+}
+
+/// Windows Settings › Appearance › Backdrop: cycle Auto, Mica, Acrylic, Tabbed, None and apply DWM live.
+priv fn app_settings_step_backdrop(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    if !st.platform.is_windows() { return () }
+    st.panel.glass.backdrop = st.panel.glass.backdrop.step(forward)
+    save_glass_config(st.home, st.panel.glass)
+    host_sync_glass(host, st.panel.glass, st.panel.glass_slots)
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Backdrop · ${glass_backdrop_name(st.panel.glass.backdrop)}", now_ns)
+    st.dirty = true
+}
+
+/// Show `next`'s rows from the top. A filter is dropped first: picking a tab leaves the search results.
+priv fn app_settings_set_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next: SettingsSection) needs { Panel } {
+    if st.query.len() > 0 {
+        app_set_query_plain(mut st, "")
+        app_sync_query_metrics(mut st, host)
+    }
+    st.panel.settings.tab = settings_effective_tab(next, st.platform)
+    st.selected = 0
+    st.scroll_y = 0.0
+    vs.hover_row = .None
+    LauncherViewState.snap_selection(mut vs)
+    st.dirty = true
+}
+
+/// Tab, ⇧Tab, ⌘] and ⌘[: the next or previous tab, wrapping.
+priv fn app_settings_step_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, forward: bool) needs { Panel } {
+    app_settings_set_tab(mut st, mut vs, host, settings_step_tab_for(st.panel.settings.tab, forward, st.platform))
+}
+
+/// Drill from Settings row `row` into `mode`; Esc or the back chevron there returns to that row.
+priv fn app_enter_mode_from_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mode: ViewMode, row: SettingRow) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, mode)
+    st.panel.settings.return_row = .Some(row)
+}
+
+/// Back to Settings on `row`'s tab with `row` selected.
+priv fn app_return_to_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, row: SettingRow) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+    st.panel.settings.tab = settings_effective_tab(row.section(), st.platform)
+    let rows = settings_state_rows(st)
+    for i: u64 in 0..rows.len() {
+        if rows[i] == row { st.selected = i }
+    }
+    st.scroll_y = settings_list_viewport(rows.len()).reveal(0.0, st.selected)
+    st.dirty = true
+}
+
+/// Close the open sub-view, keeping the tab and row under it. Ignore-list edits are saved as they
+/// happen, so nothing is lost here.
+priv fn app_close_settings_page(mut st: LauncherState) {
+    if st.panel.settings.page is SettingsPage.None { return () }
+    st.panel.settings.page = SettingsPage.None
+    st.dirty = true
+}
+
+/// Any mode change: close the sub-view and forget where a drill-in would have returned to.
+priv fn app_settings_leave(mut st: LauncherState) {
+    app_close_settings_page(mut st)
+    st.panel.settings.return_row = .None
+}
+
+/// Open the ignored-apps editor with the current list.
+priv fn app_open_ignored_apps_page(mut st: LauncherState) {
+    st.panel.settings.page = SettingsPage.IgnoredApps { draft: "", note: "", items: st.overrides.clip_ignore.clone() }
+    st.dirty = true
+}
+
+/// Open the ignored-patterns editor with the current list.
+priv fn app_open_ignored_patterns_page(mut st: LauncherState) {
+    st.panel.settings.page = SettingsPage.IgnoredPatterns { draft: "", note: "", items: st.overrides.ignored_patterns.clone() }
+    st.dirty = true
+}
+
+/// Open the password editor with an empty draft.
+priv fn app_open_oc_password_page(mut st: LauncherState) {
+    st.panel.settings.page = SettingsPage.OpenCodePassword { draft: "", has_existing: st.panel.oc_password_set, note: "" }
+    st.dirty = true
+}
+
+/// The open ignore-list editor's draft, or None when another page (or none) shows.
+priv fn settings_ignored_draft(st: LauncherState) -> Option<str> {
+    match st.panel.settings.page {
+        SettingsPage.IgnoredApps { draft, .. } | SettingsPage.IgnoredPatterns { draft, .. } => .Some(draft.clone())
+        _ => .None
+    }
+}
+
+/// Redraw the open ignore-list editor with `draft`, `note` and the list as the overrides now hold it.
+priv fn app_ignored_page_set(mut st: LauncherState, draft: str, note: str) {
+    if st.panel.settings.page is SettingsPage.IgnoredApps { .. } {
+        st.panel.settings.page = SettingsPage.IgnoredApps { draft: draft.clone(), note: note.clone(), items: st.overrides.clip_ignore.clone() }
+    } else if st.panel.settings.page is SettingsPage.IgnoredPatterns { .. } {
+        st.panel.settings.page = SettingsPage.IgnoredPatterns { draft: draft.clone(), note: note.clone(), items: st.overrides.ignored_patterns.clone() }
+    }
+    st.dirty = true
+}
+
+/// Persist overrides after an ignore-list edit; demo and headless runs keep them in memory.
+priv fn app_save_ignored(st: LauncherState) needs { Store } {
+    save_override_store(st.home, st.overrides)
+}
+
+/// Return in an ignore-list editor: add the trimmed draft, or explain the refusal.
+priv fn app_ignored_page_commit(mut st: LauncherState) needs { Store } {
+    let d = settings_ignored_draft(st) ?? return ()
+    let apps = st.panel.settings.page is SettingsPage.IgnoredApps { .. }
+    if d.len() == 0 {
+        app_ignored_page_set(mut st, "", if apps { "Type a bundle ID or app name" } else { "Type a pattern to ignore" })
+    } else if (apps && OverrideStore.ignore_clip_source(mut st.overrides, d)) || (!apps && OverrideStore.ignore_clip_pattern(mut st.overrides, d)) {
+        app_save_ignored(st)
+        app_ignored_page_set(mut st, "", "")
+    } else {
+        app_ignored_page_set(mut st, d, if apps { "Already ignored, or not a valid ID" } else { "Already ignored, or empty pattern" })
+    }
+}
+
+/// Remove entry `idx` of the open ignore list, keeping the draft.
+priv fn app_ignored_page_remove(mut st: LauncherState, idx: u64) needs { Store } {
+    let d = settings_ignored_draft(st) ?? return ()
+    if st.panel.settings.page is SettingsPage.IgnoredApps { .. } {
+        if idx < st.overrides.clip_ignore.len() {
+            let raw = st.overrides.clip_ignore[idx].clone()
+            let _ = OverrideStore.unignore_clip_source(mut st.overrides, raw)
+        }
+    } else if idx < st.overrides.ignored_patterns.len() {
+        let raw = st.overrides.ignored_patterns[idx].clone()
+        let _ = OverrideStore.unignore_clip_pattern(mut st.overrides, raw)
+    }
+    app_save_ignored(st)
+    app_ignored_page_set(mut st, d, "")
+}
+
+/// Backspace in an ignore-list editor: trim the draft, or drop the last entry when it is empty.
+priv fn app_ignored_page_backspace(mut st: LauncherState) needs { Store } {
+    let d = settings_ignored_draft(st) ?? return ()
+    if d.len() > 0 {
+        app_ignored_page_set(mut st, d[0..utf8_floor(d, d.len() - 1)].clone(), "")
+    } else {
+        let total: u64 = match st.panel.settings.page {
+            SettingsPage.IgnoredApps { items, .. } | SettingsPage.IgnoredPatterns { items, .. } => items.len()
+            _ => 0
+        }
+        if total > 0 { app_ignored_page_remove(mut st, total - 1) }
+    }
+}
+
+/// The Settings row's value: whether a server password is stored, never the password.
+@budget(max_heap_allocs: 0)
+priv fn oc_password_state_label(set: bool) -> str { if set { "Set" } else { "Not set" } }
+
+/// `draft` plus the printable ASCII of `text`, capped at `OC_PASSWORD_MAX` bytes.
+priv fn oc_password_append(draft: str, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(draft.len() + text.len())
+    out.push_str(draft)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= ' ' && b <= '~' && out.len() < OC_PASSWORD_MAX { out.push_str(text[i..(i + 1)]) }
+    }
+    bytes_into_str(out)
+}
+
+priv fn app_oc_password_set_draft(mut st: LauncherState, draft: str, note: str) {
+    if st.panel.settings.page is SettingsPage.OpenCodePassword { draft: _, has_existing, note: _ } {
+        st.panel.settings.page = SettingsPage.OpenCodePassword { draft: draft.clone(), has_existing, note: note.clone() }
+        st.dirty = true
+    }
+}
+
+/// Save `pw`, or clear the stored password when `pw` is empty, then close the editor. Demo and
+/// headless runs touch no file and only flip the cached flag.
+priv fn app_oc_password_commit(mut st: LauncherState, host: HostHandle, pw: str, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    let clearing = pw.len() == 0
+    let ok = if st.is_live() { app_oc_set_password(mut st, host, pw, now_ns) } else { true }
+    if !ok {
+        app_oc_password_set_draft(mut st, "", if clearing { "Couldn't clear the password" } else { "Couldn't save that password" })
+        return ()
+    }
+    st.panel.oc_password_set = !clearing
+    st.panel.settings.page = SettingsPage.None
+    app_set_toast(mut st, if clearing { "OpenCode password cleared" } else { "OpenCode password saved" }, now_ns)
+    st.dirty = true
+}
+
+/// Keys in the password editor: ↵ saves, ⌘⌫ clears a stored password, ⌫ trims, ⌘V pastes, Esc drops the draft.
+priv fn app_oc_password_key(mut st: LauncherState, host: HostHandle, key: u32, cmd: bool, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if st.panel.settings.page is SettingsPage.OpenCodePassword { draft, has_existing, note: _ } {
+        let d = draft.clone()
+        if key == KEY_ESCAPE {
+            app_close_settings_page(mut st)
+        } else if key == KEY_RETURN {
+            if d.len() > 0 {
+                app_oc_password_commit(mut st, host, d, now_ns)
+            } else {
+                app_oc_password_set_draft(mut st, "", if has_existing { "Press ${st.platform.mod_symbol()}⌫ to clear it, or Esc to keep it" } else { "Type a password first" })
+            }
+        } else if key == KEY_BACKSPACE && cmd {
+            if has_existing { app_oc_password_commit(mut st, host, "", now_ns) } else { app_oc_password_set_draft(mut st, "", "") }
+        } else if key == KEY_BACKSPACE {
+            if d.len() > 0 { app_oc_password_set_draft(mut st, d[0..(d.len() - 1)].clone(), "") }
+        } else if cmd && key == 'v' {
+            let pasted = std.text.trim(host_read_paste_line(host))
+            if pasted.len() > 0 { app_oc_password_set_draft(mut st, oc_password_append(d, pasted), "") }
+        }
+    }
+}
+
+/// A key while a Settings sub-view shows; false (untouched) when none does. The page takes every key
+/// that reaches it, so the list under it never moves.
+priv fn app_settings_page_key(mut st: LauncherState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if !settings_has_page(st) { return false }
+    match st.panel.settings.page {
+        SettingsPage.None => ()
+        SettingsPage.IgnoredApps { .. } | SettingsPage.IgnoredPatterns { .. } => {
+            if key == KEY_ESCAPE {
+                app_close_settings_page(mut st)
+            } else if key == KEY_RETURN {
+                app_ignored_page_commit(mut st)
+            } else if key == KEY_BACKSPACE {
+                app_ignored_page_backspace(mut st)
+            } else if (mods & MOD_CMD) != 0 && key == 'v' {
+                let pasted = std.text.trim(host_read_paste_line(host))
+                if pasted.len() > 0 && settings_ignored_draft(st) is .Some(d) {
+                    app_ignored_page_set(mut st, draft_append_capped(d, pasted, SETTINGS_IGNORED_DRAFT_MAX), "")
+                }
+            } else if panel_card_ignores_key(key) {
+                ()
+            }
+        }
+        SettingsPage.AiModel { editor } => app_ai_model_key(mut st, host, editor.clone(), key, KeyMods.from_bits(mods), now_ns)
+        SettingsPage.OpenCodePassword { .. } => app_oc_password_key(mut st, host, key, (mods & MOD_CMD) != 0, now_ns)
+        SettingsPage.Hyperkey { .. } => app_hyperkey_page_key(mut st, host, key, mods, now_ns)
+        SettingsPage.Aliases { .. } => app_aliases_page_key(mut st, key, now_ns)
+        SettingsPage.Fallbacks { .. } => app_fallbacks_page_key(mut st, key, mods, now_ns)
+    }
+    true
+}
+
+/// Typed text while a Settings sub-view shows: printable ASCII joins the password draft, and any
+/// non-control Unicode scalar joins an ignore-list draft (Space included, so `Bearer *` types as
+/// written). False when no sub-view shows.
+priv fn app_settings_page_text(mut st: LauncherState, ch: i32) -> bool {
+    if !settings_has_page(st) { return false }
+    if st.panel.settings.page is SettingsPage.AiModel { editor } {
+        if ch >= ' ' { app_ai_model_insert(mut st, editor.clone(), std.text.from_scalar(ch.to_u32())) }
+    } else if st.panel.settings.page is SettingsPage.OpenCodePassword { draft, .. } {
+        if ch >= ' ' && ch <= '~' {
+            let d = oc_password_append(draft, std.text.from_scalar(ch.to_u32()))
+            app_oc_password_set_draft(mut st, d, "")
+        }
+    } else if ch >= ' ' && ch != 0x7f && settings_ignored_draft(st) is .Some(d) {
+        let next = draft_append_capped(d, std.text.from_scalar(ch.to_u32()), SETTINGS_IGNORED_DRAFT_MAX)
+        if next.len() > d.len() { app_ignored_page_set(mut st, next, "") }
+    }
+    true
+}
+
+/// A click in a sub-view: an ignore-list row's remove mark, the password editor's `Clear`, or a Hyperkey row.
+priv fn app_settings_page_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    match st.panel.settings.page {
+        SettingsPage.IgnoredApps { items, .. } | SettingsPage.IgnoredPatterns { items, .. } => {
+            let total = items.len()
+            let (start, _) = ignored_list_window(total)
+            if hit_test_settings_ignored_remove(px, py, total) is .Some(vi) { app_ignored_page_remove(mut st, start + vi) }
+        }
+        SettingsPage.AiModel { editor } => app_ai_model_click(mut st, editor.clone(), px, py)
+        SettingsPage.OpenCodePassword { has_existing, .. } => {
+            if has_existing && hit_test_settings_pw_clear(px, py) { app_oc_password_commit(mut st, host, "", now_ns) }
+        }
+        SettingsPage.Hyperkey { .. } => app_hyperkey_page_click(mut st, host, px, py, now_ns)
+        SettingsPage.Aliases { .. } => app_aliases_page_click(mut st, px, py, now_ns)
+        SettingsPage.Fallbacks { .. } => app_fallbacks_page_click(mut st, px, py, now_ns)
+        SettingsPage.None => ()
+    }
+}
+
+/// A click in Settings: a sub-view's own controls while one shows; otherwise a tab switches to it, a
+/// swatch picks its accent, and anywhere else on a row selects and activates it.
+priv fn app_settings_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if settings_has_page(st) {
+        app_settings_page_click(mut st, host, px, py, now_ns)
+        return ()
+    }
+    if hit_test_settings_tab(vs.settings_tabs, px, py) is .Some(sec) {
+        app_settings_set_tab(mut st, mut vs, host, sec)
+        return ()
+    }
+    let rows = settings_state_rows(st)
+    let lv = settings_state_viewport(st)
+    let row_i = hit_test_list_row(lv, px, py, st.scroll_y) ?? return ()
+    if row_i >= lv.count { return () }
+    st.selected = row_i
+    st.dirty = true
+    let ry = lv.row_y(st.scroll_y, row_i)
+    if row_i < rows.len() && rows[row_i] == SettingRow.Accent {
+        if hit_test_accent_swatch(ry, px, py) is .Some(acc) {
+            app_settings_set_accent(mut st, host, acc)
+            return ()
+        }
+    }
+    if row_i < rows.len() && rows[row_i] == SettingRow.Glass {
+        if hit_test_glass_chip(ry, px, py, GlassSlots.chips(st.panel.glass_slots)) is .Some(id) && GlassSlots.select(st.panel.glass_slots, id) is .Some(g) {
+            app_apply_glass_preset(mut st, host, g)
+            host_haptic(host, HapticKind.Alignment)
+            return ()
+        }
+    }
+    if app_settings_hotkey_click(mut st, mut vs, host, ry, px, py, now_ns) { return () }
+    app_settings_activate(mut st, mut vs, host, now_ns)
+}

@@ -1,0 +1,359 @@
+/// Unit tests for quicklink encoding, prefix and keyword matching, ranked search, fallbacks, and TSV.
+namespace switchblade
+
+test "percent encoding keeps unreserved bytes and escapes spaces, UTF-8, and punctuation" {
+    assert quicklink_percent_encode("") == ""
+    assert quicklink_percent_encode("abcXYZ019") == "abcXYZ019"
+    assert quicklink_percent_encode("-_.~") == "-_.~"
+    assert quicklink_percent_encode("A-Z_a.z~9") == "A-Z_a.z~9"
+    assert quicklink_percent_encode("a b") == "a%20b"
+    assert quicklink_percent_encode("hello world") == "hello%20world"
+    assert quicklink_percent_encode("a&b=c?d/e") == "a%26b%3Dc%3Fd%2Fe"
+    assert quicklink_percent_encode("a+b#c") == "a%2Bb%23c"
+    assert quicklink_percent_encode("100%") == "100%25"
+    assert quicklink_percent_encode("café") == "caf%C3%A9"
+    assert quicklink_percent_encode("日本") == "%E6%97%A5%E6%9C%AC"
+    assert quicklink_percent_encode("🚀") == "%F0%9F%9A%80"
+}
+
+test "url substitution replaces every query token with the trimmed encoded argument" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    let g: Quicklink = quicklink_at(links, QuicklinkId { raw: 0 })
+    assert quicklink_takes_query(g)
+    assert quicklink_url_for(g, "switchblade") == "https://www.google.com/search?q=switchblade"
+    assert quicklink_url_for(g, "  spaced  ") == "https://www.google.com/search?q=spaced"
+    assert quicklink_url_for(g, "") == "https://www.google.com/search?q="
+    assert quicklink_url_for(g, "{query}") == "https://www.google.com/search?q=%7Bquery%7D"
+
+    let twice: Quicklink = quicklink_make(42, QuicklinkInput { keyword: "tw", name: "Twice", url: "https://example.test/?a={query}&b={query}", symbol: "link" })
+    assert quicklink_takes_query(twice)
+    assert quicklink_url_for(twice, "x y") == "https://example.test/?a=x%20y&b=x%20y"
+
+    let plain: Quicklink = quicklink_make(43, QuicklinkInput { keyword: "plain", name: "Plain", url: "https://example.test/", symbol: "globe" })
+    assert !quicklink_takes_query(plain)
+    assert quicklink_url_for(plain, "ignored") == "https://example.test/"
+}
+
+test "search titles and usage keys read cleanly" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    let g: Quicklink = quicklink_at(links, QuicklinkId { raw: 0 })
+    assert quicklink_search_title(g, "") == "Google"
+    assert quicklink_search_title(g, "   ") == "Google"
+    assert quicklink_search_title(g, " switchblade ") == "Search Google for \"switchblade\""
+    assert quicklink_key(g) == "ql:g"
+    assert quicklink_key(quicklink_at(links, QuicklinkId { raw: 1 })) == "ql:gh"
+}
+
+test "builtin quicklinks define ten unique keywords with lowercase metadata and query urls" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    assert links.len() == 10
+    let expected: Vec<str> = ["g", "gh", "yt", "map", "wiki", "mdn", "npm", "rs", "so", "x"]
+    for i: u64 in 0..links.len() {
+        let link: Quicklink = links[i]
+        assert link.id.raw == i.to_u32()
+        assert link.keyword == expected[i]
+        assert link.keyword_lower == std.text.lower(link.keyword)
+        assert link.name_lower == std.text.lower(link.name)
+        assert link.symbol.len() > 0
+        assert quicklink_takes_query(link)
+        assert quicklink_at(links, link.id).keyword == link.keyword
+        for j: u64 in (i + 1)..links.len() {
+            assert links[j].keyword_lower != link.keyword_lower
+        }
+    }
+    assert quicklink_at(links, QuicklinkId { raw: 0 }).name == "Google"
+    assert quicklink_at(links, QuicklinkId { raw: 9 }).name == "X"
+}
+
+test "prefix matching splits keyword from argument and rejects incomplete queries" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    if match_quicklink_prefix(links, "gh blood2") is .Some(m) {
+        assert m.id.raw == 1
+        assert m.arg == "blood2"
+        assert !m.is_fallback
+        assert m.title == "Search GitHub for \"blood2\""
+        assert m.subtitle == "GitHub"
+        assert m.url == "https://github.com/search?q=blood2"
+        assert m.symbol == "chevron.left.forwardslash.chevron.right"
+    } else {
+        assert false
+    }
+
+    if match_quicklink_prefix(links, "  gh   switchblade  ") is .Some(m) {
+        assert m.id.raw == 1
+        assert m.arg == "switchblade"
+        assert m.url == "https://github.com/search?q=switchblade"
+        assert m.title == "Search GitHub for \"switchblade\""
+    } else {
+        assert false
+    }
+
+    if match_quicklink_prefix(links, "GH\tblood2") is .Some(m) {
+        assert m.id.raw == 1
+        assert m.arg == "blood2"
+        assert m.url == "https://github.com/search?q=blood2"
+    } else {
+        assert false
+    }
+
+    assert match_quicklink_prefix(links, "gh") is .None
+    assert match_quicklink_prefix(links, "gh    ") is .None
+    assert match_quicklink_prefix(links, "gh\nblood2") is .None
+    assert match_quicklink_prefix(links, "gh\rblood2") is .None
+    assert match_quicklink_prefix(links, "nope blood2") is .None
+    assert match_quicklink_prefix(links, "") is .None
+    assert match_quicklink_prefix(links, "   ") is .None
+
+    let no_query: Vec<Quicklink> = Vec.new()
+    no_query.push(quicklink_make(0, QuicklinkInput { keyword: "gh", name: "GitHub", url: "https://github.com/", symbol: "globe" }))
+    assert match_quicklink_prefix(no_query, "gh blood2") is .None
+}
+
+test "tab keyword lookup matches one exact keyword and ignores arguments" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    if match_quicklink_keyword(links, "gh") is .Some(link) {
+        assert link.keyword == "gh"
+        assert link.name == "GitHub"
+        assert quicklink_takes_query(link)
+    } else {
+        assert false
+    }
+    if match_quicklink_keyword(links, "  GH  ") is .Some(link) {
+        assert link.keyword_lower == "gh"
+    } else {
+        assert false
+    }
+    if match_quicklink_keyword(links, "g") is .Some(link) {
+        assert link.name == "Google"
+    } else {
+        assert false
+    }
+    assert match_quicklink_keyword(links, "gh blood2") is .None
+    assert match_quicklink_keyword(links, "g\n") is .None
+    assert match_quicklink_keyword(links, "") is .None
+    assert match_quicklink_keyword(links, "gith") is .None
+    assert match_quicklink_keyword(links, "nope") is .None
+
+    let no_query: Vec<Quicklink> = Vec.new()
+    no_query.push(quicklink_make(0, QuicklinkInput { keyword: "gh", name: "GitHub", url: "https://github.com/", symbol: "globe" }))
+    assert match_quicklink_keyword(no_query, "gh") is .None
+}
+
+test "unified search ranks exact quicklink keyword above name prefix matches" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+    let empty_cat = CatalogIndex.new()
+    let empty_idx = SearchIndex.from_entries([])
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+
+    let gh = build_root_rows(empty_cat, empty_idx, [], [], links, [], [], [], usage, ov, "gh", SearchScope.Root, ctx)
+    assert gh.len() >= 1 && gh[0].quicklink_id.raw == 1 && gh[0].receipt.stratum == 5
+
+    let git = build_root_rows(empty_cat, empty_idx, [], [], links, [], [], [], usage, ov, "git", SearchScope.Root, ctx)
+    assert git.len() >= 1 && git[0].quicklink_id.raw == 1
+
+    let stack = build_root_rows(empty_cat, empty_idx, [], [], links, [], [], [], usage, ov, "stack over", SearchScope.Root, ctx)
+    assert stack.len() >= 1 && stack[0].quicklink_id.raw == 8
+
+    let npm = build_root_rows(empty_cat, empty_idx, [], [], links, [], [], [], usage, ov, "npm", SearchScope.Root, ctx)
+    assert npm.len() >= 1 && npm[0].quicklink_id.raw == 6 && npm[0].receipt.stratum == 5
+
+    let docs = build_root_rows(empty_cat, empty_idx, [], [], links, [], [], [], usage, ov, "docs", SearchScope.Root, ctx)
+    assert docs.len() >= 1 && docs[0].quicklink_id.raw == 7
+}
+
+test "fallbacks offer Google then GitHub by default for single-line queries only" {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    let def = fallback_default_keys()
+    assert fallback_rows(links, [], def, "").len() == 0
+    assert fallback_rows(links, [], def, "   ").len() == 0
+    assert fallback_rows(links, [], def, "two\nlines").len() == 0
+    assert fallback_rows(links, [], def, "a\rb").len() == 0
+
+    let m = quicklink_fallback_match(links, "g", " switchblade ") ?? QuicklinkMatch { id: QuicklinkId { raw: 99 }, title: "", subtitle: "", url: "", symbol: "", arg: "", is_fallback: false }
+    assert m.id.raw == 0 && m.is_fallback && m.arg == "switchblade"
+    assert quicklink_fallback_match(links, "nope", "switchblade") is .None
+
+    let fb = fallback_rows(links, [], def, " switchblade ")
+    assert fb.len() == 2
+    assert fb[0].quicklink_id.raw == 0 && fb[0].kind_label == "Search Web"
+    assert fb[0].url == "https://www.google.com/search?q=switchblade"
+    assert fb[0].title == "Search Google for \"switchblade\""
+    assert fb[0].subtitle == "Google"
+    assert fb[0].sf_symbol == "magnifyingglass"
+    assert fb[1].quicklink_id.raw == 1
+    assert fb[1].url == "https://github.com/search?q=switchblade"
+    assert fb[1].title == "Search GitHub for \"switchblade\""
+
+    let reversed: Vec<Quicklink> = Vec.new()
+    reversed.push(quicklink_make(0, QuicklinkInput { keyword: "gh", name: "GitHub", url: "https://github.com/search?q={query}", symbol: "globe" }))
+    reversed.push(quicklink_make(1, QuicklinkInput { keyword: "g", name: "Google", url: "https://www.google.com/search?q={query}", symbol: "magnifyingglass" }))
+    let ordered = fallback_rows(reversed, [], def, "cats")
+    assert ordered.len() == 2
+    assert ordered[0].quicklink_id.raw == 1
+    assert ordered[1].quicklink_id.raw == 0
+
+    let custom: Vec<Quicklink> = Vec.new()
+    custom.push(quicklink_make(0, QuicklinkInput { keyword: "yt", name: "YouTube", url: "https://www.youtube.com/results?search_query={query}", symbol: "play.rectangle" }))
+    assert fallback_rows(custom, [], def, "cats").len() == 0
+}
+
+test "merging tsv overrides defaults, adds links, removes keywords, and rejects unsafe schemes" {
+    let raw: str = "# comment\n\ngh\tGitHub Code\thttps://github.com/search?type=code&q={query}\tchevron.left.forwardslash.chevron.right\ncustom\tCustom\thttps://example.test/?q={query}\tstar\nevil\tBad\tjavascript:alert(1)\tbolt\nlocal\tLocal\tfile:///etc/passwd\tbolt\n-yt\r\n"
+    let merged: Vec<Quicklink> = merge_quicklinks_tsv(raw)
+    assert merged.len() == 10
+
+    let gh_at: u64 = 99
+    let custom_at: u64 = 99
+    let yt_present: bool = false
+    let bad_present: bool = false
+    for i: u64 in 0..merged.len() {
+        assert merged[i].id.raw == i.to_u32()
+        if merged[i].keyword_lower == "gh" { gh_at = i }
+        if merged[i].keyword_lower == "custom" { custom_at = i }
+        if merged[i].keyword_lower == "yt" { yt_present = true }
+        if merged[i].keyword_lower == "evil" || merged[i].keyword_lower == "local" { bad_present = true }
+    }
+    assert gh_at == 1
+    assert merged[gh_at].name == "GitHub Code"
+    assert merged[gh_at].name_lower == "github code"
+    assert merged[gh_at].url == "https://github.com/search?type=code&q={query}"
+    assert merged[gh_at].symbol == "chevron.left.forwardslash.chevron.right"
+    assert !yt_present
+    assert !bad_present
+    assert custom_at == 9
+    assert merged[custom_at].name == "Custom"
+    assert merged[custom_at].symbol == "star"
+
+    let unchanged: Vec<Quicklink> = merge_quicklinks_tsv("")
+    let base: Vec<Quicklink> = builtin_quicklinks()
+    assert unchanged.len() == base.len()
+    assert unchanged[0].keyword == base[0].keyword
+
+    let removed: Vec<Quicklink> = merge_quicklinks_tsv("-g\n")
+    assert removed.len() == 9
+    assert removed[0].keyword == "gh"
+    assert removed[0].id.raw == 0
+
+    let twice: Vec<Quicklink> = merge_quicklinks_tsv("custom\tFirst\thttps://one.test/?q={query}\ncustom\tSecond\thttps://two.test/?q={query}\t\r\n")
+    let second_at: u64 = 99
+    for i: u64 in 0..twice.len() {
+        if twice[i].keyword_lower == "custom" { second_at = i }
+    }
+    assert twice.len() == 11
+    assert second_at == 10
+    assert twice[second_at].name == "Second"
+    assert twice[second_at].url == "https://two.test/?q={query}"
+    assert twice[second_at].symbol == "globe"
+}
+
+test "static quicklinks without query placeholder match bare keyword for direct open" {
+    let links: Vec<Quicklink> = merge_quicklinks_tsv("cal\tCalendar\thttps://calendar.google.com/\tcalendar\n")
+    if match_quicklink_prefix(links, "cal") is .Some(m) {
+        assert m.title == "Calendar"
+        assert m.url == "https://calendar.google.com/"
+        assert m.arg == ""
+        assert !m.is_fallback
+    } else {
+        assert false
+    }
+    assert match_quicklink_prefix(links, "  CAL  ") is .Some(_)
+    assert match_quicklink_prefix(links, "cal tomorrow") is .None
+    assert match_quicklink_keyword(links, "cal") is .None
+
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+    let rows = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], [], links, [], [], [], UsageStore.new(), OverrideStore.new(), "cal", SearchScope.Root, ctx)
+    assert rows.len() >= 1
+    assert rows[0].kind is DisplayRowKind.Quicklink
+    assert rows[0].url == "https://calendar.google.com/"
+    assert !rows[0].quicklink_takes_arg
+    assert row_primary_label(rows[0]) == "Open"
+}
+
+test "quicklinks upsert, rename, delete, and encode_tsv round-trip cleanly over builtins" {
+    let links = builtin_quicklinks()
+    let (added, err1) = quicklinks_upsert(links, "", QuicklinkInput { keyword: "lin", name: "Linear", url: "linear.app/anomaly", symbol: "bolt", app: "" })
+    assert err1 == ""
+    assert added.len() == links.len() + 1
+    let (bad, err2) = quicklinks_upsert(added, "", QuicklinkInput { keyword: "bad kw", name: "Nope", url: "https://example.com", symbol: "globe", app: "" })
+    assert err2.len() > 0 && bad.len() == added.len()
+    let (renamed, err3) = quicklinks_upsert(added, "lin", QuicklinkInput { keyword: "ln", name: "Linear App", url: "https://linear.app/anomaly", symbol: "bolt", app: "" })
+    assert err3 == ""
+    assert renamed.len() == added.len()
+    let after_del = quicklinks_delete(renamed, "yt")
+    let tsv = quicklinks_encode_tsv(after_del)
+    assert std.text.contains(tsv, "-yt")
+    assert std.text.contains(tsv, "ln\tLinear App\thttps://linear.app/anomaly\tbolt")
+    let roundtrip = merge_quicklinks_tsv(tsv)
+    assert roundtrip.len() == after_del.len()
+    let found_ln = false
+    let found_yt = false
+    for l in roundtrip {
+        if l.keyword_lower == "ln" && l.url == "https://linear.app/anomaly" { found_ln = true }
+        if l.keyword_lower == "yt" { found_yt = true }
+    }
+    assert found_ln && !found_yt
+}
+
+test "quicklink_suggest_from_page cleans browser title suffixes and avoids keyword collisions" {
+    let base = builtin_quicklinks()
+    let (kw1, nm1, url1, _) = quicklink_suggest_from_page("https://github.com/anomalyco/switchblade", "anomalyco/switchblade: Fast launcher - Brave", base)
+    assert kw1 == "switchblade"
+    assert nm1 == "anomalyco/switchblade: Fast launcher"
+    assert url1 == "https://github.com/anomalyco/switchblade"
+
+    let (with_sb, _) = quicklinks_upsert(base, "", QuicklinkInput { keyword: "switchblade", name: "Switchblade", url: "https://github.com/anomalyco/switchblade", symbol: "globe", app: "" })
+    let (kw2, _, _, _) = quicklink_suggest_from_page("https://github.com/anomalyco/switchblade", "Switchblade — Safari", with_sb)
+    assert kw2 == "switchblade2"
+
+    let (kw3, nm3, _, _) = quicklink_suggest_from_page("https://docs.blood-lang.org/guide", "Guide - Google Chrome", base)
+    assert kw3 == "bloodlang"
+    assert nm3 == "Guide"
+}
+
+test "QuicklinkEditorState handles inline field cycling, typing, backspace, and page prefill" {
+    let ed = QuicklinkEditorState.new()
+    QuicklinkEditorState.open_from_page(mut ed, "https://linear.app/anomaly", "Issues - Brave", "Brave Browser", builtin_quicklinks())
+    assert ed.editing && ed.is_new
+    assert ed.keyword == "anomaly"
+    assert ed.name == "Issues"
+    assert ed.url == "https://linear.app/anomaly"
+    assert ed.source_browser == "Brave Browser"
+    assert ed.active_field == QuicklinkField.Keyword
+    QuicklinkEditorState.insert_text(mut ed, "lin")
+    assert ed.keyword == "lin"
+    QuicklinkEditorState.step_field(mut ed, false)
+    assert ed.active_field == QuicklinkField.Name
+    QuicklinkEditorState.backspace(mut ed, KeyMods {})
+    assert ed.name == "Issue"
+    QuicklinkEditorState.step_field(mut ed, false)
+    assert ed.active_field == QuicklinkField.Url
+    QuicklinkEditorState.cancel(mut ed)
+    assert !ed.editing
+}
+
+test "quicklinks_upsert rejects renaming or creating a colliding keyword without clobbering" {
+    let links = builtin_quicklinks()
+    let before_n = links.len()
+    let (after_new, err_new) = quicklinks_upsert(links, "", QuicklinkInput { keyword: "gh", name: "Fake GH", url: "https://evil.test/{query}", symbol: "globe", app: "" })
+    assert err_new.len() > 0
+    assert after_new.len() == before_n
+    let (after_ren, err_ren) = quicklinks_upsert(links, "yt", QuicklinkInput { keyword: "gh", name: "Renamed YT", url: "https://yt.test/{query}", symbol: "globe", app: "" })
+    assert err_ren.len() > 0
+    assert after_ren.len() == before_n
+    let (after_ok, err_ok) = quicklinks_upsert(links, "gh", QuicklinkInput { keyword: "gh", name: "GitHub Custom", url: "https://github.com/search?q={query}", symbol: "star", app: "" })
+    assert err_ok.len() == 0
+    assert after_ok.len() == before_n
+}
+
+test "quicklink_is_builtin matches every built-in keyword and rejects unknowns" {
+    let builtins = builtin_quicklinks()
+    assert builtins.len() == 10
+    for link in builtins {
+        assert quicklink_is_builtin(link.keyword_lower)
+    }
+    for bad in ["", "google", "GH", "ddg", "linear", "g "] {
+        assert !quicklink_is_builtin(bad)
+    }
+}

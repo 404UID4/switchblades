@@ -1,0 +1,120 @@
+// Pure helpers shared by the Windows Media Foundation camera (win/camera_win.c) and its
+// hermetic test harness (tests/camera_win.c). No Windows headers, no hardware, no I/O here.
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <wchar.h>
+
+// Device slots and the UTF-8 label buffer the DesktopHost ABI exposes (HostReadOp.CameraDevices).
+#define SBCAM_MAX_DEVICES     32
+#define SBCAM_DEVICE_NAME_MAX 128
+
+// Raw status codes shared with camera.blood's CameraStatus mapping.
+enum {
+    SBCAM_STATUS_IDLE = 0,
+    SBCAM_STATUS_LIVE = 1,
+    SBCAM_STATUS_PERMISSION_NEEDED = 2,
+    SBCAM_STATUS_DENIED = 3,
+    SBCAM_STATUS_NO_CAMERA = 4,
+    SBCAM_STATUS_STARTING = 5,
+    SBCAM_STATUS_NEEDS_PERMISSION = 6,
+};
+
+// Deterministic offscreen preview size used by --headless-render / --headless-daemon proofs.
+enum {
+    SBCAM_PREVIEW_W = 640,
+    SBCAM_PREVIEW_H = 360,
+};
+
+// Windows AppPrivacy policy values (HKLM/HKCU ...\AppPrivacy\LetAppsAccessCamera).
+enum {
+    SBCAM_PRIVACY_USER_CONTROL = 0,
+    SBCAM_PRIVACY_FORCE_ALLOW = 1,
+    SBCAM_PRIVACY_FORCE_DENY = 2,
+};
+
+/// Map a LetAppsAccessCamera DWORD to user-control, force-allow, or force-deny.
+static inline int sbcam_privacy_policy_decision(uint32_t value) {
+    if (value == SBCAM_PRIVACY_FORCE_ALLOW) return SBCAM_PRIVACY_FORCE_ALLOW;
+    if (value == SBCAM_PRIVACY_FORCE_DENY) return SBCAM_PRIVACY_FORCE_DENY;
+    return SBCAM_PRIVACY_USER_CONTROL;
+}
+
+/// ConsentStore strings are "Allow" or "Deny" (case-insensitive); anything else is not a denial.
+static inline bool sbcam_privacy_value_denied(const wchar_t *value) {
+    return value && _wcsicmp(value, L"Deny") == 0;
+}
+
+/// The next device index, wrapping both forwards and backwards without dividing by zero.
+static inline int sbcam_next_device(int index, int count) {
+    if (count <= 0) return 0;
+    int next = index + 1;
+    next %= count;
+    if (next < 0) next += count;
+    return next;
+}
+
+/// Overflow-safe byte length of a top-down BGRA frame with `stride` bytes per row.
+static inline bool sbcam_frame_size(uint32_t w, uint32_t h, uint32_t stride, size_t *out_len) {
+    if (!out_len || w == 0u || h == 0u) return false;
+    uint64_t row = (uint64_t)w * 4u;
+    if ((uint64_t)stride < row) return false;
+    uint64_t total = (uint64_t)stride * (uint64_t)h;
+    if (total > (uint64_t)SIZE_MAX) return false;
+    *out_len = (size_t)total;
+    return true;
+}
+
+/// Copy a Media Foundation RGB32 buffer into a tightly packed, top-down BGRA8 frame and force
+/// alpha to 255 (webcam samples leave alpha at 0, which would make a PNG snapshot transparent).
+/// A positive Windows RGB stride means a bottom-up DIB; a negative stride is already top-down.
+static inline bool sbcam_normalize_bgra(
+    uint8_t *dst, size_t dst_cap, uint32_t dst_stride,
+    const uint8_t *src, int32_t src_stride,
+    uint32_t w, uint32_t h, bool bottom_up
+) {
+    if (!dst || !src || w == 0u || h == 0u) return false;
+    size_t row_bytes = (size_t)w * 4u;
+    if ((size_t)dst_stride < row_bytes) return false;
+    size_t need = 0u;
+    if (!sbcam_frame_size(w, h, dst_stride, &need) || need > dst_cap) return false;
+    int64_t stride = (int64_t)src_stride;
+    if (stride < 0) stride = -stride;
+    if ((uint64_t)stride < (uint64_t)row_bytes) return false;
+    for (uint32_t y = 0u; y < h; y++) {
+        size_t sy = bottom_up ? (size_t)(h - 1u - y) : (size_t)y;
+        const uint8_t *s = src + (ptrdiff_t)sy * (ptrdiff_t)stride;
+        uint8_t *d = dst + (size_t)y * (size_t)dst_stride;
+        memcpy(d, s, row_bytes);
+        for (uint32_t x = 0u; x < w; x++) d[(size_t)x * 4u + 3u] = 255u;
+    }
+    return true;
+}
+
+/// Friendly name at `index`, disambiguated Mac-style ("Camera (2)") when several devices share it.
+static inline void sbcam_unique_label(
+    const wchar_t names[][SBCAM_DEVICE_NAME_MAX], int count, int index,
+    wchar_t *out, size_t cap
+) {
+    if (!out || cap == 0u) return;
+    out[0] = 0;
+    if (index < 0 || index >= count || names[index][0] == 0) return;
+    int total = 0;
+    int occurrence = 0;
+    for (int i = 0; i < count; i++) {
+        if (wcscmp(names[i], names[index]) == 0) {
+            total++;
+            if (i <= index) occurrence++;
+        }
+    }
+    if (total > 1) {
+        (void)swprintf(out, cap, L"%ls (%d)", names[index], occurrence);
+    } else {
+        size_t n = wcslen(names[index]);
+        if (n >= cap) n = cap - 1u;
+        wmemcpy(out, names[index], n);
+        out[n] = 0;
+    }
+}

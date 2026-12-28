@@ -1,0 +1,226 @@
+/// Pure Blood tests for Switch Window (`windows.blood`), opt-in Cmd+Tab settings & persistence,
+/// and macOS host safety invariants.
+namespace switchblade
+
+test "windows_parse_tsv parses WINS_V1 rows, flags, and drops malformed lines" {
+    let raw = "WINS_V1\nWIN\t42\t1001\tcom.apple.Terminal\tTerminal\t/System/Applications/Utilities/Terminal.app\t~/code — zsh\t5\t0\nWIN\t43\t1002\tcom.apple.Safari\tSafari\t/Applications/Safari.app\tDocs\t2\t1\nWIN\t0\t0\tbad\tBad\t\tZero pid\t1\t2\nJUNK\t1\t2\n"
+    let wins = windows_parse_tsv(raw)
+    assert wins.len() == 2
+    assert wins[0].wid == 42 && wins[0].pid == 1001 && wins[0].app == "Terminal"
+    assert wins[0].on_screen && wins[0].frontmost_app && !wins[0].minimized
+    assert wins[1].wid == 43 && wins[1].minimized && !wins[1].on_screen
+}
+
+test "windows_filter preserves MRU order when blank and matches multi-term title + app" {
+    let d = WindowsState.demo()
+    assert d.items.len() == 5
+    let all = windows_filter(d.items, "", 0)
+    assert all.len() == 5 && all[0] == 0 && all[4] == 4
+
+    // Same-app filter (Terminal pid 2001 has 2 windows).
+    let term_only = windows_filter(d.items, "", 2001)
+    assert term_only.len() == 2 && term_only[0] == 0 && term_only[1] == 3
+
+    // Multi-term across app name + title.
+    let q = windows_filter(d.items, "term logs", 0)
+    assert q.len() == 1 && q[0] == 3
+
+    // Case-insensitive title search.
+    let q2 = windows_filter(d.items, "CHECKLIST", 0)
+    assert q2.len() == 1 && q2[0] == 2
+}
+
+test "windows_step_index wraps forward and backward cleanly" {
+    assert windows_step_index(0, 0, 1) == 0
+    assert windows_step_index(0, 5, 1) == 1
+    assert windows_step_index(4, 5, 1) == 0
+    assert windows_step_index(0, 5, -1) == 4
+    assert windows_step_index(2, 5, -1) == 1
+}
+
+test "WindowsState optimistic close, minimize, and quit update rows cleanly" {
+    let w = WindowsState.demo()
+    WindowsState.toggle_minimized(mut w, 102, 2002)
+    assert w.items[1].minimized && !w.items[1].on_screen
+    WindowsState.remove_window(mut w, 102, 2002)
+    assert w.items.len() == 4
+    WindowsState.remove_app(mut w, 2001)
+    assert w.items.len() == 2
+}
+
+test "cmd_tab_switcher override defaults to false and round-trips through TSV" {
+    let o = OverrideStore.new()
+    assert !o.cmd_tab_switcher && !o.cmd_tab_switcher_set
+    let enc_default = OverrideStore.encode_tsv(o)
+    assert !enc_default.contains("\nCT\t")
+
+    o.cmd_tab_switcher = true
+    o.cmd_tab_switcher_set = true
+    let enc_on = OverrideStore.encode_tsv(o)
+    assert enc_on.contains("\nCT\t1\n")
+    let dec = OverrideStore.decode_tsv(enc_on)
+    assert dec.cmd_tab_switcher && dec.cmd_tab_switcher_set
+
+    o.cmd_tab_switcher = false
+    let enc_off = OverrideStore.encode_tsv(o)
+    assert enc_off.contains("\nCT\t0\n")
+    let dec_off = OverrideStore.decode_tsv(enc_off)
+    assert !dec_off.cmd_tab_switcher && dec_off.cmd_tab_switcher_set
+}
+
+test "summon after a Cmd+Tab commit or cancel opens on root, not the switcher" {
+    provide { std.sys.Host } {
+        provide { AppTest } { provide { Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Windows, true)
+            st.live.windows = WindowsState.demo()
+            st.live.windows.filtered = windows_filter(st.live.windows.items, "", 0)
+            st.visible = true
+            st.live.windows.cmd_tab_hold = true
+            app_cmd_tab_commit(mut st, host)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            app_summon(mut st, mut vs, host, std.perf.now_ns())
+            assert st.mode is ViewMode.Root
+
+            st.mode = ViewMode.Windows
+            st.visible = true
+            st.live.windows.cmd_tab_hold = true
+            app_cmd_tab_cancel(mut st, host)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            app_summon(mut st, mut vs, host, std.perf.now_ns())
+            assert st.mode is ViewMode.Root
+
+            // Cmd+Tab footer hints: Search pins open, Cancel cancels and hides, Release to Switch is non-clickable.
+            assert !footer_hint_is_clickable("Release to Switch")
+            st.mode = ViewMode.Windows
+            st.visible = true
+            st.live.windows.cmd_tab_hold = true
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Search", 100)
+            assert st.visible && !st.live.windows.cmd_tab_hold
+            st.live.windows.cmd_tab_hold = true
+            st.panel.reset_to_root_on_show = false
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Cancel", 200)
+            assert !st.visible && !st.live.windows.cmd_tab_hold && st.panel.reset_to_root_on_show
+
+            // Opened from the launcher (no gesture), Windows still resumes within the grace window.
+            st.panel.reset_to_root_on_show = false
+            st.mode = ViewMode.Windows
+            st.visible = true
+            app_hide(mut st, host)
+            app_summon(mut st, mut vs, host, std.perf.now_ns())
+            assert st.mode is ViewMode.Windows
+        } }
+    }
+}
+
+test "live window focus and plan failures keep the panel visible, toast, and skip planner commits" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Windows, false)
+            assert st.is_live()
+            // pid 0 makes host_window_focus return false without touching a real OS process.
+            st.live.windows = WindowsState {
+                status: WindowsStatus.Ready,
+                items: [OpenWindow { wid: 101, pid: 0, app: "Terminal", title: "zsh" }],
+                filtered: [0],
+                selected: 0,
+            }
+            st.visible = true
+            st.panel.reset_to_root_on_show = false
+            app_exec_window_action(mut st, host, RowActionKind.WinFocus, 1000)
+            assert st.visible && !st.panel.reset_to_root_on_show && st.overlay.toast == "Couldn't focus window"
+
+            app_clear_toast(mut st)
+            st.live.windows.cmd_tab_hold = true
+            app_cmd_tab_commit(mut st, host)
+            assert st.visible && !st.live.windows.cmd_tab_hold && !st.panel.reset_to_root_on_show
+            assert st.overlay.toast == "Couldn't focus window"
+
+            // pid 0 + wid 0 makes host_window_set_frame / host_window_set_fullscreen return false in Blood.
+            let geom = WinGeometry.demo()
+            geom.target = Option<WinTarget>.Some(WinTarget {
+                pid: 0, wid: 0, frame: ui.Rect.new(180.0, 110.0, 960.0, 640.0), app: "Terminal",
+            })
+            app_clear_toast(mut st)
+            app_apply_window_plan(mut st, host, WinCommand.LeftHalf, geom, 0.0, 2000)
+            assert st.visible && !st.panel.reset_to_root_on_show && st.overlay.toast == "Couldn't move window"
+            assert st.live.win_layout.history.len() == 0 && st.live.win_layout.last_cmd is .None
+
+            st.live.win_layout.last_cmd = Option<WinCommand>.Some(WinCommand.LeftHalf)
+            st.live.win_layout.cycle_stage = 1
+            app_clear_toast(mut st)
+            app_apply_window_plan(mut st, host, WinCommand.ToggleFullscreen, geom, 0.0, 3000)
+            assert st.visible && !st.panel.reset_to_root_on_show && st.overlay.toast == "Couldn't update window"
+            assert st.live.win_layout.last_cmd is .Some(WinCommand.LeftHalf)
+            assert st.live.win_layout.cycle_stage == 1
+
+            // Already hidden: remains hidden and still records the failure toast via app_notify_hud.
+            st.visible = false
+            app_clear_toast(mut st)
+            app_apply_window_plan(mut st, host, WinCommand.LeftHalf, geom, 0.0, 4000)
+            assert !st.visible && !st.panel.reset_to_root_on_show && st.overlay.toast == "Couldn't move window"
+        }
+    }
+}
+
+test "windows_mac.m uses Accessibility without Screen Recording and never logs window titles" {
+    provide { std.sys.Host } {
+        let m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/windows_mac.m")?
+        for needle in [
+            "AXIsProcessTrusted()",
+            "kAXWindowsAttribute",
+            "kAXRaiseAction",
+            "kAXMinimizedAttribute",
+            "SWITCHBLADE_MENU_WINDOWS_READY",
+            "WINS_V1",
+        ] {
+            assert m.contains(needle)
+        }
+        assert !m.contains("NSLog") && !m.contains("printf") && !m.contains("CGWindowListCreateImage")
+    }
+}
+test "all 81 macOS command slugs are pairwise unique and the 29 window commands are in-process actions on every platform" {
+    let cmds = builtin_commands()
+    let seen: Vec<str> = []
+    for c in cmds {
+        assert !seen.contains(c.slug)
+        seen.push(c.slug.clone())
+    }
+    let window_slugs: u64 = 0
+    for c in cmds {
+        if c.slug.starts_with("cmd:window_") {
+            assert c.quit_scope is .None
+            assert c.support is PlatformSupport.All
+            assert c.symbol.len() > 0
+            window_slugs = window_slugs + 1
+        }
+    }
+    assert window_slugs == 29
+}
+
+test "window gaps persist as a WG row only when non-zero and clamp to WIN_GAP_MAX_PT" {
+    let o = OverrideStore.new()
+    assert o.window_gaps_pt == 0
+    assert !OverrideStore.encode_tsv(o).contains("WG\t")
+    o.window_gaps_pt = 12
+    let enc = OverrideStore.encode_tsv(o)
+    assert enc.contains("WG\t12\n")
+    assert OverrideStore.decode_tsv(enc).window_gaps_pt == 12
+    assert OverrideStore.decode_tsv("WG\t999\n").window_gaps_pt == WIN_GAP_MAX_PT
+    assert OverrideStore.decode_tsv("WG\t8\n").window_gaps_pt == 8
+}
+
+test "windows_mac.m exposes the frame-management ops and never prints or captures the screen" {
+    provide { std.sys.Host } {
+        let m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/windows_mac.m")?
+        for needle in [
+            "kAXPositionAttribute", "kAXSizeAttribute", "kAXFullScreenAttribute",
+            "WINFRAME_V1", "switchblade_mac_window_metrics_read", "switchblade_mac_window_set_frame",
+        ] {
+            assert m.contains(needle)
+        }
+        assert !m.contains("NSLog") && !m.contains("printf") && !m.contains("CGWindowListCreateImage")
+    }
+}

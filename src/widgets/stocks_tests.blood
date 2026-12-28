@@ -1,0 +1,85 @@
+/// Unit tests for inline `$TICKER` stock query parsing, range stepping, TSV decoding,
+/// price/delta/volume formatting, and demo fixtures.
+namespace switchblade
+
+priv fn st_dollar(s: str) -> str {
+    let d: str = "$"
+    "${d}${s}"
+}
+
+test "stock_parse_query matches tickers and rejects currency math" {
+    assert stock_parse_query(st_dollar("amzn")) == Option<str>.Some("AMZN")
+    assert stock_parse_query("  ${st_dollar("AAPL")}  ") == Option<str>.Some("AAPL")
+    assert stock_parse_query(st_dollar("brk.b")) == Option<str>.Some("BRK.B")
+    assert stock_parse_query(st_dollar("btc-usd")) == Option<str>.Some("BTC-USD")
+    assert stock_parse_query(st_dollar("^gspc")) == Option<str>.Some("^GSPC")
+    assert stock_parse_query("$50") is .None
+    assert stock_parse_query("$50k") is .None
+    assert stock_parse_query("$1.5m") is .None
+    assert stock_parse_query("$100 to eur") is .None
+    assert stock_parse_query(st_dollar("amzn stock")) is .None
+    assert stock_parse_query("$") is .None
+    assert stock_parse_query("$^") is .None
+    assert stock_parse_query("amzn") is .None
+}
+
+test "stock price, volume, and delta formatters handle commas, currencies, and signs" {
+    assert stock_fmt_price(26247, "USD") == "$262.47"
+    assert stock_fmt_price(9842500, "USD") == "$98,425.00"
+    assert stock_fmt_price(14210, "EUR") == "€142.10"
+    assert stock_fmt_price(8405, "GBP") == "£84.05"
+    assert stock_fmt_volume(42840000) == "42.8M"
+    assert stock_fmt_volume(1250000000) == "1.25B"
+    assert stock_fmt_volume(84500) == "84.5K"
+    assert stock_fmt_volume(0) == "—"
+    let (up_s, is_up, is_dn) = stock_fmt_delta(26247, 25835, "USD")
+    assert is_up && !is_dn && up_s == "▲ +$4.12 (+1.59%)"
+    let (dn_s, u2, d2) = stock_fmt_delta(14182, 14410, "USD")
+    assert !u2 && d2 && dn_s == "▼ -$2.28 (-1.58%)"
+    let (fl_s, u3, d3) = stock_fmt_delta(10000, 10000, "USD")
+    assert !u3 && !d3 && fl_s == "$0.00 (0.00%)"
+}
+
+test "stock_range_step cycles 1D through 5Y both directions" {
+    assert stock_range_label(StockRange.D1) == "1D"
+    assert stock_range_step(StockRange.D1, false) == StockRange.W1
+    assert stock_range_step(StockRange.Y5, false) == StockRange.D1
+    assert stock_range_step(StockRange.D1, true) == StockRange.Y5
+    assert stock_cache_key("AMZN", StockRange.M1) == "AMZN:2"
+}
+
+test "stock_parse_tsv decodes OK quotes with 52W/volume/range/points and ERR records" {
+    let raw = "OK\tAMZN\tAmazon.com, Inc.\tUSD\tNASDAQ\t26247\t25835\t25790\t26410\t16632\t26700\t42840000\t1\t25840,26010,26247\n"
+    let parsed = stock_parse_tsv(raw, 1700000000)
+    assert parsed is .Some(q)
+        && q.status is StockStatus.Ready
+        && q.symbol == "AMZN"
+        && q.name == "Amazon.com, Inc."
+        && q.exchange == "NASDAQ"
+        && q.price_cents == 26247
+        && q.prev_close_cents == 25835
+        && q.w52_lo_cents == 16632
+        && q.w52_hi_cents == 26700
+        && q.volume == 42840000
+        && q.range == StockRange.W1
+        && q.points.len() == 3
+        && q.points[2] == 26247
+    let err = stock_parse_tsv("ERR\tZZZZ\t0\tTicker not found\n", 1700000000)
+    assert err is .Some(e) && e.status is StockStatus.Error && e.symbol == "ZZZZ"
+    let no_pts = stock_parse_tsv("OK\tAMZN\tAmazon.com, Inc.\tUSD\tNASDAQ\t26247\t25835\t25790\t26410\t16632\t26700\t0\t0\t\n", 1000)
+    assert no_pts is .Some(nq) && nq.status is StockStatus.Ready && nq.points.len() == 0
+    assert stock_parse_tsv("", 1700000000) is .None
+}
+
+test "stock demo fixtures cover AMZN, NVDA, AAPL, BTC-USD across ranges and hit-test range pills" {
+    let amzn = stock_demo_quote("AMZN", StockRange.D1, 1000)
+    assert amzn.status is StockStatus.Ready && amzn.points.len() >= 10
+    let amzn_1y = stock_demo_quote("AMZN", StockRange.Y1, 1000)
+    assert amzn_1y.range == StockRange.Y1 && amzn_1y.prev_close_cents < amzn.prev_close_cents
+    let row = stock_build_root_row(amzn, "AMZN")
+    assert row.kind is DisplayRowKind.Stock
+    assert row.title == "$262.47" && row.copy_text == "$262.47"
+    assert row.url == "https://finance.yahoo.com/quote/AMZN"
+    let r2 = stock_range_pill_rect(2)
+    assert hit_test_stock_range_pill(r2.x + r2.w * 0.5, r2.y + r2.h * 0.5) == Option<StockRange>.Some(StockRange.M1)
+}

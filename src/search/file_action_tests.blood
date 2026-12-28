@@ -1,0 +1,148 @@
+/// Unit tests for the Windows file-action plumbing: path and AppsFolder validation, the internal
+/// action sentinels, and the no-op/refusal paths that never launch Explorer, an editor, or a
+/// terminal during a test run.
+namespace switchblade
+
+test "Windows path validation accepts drive, UNC, and verbatim paths but rejects relative names" {
+    assert windows_path_absolute("C:\\Users\\demo\\notes.txt")
+    assert windows_path_absolute("c:/Users/demo/notes.txt")
+    assert windows_path_absolute("\\\\server\\share\\notes.txt")
+    assert windows_path_absolute("//server/share/notes.txt")
+    assert windows_path_absolute("\\\\?\\C:\\Users\\demo\\notes.txt")
+    assert !windows_path_absolute("")
+    assert !windows_path_absolute("C:notes.txt")
+    assert !windows_path_absolute("notes.txt")
+    assert !windows_path_absolute("articles\\notes.txt")
+    assert !windows_path_absolute("\\Windows\\System32\\cmd.exe")
+    assert !windows_path_absolute("/Windows/System32/cmd.exe")
+    assert !windows_path_absolute("\\\\srv")
+    assert !windows_path_absolute("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert !windows_path_absolute("https://example.com/")
+}
+
+test "AppsFolder specs require one packaged app id and reject traversal, URLs, and junk ids" {
+    assert windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert windows_store_app_spec_ok("  SHELL:appsfolder\\Demo.Package_123!App  ")
+    assert windows_store_app_spec_ok("shell:AppsFolder\\Publisher.App-x_8wekyb3d8bbwe!App.Exe")
+    assert windows_store_app_spec_ok("shell:AppsFolder\\Microsoft_WindowsCalculator!App")
+    assert !windows_store_app_spec_ok("")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\..\\..\\Windows\\System32\\cmd.exe")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft!App")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App!Extra")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App With Space")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App:run")
+    assert !windows_store_app_spec_ok("https://example.com/")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Demo!App_Id")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Demo_pkg!")
+    assert !windows_store_app_spec_ok("shell:AppsFolder\\Demo_!App")
+}
+
+test "Windows file actions short-circuit empty input and the action sentinels are not paths" {
+    assert WIN_FILE_ACTION_REVEAL == "switchblade:reveal"
+    assert WIN_FILE_ACTION_EDIT == "switchblade:edit"
+    assert WIN_FILE_ACTION_TERMINAL == "switchblade:terminal"
+    assert WIN_FILE_ACTION_REVEAL != WIN_FILE_ACTION_EDIT
+    assert WIN_FILE_ACTION_EDIT != WIN_FILE_ACTION_TERMINAL
+    assert !windows_path_absolute(WIN_FILE_ACTION_REVEAL)
+    assert !windows_path_absolute(WIN_FILE_ACTION_EDIT)
+    assert !windows_path_absolute(WIN_FILE_ACTION_TERMINAL)
+    assert !windows_store_app_spec_ok(WIN_FILE_ACTION_REVEAL)
+
+    // These never reach DesktopHost: empty input fails first, so no Explorer/editor/terminal runs.
+    provide { std.sys.Host, switchblade_host.DesktopHost, Apps.Live, Shell.Demo } {
+        assert !host_open_file_with("", WIN_FILE_ACTION_REVEAL)
+        assert !host_open_file_with("C:\\Users\\demo\\notes.txt", "")
+        assert !host_open_file_with("", "C:\\Apps\\browser.exe")
+        assert !host_open_file_with("https://example.com/", "")
+        assert !open_path_ok("", false)
+        assert !open_path_ok("", true)
+        assert !editor_or_terminal_path_ok("")
+        assert editor_or_terminal_path_ok("notes.txt") == !std.os.windows()
+    }
+}
+
+test "custom --root resolves to a fully qualified path before indexing" {
+    provide { std.sys.Host } {
+        let cwd_root = host_resolve_custom_root(".")
+        assert cwd_root.len() > 0
+        if std.os.windows() {
+            assert windows_path_absolute(cwd_root)
+            let drive_root = host_resolve_custom_root("\\")
+            assert windows_path_absolute(drive_root)
+        } else {
+            assert cwd_root == "."
+        }
+        assert host_resolve_custom_root("") == ""
+        assert host_resolve_custom_root("missing-root-for-switchblade-test").len() > 0
+    }
+}
+
+test "a disallowed quicklink URL reports failure without a launch" {
+    provide { std.sys.Host, AppTest } {
+        assert open_url_with_app("javascript:alert(1)", .None) is OpenUrlWithAppOutcome.Failed
+        assert open_url_with_app("file:///C:/Windows/System32/cmd.exe", .None) is OpenUrlWithAppOutcome.Failed
+    }
+}
+
+test "Windows Open In lists desktop handler targets and packaged AppsFolder specs" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, switchblade_host.DesktopHost, std.os.Libc, Apps.Live } {
+        let tmp = std.os.temp_dir("/tmp", "sb_file_action_open_with")?
+        let sample = "$tmp/sample.txt"
+        std.sys.Fs.write(sample, std.bytes.of_str("hello\n"))?
+        let apps = host_apps_for_file(sample)
+        assert apps.len() >= 1
+        for app in apps {
+            assert app.name.len() > 0 && app.app_path.len() > 0
+            if windows_store_app_spec_ok(app.app_path) {
+                // Store/UWP handlers are carried as a canonical, validated app id, never as a
+                // raw ApplicationFrameHost.exe or WindowsApps path.
+                assert std.text.starts_with(std.text.lower(app.app_path), "shell:appsfolder\\")
+            } else {
+                assert windows_path_absolute(app.app_path)
+                assert std.sys.Fs.exists(app.app_path) ?? false
+                assert !std.text.ends_with(std.text.lower(app.app_path), "applicationframehost.exe")
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Windows Open In validates packaged targets for images without launching them" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, switchblade_host.DesktopHost, std.os.Libc, Apps.Live } {
+        let tmp = std.os.temp_dir("/tmp", "sb_file_action_open_with_images")?
+        let sample = "$tmp/sample.png"
+        // Extension-only fixture: the association lookup never reads or launches the file.
+        std.sys.Fs.write(sample, std.bytes.of_str("png"))?
+        let apps = host_apps_for_file(sample)
+        for app in apps {
+            if windows_store_app_spec_ok(app.app_path) {
+                assert std.text.starts_with(std.text.lower(app.app_path), "shell:appsfolder\\")
+                assert !std.text.contains(std.text.lower(app.app_path), "applicationframehost")
+            } else {
+                assert windows_path_absolute(app.app_path)
+                assert std.sys.Fs.exists(app.app_path) ?? false
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Windows Open In rejects stale, fake, and malformed app targets without launching" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, switchblade_host.DesktopHost, std.os.Libc, Apps.Live } {
+        let tmp = std.os.temp_dir("/tmp", "sb_file_action_open_with_reject")?
+        let sample = "$tmp/sample.txt"
+        std.sys.Fs.write(sample, std.bytes.of_str("hello\n"))?
+        // A package family that does not resolve, a traversal attempt disguised as an app id,
+        // a missing executable, and a relative executable all fail closed before the shell.
+        assert !host_open_file_with(sample, "shell:AppsFolder\\Switchblade.Test_0000000000000!App")
+        assert !host_open_file_with(sample, "shell:AppsFolder\\..\\..\\Windows\\System32\\cmd.exe")
+        assert !host_open_file_with(sample, "C:\\nonexistent-switchblade\\evil.exe")
+        assert !host_open_file_with(sample, "relative\\evil.exe")
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}

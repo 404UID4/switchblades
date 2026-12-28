@@ -1,0 +1,538 @@
+/// OpenCode SSE line parser (256 KiB partial-line cap) and JSON-to-wire decoder emitting
+/// `<kind>\t<aux>\t<body>` records (`D`, `F`, `R`, `T`, `L`, `E`, `X`).
+namespace switchblade
+
+priv const OC_SSE_LINE_MAX: u64 = 262_144
+priv const OC_REC_MAX: u64 = 2048
+priv const OC_REPAIR_MAX: u64 = 65_536
+priv const OC_TOOL_SLOTS: u64 = 16
+priv const OC_GRADUATED_SLOTS: u64 = 32
+
+/// SSE subscription path with repeated `types=` query parameters.
+priv const OC_SSE_PATH: str = "/api/event?types=session.text.delta&types=session.text.ended&types=session.reasoning.delta&types=session.step.first-token&types=session.execution.succeeded&types=session.execution.failed&types=session.execution.interrupted&types=session.idle&types=session.status&types=session.tool.input.started&types=session.tool.called&types=session.tool.success&types=session.tool.failed&types=permission.asked&types=permission.replied"
+
+/// Incremental SSE `data:` line buffer capped at `OC_SSE_LINE_MAX` bytes per partial line.
+pub struct OcSseParser {
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub dropping: bool = false
+}
+
+/// Recently seen tool call slot so `called`/`success`/`failed` inherit the display name.
+@derive(Eq)
+pub struct OcToolSlot {
+    pub call_id: str = ""
+    pub name: str = ""
+    pub emitted_start: bool = false
+}
+
+/// Stateful decoder mapping OpenCode SSE JSON payloads into wire TSV records.
+pub struct OcSseDecoder {
+    pub active_sid: str = ""
+    pub active_turn: u64 = 1
+    pub ordinal: u64 = 0
+    pub active_msg_id: str = ""
+    pub stale_msg_id: str = ""
+    pub prompt_pending: bool = false
+    pub streaming: bool = false
+    pub tools: Vec<OcToolSlot> = []
+    pub tool_cursor: u64 = 0
+    pub graduated_sids: Vec<str> = []
+}
+
+/// True for single-use Quick AI command or AI Translate sessions (turn-scoped cancellation and
+/// interrupt-as-error semantics).
+priv fn oc_sse_is_single_use_prompt(sid: str) -> bool {
+    sid.starts_with("ses_switchblade_quick_ai") || sid.starts_with("ses_switchblade_quick_tr")
+}
+
+/// Format `"<kind>\t<aux>\t<body>"` capped at `OC_REPAIR_MAX` (`F`) or `OC_REC_MAX` (all others),
+/// clipping `body` on a UTF-8 character boundary.
+priv fn oc_format_record(kind: str, aux: str, body: str) -> str {
+    let max_len = if kind == "F" { OC_REPAIR_MAX } else { OC_REC_MAX }
+    let hdr = "$kind\t$aux\t"
+    if hdr.len() >= max_len { return "" }
+    if body.len() == 0 { return hdr }
+    let take = utf8_floor(body, max_len - hdr.len())
+    "$hdr${body[0..take]}"
+}
+
+/// Clear any buffered partial SSE line and discard-mode flag.
+priv fn oc_sse_parser_reset(mut p: OcSseParser) {
+    p.buf = std.bytes.Bytes.new()
+    p.dropping = false
+}
+
+priv fn ocs_extract_data_bytes(raw: [u8]) -> Option<str> {
+    let end = raw.len()
+    if end > 0 && raw[end - 1] == '\r' { end = end - 1 }
+    if end <= 5 { return .None }
+    let line = std.text.from_utf8_lossy(raw[0..end])
+    if !std.text.starts_with(line, "data:") { return .None }
+    let start: u64 = 5
+    if start < line.len() && line.byte(start) == ' ' { start = start + 1 }
+    if line.len() > start { .Some(line[start..line.len()].clone()) } else { .None }
+}
+
+/// Feed a raw byte chunk into `p` and return every complete `data:` payload, decoding UTF-8
+/// only on complete lines so multi-byte scalars split across chunks stay intact.
+/// Runaway lines exceeding `OC_SSE_LINE_MAX` bytes are dropped until the next `'\n'`.
+priv fn oc_sse_feed_bytes(mut p: OcSseParser, chunk: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if chunk.len() == 0 { return out }
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] == '\n' {
+            if p.dropping {
+                p.dropping = false
+                p.buf = std.bytes.Bytes.new()
+            } else {
+                let seg_len = i - start
+                if seg_len <= OC_SSE_LINE_MAX - p.buf.len() {
+                    if p.buf.len() == 0 {
+                        if ocs_extract_data_bytes(chunk[start..i]) is .Some(pl) {
+                            out.push(pl)
+                        }
+                    } else {
+                        if seg_len > 0 { p.buf.push_bytes(chunk[start..i]) }
+                        if ocs_extract_data_bytes(p.buf.view_of()) is .Some(pl) {
+                            out.push(pl)
+                        }
+                        p.buf.clear()
+                    }
+                } else {
+                    p.buf = std.bytes.Bytes.new()
+                }
+            }
+            start = i + 1
+        }
+    }
+    let rem = chunk.len() - start
+    if rem > 0 && !p.dropping {
+        if rem > OC_SSE_LINE_MAX - p.buf.len() {
+            p.buf = std.bytes.Bytes.new()
+            p.dropping = true
+        } else {
+            p.buf.push_bytes(chunk[start..chunk.len()])
+        }
+    }
+    out
+}
+
+/// True when `sid` is present in `graduated_sids`.
+priv fn oc_sse_is_graduated(dec: OcSseDecoder, sid: str) -> bool {
+    if sid.len() == 0 { return false }
+    for i in 0..dec.graduated_sids.len() {
+        if dec.graduated_sids[i] == sid { return true }
+    }
+    false
+}
+
+/// Record `sid` as graduated inside `dec` (capped at `OC_GRADUATED_SLOTS`).
+priv fn oc_sse_mark_graduated(mut dec: OcSseDecoder, sid: str) {
+    if sid.len() == 0 || oc_sse_is_graduated(dec, sid) { return () }
+    if dec.graduated_sids.len() >= OC_GRADUATED_SLOTS {
+        let _ = (try dec.graduated_sids.remove(0)).ok()
+    }
+    dec.graduated_sids.push(sid.clone())
+}
+
+/// Advance `dec` to a fresh turn for `sid`, tracking the previous `assistantMessageID` as stale
+/// when continuing the same session.
+priv fn oc_sse_begin_turn(mut dec: OcSseDecoder, sid: str, prompt_pending: bool) {
+    let clipped = sid[0..utf8_floor(sid, 127)].clone()
+    if dec.active_sid == clipped && dec.active_msg_id.len() > 0 {
+        dec.stale_msg_id = dec.active_msg_id.clone()
+        dec.active_msg_id = ""
+    } else if dec.active_sid != clipped {
+        dec.active_msg_id = ""
+        dec.stale_msg_id = ""
+    }
+    dec.active_sid = clipped
+    dec.active_turn = dec.active_turn + 1
+    dec.ordinal = 0
+    dec.prompt_pending = prompt_pending
+    dec.streaming = true
+}
+
+priv fn ocs_tool_remember(mut dec: OcSseDecoder, call_id: str, name: str, emitted_start: bool) {
+    if call_id.len() == 0 { return () }
+    let cid = call_id[0..utf8_floor(call_id, 63)].clone()
+    let nm_src = if name.len() > 0 { name } else { call_id }
+    let nm = nm_src[0..utf8_floor(nm_src, 63)].clone()
+    for i in 0..dec.tools.len() {
+        if dec.tools[i].call_id == cid {
+            if name.len() > 0 { dec.tools[i].name = nm }
+            if emitted_start { dec.tools[i].emitted_start = true }
+            return ()
+        }
+    }
+    let slot = OcToolSlot { call_id: cid, name: nm, emitted_start }
+    if dec.tools.len() < OC_TOOL_SLOTS {
+        dec.tools.push(slot)
+    } else {
+        let idx = dec.tool_cursor % OC_TOOL_SLOTS
+        dec.tools[idx] = slot
+    }
+    dec.tool_cursor = dec.tool_cursor + 1
+}
+
+priv fn ocs_tool_lookup(dec: OcSseDecoder, call_id: str) -> Option<(str, bool)> {
+    if call_id.len() == 0 { return .None }
+    let cid = call_id[0..utf8_floor(call_id, 63)]
+    for i in 0..dec.tools.len() {
+        if dec.tools[i].call_id == cid {
+            return .Some((dec.tools[i].name.clone(), dec.tools[i].emitted_start))
+        }
+    }
+    .None
+}
+
+/// Extract an `i64` field from a JSON object, tolerating integral `.0` tails and returning `fallback`
+/// when absent or non-numeric.
+priv fn oc_json_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match json_get(v, key) {
+        .Some(std.json.Value.Number { value: n }) => {
+            let raw = n.text.clone()
+            let txt = if find_byte_at(raw, '.', 0) is .Some(dot) {
+                raw[0..dot].clone()
+            } else {
+                raw
+            }
+            std.num.parse_i64(txt) ?? fallback
+        }
+        _ => fallback
+    }
+}
+
+priv fn ocs_status_type(data: std.json.Value) -> str {
+    match json_get(data, "status") {
+        .Some(st) => if st is std.json.Value.Object { .. } { json_str(st, "type") } else { "" }
+        .None => ""
+    }
+}
+
+priv fn ocs_push_nonempty(mut out: Vec<str>, rec: str) {
+    if rec.len() > 0 { out.push(rec.clone()) }
+}
+
+priv fn ocs_finish_turn(mut dec: OcSseDecoder, mut out: Vec<str>) {
+    if !dec.prompt_pending && dec.streaming {
+        dec.streaming = false
+        ocs_push_nonempty(mut out, oc_format_record("E", "0", ""))
+    }
+}
+
+priv fn ocs_msg_is_stale(mut dec: OcSseDecoder, data: std.json.Value, record_active: bool) -> bool {
+    let msg_id = json_str(data, "assistantMessageID")
+    if msg_id.len() == 0 { return false }
+    if dec.stale_msg_id.len() > 0 && msg_id == dec.stale_msg_id { return true }
+    if record_active {
+        dec.active_msg_id = msg_id[0..utf8_floor(msg_id, 63)].clone()
+    }
+    false
+}
+
+/// Decode one SSE JSON `data:` payload into zero or more `<kind>\t<aux>\t<body>` wire records.
+/// `L` records carry shared session-list status updates; `D/F/R/T/E/X` are scoped to `active_sid`.
+priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if payload.len() == 0 { return out }
+    let active_cand = (dec.active_sid.len() > 0 && payload.contains(dec.active_sid))
+        || payload.contains("ses_switchblade_")
+    let status_cand = !active_cand && (
+        payload.contains("\"session.status\"")
+            || payload.contains("\"permission.asked\"")
+            || payload.contains("\"permission.replied\"")
+            || payload.contains("\"session.idle\"")
+    )
+    if !active_cand && !status_cand { return out }
+
+    let ev = json_parse(payload) ?? return out
+    if !(ev is std.json.Value.Object { .. }) { return out }
+    let ev_type = json_str(ev, "type")
+    let data = json_get(ev, "data") ?? return out
+    if ev_type.len() == 0 || !(data is std.json.Value.Object { .. }) { return out }
+    let ev_sid = json_str(data, "sessionID")
+    if ev_sid.len() == 0 { return out }
+
+    let is_grad = oc_sse_is_graduated(dec, ev_sid)
+    let is_active = if dec.active_sid.len() > 0 {
+        ev_sid == dec.active_sid
+    } else {
+        ev_sid.starts_with("ses_switchblade_") && !is_grad
+    }
+    let is_ephemeral_quick = ev_sid.starts_with("ses_switchblade_quick_") && !is_grad
+    let clean_sid = oc_tsv_sanitize(ev_sid, 127)
+    if clean_sid.len() > 0 {
+        if ev_type == "permission.asked" && (!is_ephemeral_quick || is_active) {
+            let raw_pid = json_str(data, "id")
+            let valid_pid = if oc_strict_perm_id_is_valid(raw_pid) { raw_pid } else { "" }
+            let clean_pid = oc_tsv_sanitize(valid_pid, 127)
+            let clean_act = oc_tsv_sanitize(json_str(data, "action"), 95)
+            let body = if clean_pid.len() > 0 || clean_act.len() > 0 {
+                "permission\t$clean_pid\t$clean_act"
+            } else {
+                "permission"
+            }
+            if body.len() < 264 { ocs_push_nonempty(mut out, oc_format_record("L", clean_sid, body)) }
+        } else if ev_type == "permission.replied" && (!is_ephemeral_quick || is_active) {
+            ocs_push_nonempty(mut out, oc_format_record("L", clean_sid, "busy"))
+        } else if !is_ephemeral_quick && ev_type == "session.idle" {
+            ocs_push_nonempty(mut out, oc_format_record("L", clean_sid, "idle"))
+        } else if !is_ephemeral_quick && ev_type == "session.status" {
+            let st_type = ocs_status_type(data)
+            if st_type == "idle" {
+                ocs_push_nonempty(mut out, oc_format_record("L", clean_sid, "idle"))
+            } else if st_type == "busy" || st_type == "retry" {
+                ocs_push_nonempty(mut out, oc_format_record("L", clean_sid, "busy"))
+            }
+        }
+    }
+
+    if !is_active || dec.prompt_pending || (!dec.streaming && oc_sse_is_single_use_prompt(ev_sid)) {
+        return out
+    }
+
+    match ev_type {
+        "session.text.delta" => {
+            if ocs_msg_is_stale(mut dec, data, true) { return out }
+            let delta = json_str(data, "delta")
+            if delta.len() == 0 { return out }
+            let ord = oc_json_i64(data, "ordinal", 0)
+            if ord >= 0 { dec.ordinal = ord.to_u64() }
+            ocs_push_nonempty(mut out, oc_format_record("D", "$ord", delta))
+        }
+        "session.text.ended" => {
+            if ocs_msg_is_stale(mut dec, data, false) { return out }
+            let full = json_str(data, "text")
+            if full.len() > 0 && full.len() + 8 <= OC_REPAIR_MAX {
+                ocs_push_nonempty(mut out, oc_format_record("F", "0", full))
+            }
+        }
+        "session.reasoning.delta" | "session.step.first-token" => {
+            ocs_push_nonempty(mut out, oc_format_record("R", "0", ""))
+        }
+        "session.tool.input.started" => {
+            let cid = json_str(data, "id")
+            let name = match json_get(data, "name") {
+                .Some(v) => json_as_str(v) ?? cid.clone()
+                .None => cid.clone()
+            }
+            ocs_tool_remember(mut dec, cid, name, true)
+            let emit_name = if name.len() > 0 { name } else { "tool" }
+            ocs_push_nonempty(mut out, oc_format_record("T", "0", emit_name))
+        }
+        "session.tool.called" | "session.tool.success" | "session.tool.failed" => {
+            let is_start = ev_type == "session.tool.called"
+            let cid = json_str(data, "id")
+            let explicit = match json_get(data, "name") {
+                .Some(std.json.Value.Str { value: s }) => s.clone()
+                _ => json_str(data, "tool")
+            }
+            let (name, already): (str, bool) = if ocs_tool_lookup(dec, cid) is .Some(hit) {
+                hit
+            } else {
+                let fb = if explicit.len() > 0 { explicit.clone() } else if cid.len() > 0 { cid.clone() } else { "tool" }
+                let clipped = fb[0..utf8_floor(fb, 63)].clone()
+                if is_start { ocs_tool_remember(mut dec, cid, clipped, true) }
+                (clipped, false)
+            }
+            if is_start {
+                if !already { ocs_push_nonempty(mut out, oc_format_record("T", "0", name)) }
+            } else {
+                let aux = if ev_type == "session.tool.failed" { "2" } else { "1" }
+                ocs_push_nonempty(mut out, oc_format_record("T", aux, name))
+            }
+        }
+        "session.execution.interrupted" => {
+            if oc_sse_is_single_use_prompt(ev_sid) {
+                if dec.streaming {
+                    dec.streaming = false
+                    ocs_push_nonempty(mut out, oc_format_record("X", "0", "OpenCode request interrupted"))
+                }
+            } else {
+                ocs_finish_turn(mut dec, mut out)
+            }
+        }
+        "session.execution.succeeded" | "session.idle" => {
+            ocs_finish_turn(mut dec, mut out)
+        }
+        "session.status" => {
+            if ocs_status_type(data) == "idle" { ocs_finish_turn(mut dec, mut out) }
+        }
+        "session.execution.failed" => {
+            dec.streaming = false
+            let err_obj = json_get(data, "error") ?? std.json.Value.Null
+            let code = oc_json_i64(err_obj, "status", 500)
+            let raw_msg = json_str(err_obj, "message")
+            let msg = oc_tsv_sanitize(if raw_msg.len() > 0 { raw_msg } else { "Execution failed" }, 511)
+            ocs_push_nonempty(mut out, oc_format_record("X", "$code", msg))
+        }
+        "permission.asked" => {
+            let clean_act = oc_tsv_sanitize(json_str(data, "action"), 95)
+            let raw_lbl = if clean_act.len() > 0 { "Needs approval · $clean_act" } else { "Needs approval" }
+            let lbl = raw_lbl[0..utf8_floor(raw_lbl, 127)].clone()
+            ocs_push_nonempty(mut out, oc_format_record("T", "3", lbl))
+        }
+        "permission.replied" => {
+            let reply = json_str(data, "reply")
+            let aux = if reply == "reject" { "2" } else { "1" }
+            ocs_push_nonempty(mut out, oc_format_record("T", aux, "Needs approval"))
+        }
+        _ => ()
+    }
+    out
+}
+/// One parsed session row being assembled during session-list polling.
+pub struct OcListRow {
+    pub sid: str = ""
+    pub title: str = ""
+    pub dir_base: str = ""
+    pub updated_ms: i64 = 0
+    pub status: u8 = 0
+    pub perm_id: str = ""
+    pub perm_action: str = ""
+}
+
+/// Parse a JSON root array or `{ "data": [...] }` envelope into its element list.
+priv fn oc_parse_json_items(raw: str) -> Option<Vec<std.json.Value>> {
+    if raw.len() == 0 { return .None }
+    let root = json_parse(raw) ?? return .None
+    let out: Vec<std.json.Value> = []
+    match root {
+        std.json.Value.List { items } => {
+            for i: u64 in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        }
+        std.json.Value.Object { .. } => match json_get(root, "data") {
+            .Some(std.json.Value.List { items }) => {
+                for i: u64 in 0..items.len() { out.push(items[i].clone()) }
+                .Some(out)
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Extract the first valid `(perm_id, action)` pair from a `/permission` JSON response.
+priv fn oc_parse_first_perm(raw: str) -> Option<(str, str)> {
+    let items = oc_parse_json_items(raw) ?? return .None
+    for i in 0..items.len() {
+        let r = items[i]
+        if !(r is std.json.Value.Object { .. }) { continue }
+        let rid = json_str(r, "id")
+        if oc_strict_perm_id_is_valid(rid) {
+            return .Some((oc_tsv_sanitize(rid, 127), oc_tsv_sanitize(json_str(r, "action"), 63)))
+        }
+    }
+    .None
+}
+
+priv fn ocs_grad_contains(items: Vec<str>, sid: str) -> bool {
+    for i in 0..items.len() { if items[i] == sid { return true } }
+    false
+}
+
+/// Parse `/api/session` + optional `/api/session/active` JSON payloads into up to 24 filtered rows
+/// (skipping sub-sessions, archived entries, and un-graduated `ses_switchblade_quick_*` slots).
+/// Newly discovered titled quick sessions are appended to `graduated` (capped at 32).
+priv fn oc_parse_session_list(
+    sessions_raw: str,
+    active_raw: str,
+    mut graduated: Vec<str>,
+) -> Option<Vec<OcListRow>> {
+    let items = oc_parse_json_items(sessions_raw) ?? return .None
+    let active_map: Option<std.json.Value> = if active_raw.len() > 0 {
+        match json_parse(active_raw) {
+            .Some(root) => match json_get(root, "data") {
+                .Some(d) => if d is std.json.Value.Object { .. } { .Some(d) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let rows: Vec<OcListRow> = []
+    for i in 0..items.len() {
+        if rows.len() >= 24 { break () }
+        let it = items[i]
+        if !(it is std.json.Value.Object { .. }) { continue }
+        let sid = json_str(it, "id")
+        if sid.len() == 0 || json_str(it, "parentID").len() > 0 { continue }
+        let trimmed_title = std.text.trim(json_str(it, "title"))
+        if sid.starts_with("ses_switchblade_quick_") {
+            let grad = if trimmed_title.len() > 0 && trimmed_title != "Switchblade Chat" {
+                if !ocs_grad_contains(graduated, sid) {
+                    graduated.push(sid.clone())
+                }
+                true
+            } else {
+                ocs_grad_contains(graduated, sid)
+            }
+            if !grad { continue }
+        }
+        let tm = json_get(it, "time") ?? std.json.Value.Null
+        let has_tm = tm is std.json.Value.Object { .. }
+        if has_tm && oc_json_i64(tm, "archived", 0) > 0 { continue }
+        let upd_tm = if has_tm { oc_json_i64(tm, "updated", 0) } else { 0 }
+        let updated_ms = if upd_tm != 0 { upd_tm } else { oc_json_i64(it, "updated", 0) }
+        let busy_ms = if has_tm { oc_json_i64(tm, "busy", 0) } else { 0 }
+        let idle_ms = if has_tm { oc_json_i64(tm, "idle", 0) } else { 0 }
+        let d1 = json_str(it, "directory")
+        let loc = json_get(it, "location") ?? std.json.Value.Null
+        let dir_str = if d1.len() > 0 { d1 } else if loc is std.json.Value.Object { .. } { json_str(loc, "directory") } else { "" }
+        let dir_base = oc_path_basename(dir_str)
+        let title = if trimmed_title.len() > 0 { trimmed_title } else if dir_base.len() > 0 { dir_base.clone() } else { "Untitled session" }
+        let status: u8 = match json_get(it, "status") {
+            .Some(std.json.Value.Str { value: st_s }) => match std.text.lower(st_s) {
+                "permission" => 2
+                "busy" | "running" => 1
+                _ => 0
+            }
+            _ => match active_map {
+                .Some(am) => if json_has(am, sid) { 1 } else { 0 }
+                .None => if busy_ms > 0 && (idle_ms <= 0 || busy_ms > idle_ms) { 1 } else { 0 }
+            }
+        }
+        let clean_sid = oc_tsv_sanitize(sid, 127)
+        if clean_sid.len() == 0 { continue }
+        rows.push(OcListRow {
+            sid: clean_sid, title: oc_tsv_sanitize(title, 191), dir_base: oc_tsv_sanitize(dir_base, 95),
+            updated_ms, status,
+        })
+    }
+    if graduated.len() > OC_GRADUATED_SLOTS {
+        let drop = graduated.len() - OC_GRADUATED_SLOTS
+        let kept: Vec<str> = []
+        for i in drop..graduated.len() { kept.push(graduated[i].clone()) }
+        graduated = kept
+    }
+    .Some(rows)
+}
+
+/// Sort `rows` (`Permission > Busy > Idle`, then `updated_ms` desc, then `sid` asc) and encode the
+/// `S\t-\t\n` batch wire record capped at `OC_REPAIR_MAX`.
+priv fn oc_format_session_batch(mut rows: Vec<OcListRow>) -> str {
+    rows.sort_by(|a: OcListRow, b: OcListRow| -> std.Ordering {
+        if a.status != b.status { std.Ord.cmp(b.status, a.status) }
+        else if a.updated_ms != b.updated_ms { std.Ord.cmp(b.updated_ms, a.updated_ms) }
+        else { std.Ord.cmp(a.sid, b.sid) }
+    })
+    let cap = std.num.min(16 + rows.len() * 640, OC_REPAIR_MAX)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.push_str("S\t-\t\n")
+    for i in 0..rows.len() {
+        if buf.len() + 96 >= cap { break () }
+        let r = rows[i]
+        let line = if r.perm_id.len() > 0 {
+            "S\t${r.sid}\t${r.title}\t${r.dir_base}\t${r.updated_ms}\t${r.status}\t${r.perm_id}\t${r.perm_action}\n"
+        } else {
+            "S\t${r.sid}\t${r.title}\t${r.dir_base}\t${r.updated_ms}\t${r.status}\n"
+        }
+        if buf.len() + line.len() >= cap { break () }
+        buf.push_str(line)
+    }
+    bytes_into_str(buf)
+}

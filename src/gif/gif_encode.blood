@@ -1,0 +1,266 @@
+/// GIF conversion as a pure step machine: each stage names the one command to run next (curl for
+/// the fxtwitter lookup and downloads, yt-dlp for other sites, ffmpeg for the two-pass palette
+/// encode), and each result picks the next step, shrinking along `GIF_LADDER` until the GIF fits.
+/// The app runs the steps off the main thread; the CLI runs them in turn.
+namespace switchblade
+
+/// One encode setting: frame rate, width cap, palette size, and the palette's bits in thousandths
+/// (log2 of `colors`), which the size estimate scales by.
+@derive(Eq, Copy)
+pub struct GifLevel {
+    pub fps: u64
+    pub width: u64
+    pub colors: u64
+    pub bits_milli: u64
+}
+
+/// From the sharpest setting down to the smallest. Each step trades a little motion, size or color.
+priv const GIF_LADDER: [GifLevel; 8] = [
+    GifLevel { fps: 15, width: 480, colors: 256, bits_milli: 8000 },
+    GifLevel { fps: 12, width: 480, colors: 256, bits_milli: 8000 },
+    GifLevel { fps: 12, width: 420, colors: 192, bits_milli: 7585 },
+    GifLevel { fps: 10, width: 380, colors: 160, bits_milli: 7322 },
+    GifLevel { fps: 10, width: 340, colors: 128, bits_milli: 7000 },
+    GifLevel { fps: 8, width: 300, colors: 96, bits_milli: 6585 },
+    GifLevel { fps: 8, width: 260, colors: 64, bits_milli: 6000 },
+    GifLevel { fps: 6, width: 220, colors: 48, bits_milli: 5585 },
+]
+
+/// Slack shows GIFs under 2 MB inline; that is the default target.
+priv const GIF_DEFAULT_MAX_BYTES: u64 = 2_097_152
+
+priv fn gif_level(i: u64) -> GifLevel {
+    GIF_LADDER[std.num.min(i, GIF_LADDER.len() - 1)]
+}
+
+/// Roughly what a GIF of `size` bytes at `from` weighs at `to`: bytes scale with frames, pixels
+/// (width squared, height follows) and palette bits.
+@budget(max_heap_allocs: 0)
+priv fn gif_estimate(size: u64, from: GifLevel, to: GifLevel) -> u64 {
+    let est = size * to.fps / std.num.max(from.fps, 1)
+    est = est * to.width / std.num.max(from.width, 1)
+    est = est * to.width / std.num.max(from.width, 1)
+    est * to.bits_milli / std.num.max(from.bits_milli, 1)
+}
+
+/// The next ladder step for a GIF of `size` bytes made at step `cur`: the first one estimated to
+/// land under 92% of `target` (so one retry usually fits), else the smallest. `None` when it
+/// already fits or nothing smaller is left.
+@budget(max_heap_allocs: 0)
+priv fn gif_next_level(cur: u64, size: u64, target: u64) -> Option<u64> {
+    if size <= target || cur + 1 >= GIF_LADDER.len() { return .None }
+    let from = gif_level(cur)
+    let goal = target / 100 * 92
+    for i: u64 in (cur + 1)..GIF_LADDER.len() {
+        if gif_estimate(size, from, GIF_LADDER[i]) <= goal { return .Some(i) }
+    }
+    .Some(GIF_LADDER.len() - 1)
+}
+
+/// `1.4 MB`, `820 KB` or `512 B`.
+priv fn gif_size_label(bytes: u64) -> str {
+    if bytes >= 1_048_576 {
+        let tenths = (bytes * 10 + 524_288) / 1_048_576
+        "${tenths / 10}.${tenths % 10} MB"
+    } else if bytes >= 1024 {
+        "${(bytes + 512) / 1024} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+/// Seconds for ffmpeg's `-ss` / `-t` and for labels, without trailing zeros: `1.5`, `2.005`, `30`.
+priv fn gif_seconds_arg(ms: u64) -> str {
+    let frac = ms % 1000
+    if frac == 0 { return "${ms / 1000}" }
+    let digits = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    "${ms / 1000}.${gif_trim_zeros(digits)}"
+}
+
+priv fn gif_trim_zeros(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '0' { end = end - 1 }
+    s[0..end].clone()
+}
+
+/// Quote a filter option value for ffmpeg's filtergraph parser.
+priv fn gif_ff_quote(s: str) -> str {
+    "'${std.text.replace(s, "'", "'\\''")}'"
+}
+
+/// The two-pass palette filtergraph at `level`, with the caption burned in when `caption_file` is set.
+priv fn gif_filter_graph(level: GifLevel, caption_file: str, caption_chars: u64, font: str) -> str {
+    let scale = "fps=${level.fps},scale='min(${level.width},iw)':-1:flags=lanczos"
+    let text = if caption_file.len() == 0 { "" } else {
+        let border = std.num.max(2, level.width / 160)
+        let font_opt = if font.len() > 0 { ":fontfile=${gif_ff_quote(font)}" } else { "" }
+        let fit = std.num.max(caption_chars, 1)
+        ",drawtext=textfile=${gif_ff_quote(caption_file)}$font_opt:fontcolor=white:bordercolor=black:borderw=$border:fontsize='min(h/7,w*1.5/$fit)':x=(w-text_w)/2:y=h-text_h-h/18"
+    }
+    "$scale$text,split[a][b];[a]palettegen=max_colors=${level.colors}:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+}
+
+/// Bold fonts drawtext can use for captions, most meme-like first; the app keeps the first that exists.
+priv fn gif_caption_fonts(platform: Platform) -> Vec<str> {
+    if platform.is_macos() {
+        ["/System/Library/Fonts/Supplemental/Impact.ttf", "/Library/Fonts/Impact.ttf", "/System/Library/Fonts/Supplemental/Arial Black.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"]
+    } else if platform.is_windows() {
+        ["C:/Windows/Fonts/impact.ttf", "C:/Windows/Fonts/arialbd.ttf"]
+    } else {
+        ["/usr/share/fonts/truetype/msttcorefonts/Impact.ttf", "/usr/share/fonts/TTF/impact.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/liberation/LiberationSans-Bold.ttf"]
+    }
+}
+
+@derive(Eq, Copy)
+pub enum GifStage {
+    Idle,
+    Fetching,
+    Downloading,
+    Encoding,
+    Done,
+    Failed,
+}
+
+/// One command for the runner: the tool it needs (for errors) and its argv.
+pub struct GifStep {
+    pub tool: GifTool
+    pub argv: Vec<str>
+}
+
+/// A conversion in flight. `work_dir` is private scratch; `out` is where ffmpeg writes the GIF.
+pub struct GifJob {
+    pub stage: GifStage = GifStage.Idle
+    pub req: GifRequest = GifRequest { source: GifSource.Local { path: "" } }
+    pub work_dir: str = ""
+    pub input: str = ""
+    pub out: str = ""
+    pub caption_file: str = ""
+    pub font: str = ""
+    pub target: u64 = GIF_DEFAULT_MAX_BYTES
+    pub level: u64 = 0
+    /// Size of the last encode, and how many encodes ran.
+    pub size: u64 = 0
+    pub encodes: u64 = 0
+    pub tool: GifTool = GifTool.Ffmpeg
+    /// `video 2 of 3` when the post had several.
+    pub note: str = ""
+    pub error: str = ""
+}
+
+pub fn GifJob.busy(j: GifJob) -> bool {
+    j.stage is GifStage.Fetching | GifStage.Downloading | GifStage.Encoding
+}
+
+pub fn GifJob.fits(j: GifJob) -> bool { j.size > 0 && j.size <= j.target }
+
+pub fn GifJob.post_json(j: GifJob) -> str { "${j.work_dir}/post.json" }
+
+priv fn GifJob.fail(mut j: GifJob, reason: str) -> Option<GifStep> {
+    j.stage = .Failed
+    j.error = reason.clone()
+    .None
+}
+
+priv fn GifJob.step(mut j: GifJob, tool: GifTool, argv: Vec<str>) -> Option<GifStep> {
+    j.tool = tool
+    .Some(GifStep { tool, argv: argv.clone() })
+}
+
+priv fn GifJob.download(mut j: GifJob, url: str) -> Option<GifStep> {
+    j.stage = .Downloading
+    j.input = "${j.work_dir}/source.media"
+    GifJob.step(mut j, GifTool.Curl, ["curl", "-fsSL", "--max-time", "240", "--max-filesize", "209715200", "-A", "Switchblade", "-o", j.input.clone(), url.clone()])
+}
+
+priv fn GifJob.encode(mut j: GifJob) -> Option<GifStep> {
+    j.stage = .Encoding
+    j.encodes = j.encodes + 1
+    let argv: Vec<str> = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    if j.req.start_ms > 0 { argv.push("-ss"); argv.push(gif_seconds_arg(j.req.start_ms)) }
+    argv.push("-t")
+    argv.push(gif_seconds_arg(j.req.duration_ms()))
+    argv.push("-i")
+    argv.push(j.input.clone())
+    argv.push("-an")
+    argv.push("-filter_complex")
+    argv.push(gif_filter_graph(gif_level(j.level), j.caption_file, std.text.char_count(j.req.caption), j.font))
+    argv.push("-loop")
+    argv.push("0")
+    argv.push(j.out.clone())
+    GifJob.step(mut j, GifTool.Ffmpeg, argv)
+}
+
+/// Start converting `req` in `work_dir` toward `target` bytes. `caption_file` holds the caption
+/// text already written (empty for none); `font` is a bold font file (empty: ffmpeg's default).
+pub fn GifJob.begin(mut j: GifJob, req: GifRequest, work_dir: str, target: u64, caption_file: str, font: str) -> Option<GifStep> {
+    j = GifJob { req: req.clone(), work_dir: work_dir.clone(), out: "$work_dir/out.gif", target: std.num.max(target, 65_536), caption_file: caption_file.clone(), font: font.clone() }
+    match req.source {
+        GifSource.XPost { user, id, .. } => {
+            j.stage = .Fetching
+            GifJob.step(mut j, GifTool.Curl, ["curl", "-sSL", "--max-time", "30", "-A", "Switchblade", "-o", j.post_json(), gif_fxtwitter_url(user, id)])
+        }
+        GifSource.Direct { url } => GifJob.download(mut j, url)
+        GifSource.Site { url } => {
+            j.stage = .Downloading
+            j.input = "$work_dir/source.media"
+            GifJob.step(mut j, GifTool.YtDlp, ["yt-dlp", "--no-playlist", "--no-progress", "--no-part", "-f", "bv*[height<=720]/b[height<=720]/bv*/b", "--max-filesize", "200M", "-o", j.input.clone(), url.clone()])
+        }
+        GifSource.Local { path } => {
+            j.input = path.clone()
+            GifJob.encode(mut j)
+        }
+    }
+}
+
+/// Take the running step's result: its exit code and output, the fxtwitter answer (read from
+/// `post_json()` after a fetch) and the GIF's size on disk (after an encode). Returns the next
+/// step, or `None` once the job is `Done` or `Failed`.
+pub fn GifJob.advance(mut j: GifJob, exit_code: u32, output: str, post_json: str, out_size: u64, platform: Platform) -> Option<GifStep> {
+    if !j.busy() { return .None }
+    if exit_code != 0 { return GifJob.fail(mut j, gif_tool_error(j.tool, exit_code, output, platform)) }
+    match j.stage {
+        GifStage.Fetching => match gif_parse_fxtwitter(post_json, if j.req.source is GifSource.XPost { media, .. } { media } else { 0 }) {
+            FxPick.Video { url, index, count } => {
+                j.note = if count > 1 { "video $index of $count" } else { "" }
+                GifJob.download(mut j, url)
+            }
+            FxPick.Failed { reason } => GifJob.fail(mut j, reason)
+        }
+        GifStage.Downloading => GifJob.encode(mut j)
+        GifStage.Encoding => {
+            j.size = out_size
+            if out_size == 0 { return GifJob.fail(mut j, "ffmpeg didn’t write a GIF.") }
+            match gif_next_level(j.level, out_size, j.target) {
+                .Some(next) => {
+                    j.level = next
+                    GifJob.encode(mut j)
+                }
+                .None => {
+                    j.stage = .Done
+                    .None
+                }
+            }
+        }
+        GifStage.Idle | GifStage.Done | GifStage.Failed => .None
+    }
+}
+
+/// What the footer says while the job runs.
+pub fn GifJob.status(j: GifJob) -> str {
+    let lv = gif_level(j.level)
+    match j.stage {
+        GifStage.Fetching => "Finding the video in ${j.req.source.label()}’s post…"
+        GifStage.Downloading => if j.note.len() > 0 { "Downloading ${j.note}…" } else { "Downloading…" }
+        GifStage.Encoding => if j.encodes > 1 { "Shrinking to fit ${gif_size_label(j.target)} · ${lv.width}px ${lv.fps} fps…" } else { "Encoding ${lv.width}px · ${lv.fps} fps…" }
+        GifStage.Done => j.summary()
+        GifStage.Failed => j.error.clone()
+        GifStage.Idle => ""
+    }
+}
+
+/// `1.4 MB · 480px · 15 fps · 256 colors`, plus a warning when even the smallest setting is over target.
+pub fn GifJob.summary(j: GifJob) -> str {
+    let lv = gif_level(j.level)
+    let base = "${gif_size_label(j.size)} · ${lv.width}px · ${lv.fps} fps · ${lv.colors} colors"
+    if j.fits() { base } else { "$base · over ${gif_size_label(j.target)}, try a shorter range" }
+}

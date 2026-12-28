@@ -1,0 +1,17 @@
+/// Unit tests for reduced-motion refresh on summon: live runs follow the OS both ways while
+/// demo and headless runs keep their existing flag.
+namespace switchblade
+
+test "reduced-motion refresh leaves demo and headless alone" {
+    provide { AppTest } {
+        let demo = test_launcher(ViewMode.Root, true)
+        demo.headless = false
+        demo.panel.reduced_motion = true
+        app_refresh_reduced_motion(mut demo)
+        assert demo.panel.reduced_motion
+        let headless = test_launcher(ViewMode.Root, true)
+        headless.panel.reduced_motion = true
+        app_refresh_reduced_motion(mut headless)
+        assert headless.panel.reduced_motion
+    }
+}

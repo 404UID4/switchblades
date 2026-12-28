@@ -1,0 +1,102 @@
+/// Unit tests for macOS & Emacs text-input cursor, word jumps, range selection, and editing.
+namespace switchblade
+
+test "UTF-8 char and word navigation step accurately across ASCII, punctuation and multi-byte text" {
+    let s = "hello world café"
+    let end = s.len()
+    assert ti_prev_word(s, end) == 12
+    assert ti_prev_word(s, 12) == 6
+    assert ti_prev_word(s, 6) == 0
+    assert ti_next_word(s, 0) == 5
+    assert ti_next_word(s, 5) == 11
+    assert ti_next_word(s, 11) == end
+    let p = ti_prev_char(s, end)
+    assert p == end - 2
+    assert ti_next_char(s, p) == end
+}
+
+test "range selection, replace, cut, kill-to-start and kill-to-end preserve UTF-8 boundaries" {
+    let s = "180c to f"
+    let (c1, a1) = ti_move(s, s.len(), s.len(), ti_prev_word(s, s.len()), true)
+    assert ti_has_sel(s, c1, a1) && ti_selected_text(s, c1, a1) == "f"
+    let (s2, c2, a2) = ti_replace_sel(s, c1, a1, "kelvin")
+    assert s2 == "180c to kelvin" && c2 == s2.len() && a2 == s2.len() && !ti_has_sel(s2, c2, a2)
+    let (s3, c3, _) = ti_delete_range(s2, 0, 5)
+    assert s3 == "to kelvin" && c3 == 0
+    let (s4, c4, _) = ti_delete_range(s3, 2, s3.len())
+    assert s4 == "to" && c4 == 2
+    assert ti_scroll_x(120.0, 40.0, 200.0) == 0.0
+    assert ti_scroll_x(300.0, 280.0, 200.0) > 80.0
+}
+
+test "Ctrl+J and Ctrl+K navigate lists, grids, timers, and the ⌘K popover without killing non-empty queries, while Chat keeps Ctrl+K kill-to-end" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.overrides.labs_focused_search = false
+            st.catalog.cat = CatalogIndex.demo()
+            st.catalog.cmds = builtin_commands()
+            st.catalog.emojis = builtin_emojis()
+            st.catalog.quicklinks = builtin_quicklinks()
+            st.clipboard = ClipboardHistory.demo(1000)
+            st.live.timers = TimersState.demo(1000)
+
+            // Non-empty Root query with mid-string cursor: Ctrl+J/Ctrl+K step rows and preserve query text.
+            app_set_query_plain(mut st, "sa")
+            st.input.query_cursor = 1
+            st.input.query_anchor = 1
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() >= 2 && st.selected == 0
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CTRL, 100)
+            assert st.selected == 1 && st.query == "sa" && st.input.query_cursor == 1
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CTRL, 200)
+            assert st.selected == 0 && st.query == "sa" && st.input.query_cursor == 1
+
+            // ⌘K still opens the Actions popover, and Ctrl+J/Ctrl+K navigate inside it even with a filter query.
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 300)
+            assert st.overlay.actions.open && st.overlay.actions.selected == 0
+            app_set_actions_query(mut st, host, "o")
+            assert st.overlay.actions.filtered.len() >= 2
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CTRL, 350)
+            assert st.overlay.actions.selected == 1 && st.overlay.actions.query == "o"
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CTRL, 400)
+            assert st.overlay.actions.selected == 0 && st.overlay.actions.query == "o"
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 450)
+            assert !st.overlay.actions.open
+
+            // Clipboard, Settings, and Timers also navigate with Ctrl+J/Ctrl+K when query is non-empty.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+            app_set_query_plain(mut st, "a")
+            st.input.query_cursor = 0
+            st.input.query_anchor = 0
+            app_refresh_results(mut st, mut vs, host)
+            if st.input.clip_indices.len() >= 2 {
+                app_handle_key(mut st, mut vs, host, 'j', MOD_CTRL, 500)
+                assert st.selected == 1 && st.query == "a"
+                app_handle_key(mut st, mut vs, host, 'k', MOD_CTRL, 550)
+                assert st.selected == 0 && st.query == "a"
+            }
+
+            app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
+            app_set_query_plain(mut st, "5m")
+            st.input.query_cursor = 1
+            st.input.query_anchor = 1
+            st.live.timers.selected = 0
+            st.selected = 0
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CTRL, 600)
+            assert st.live.timers.selected == 1 && st.query == "5m"
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CTRL, 650)
+            assert st.live.timers.selected == 0 && st.query == "5m"
+
+            // Chat composer preserves Emacs Ctrl+K kill-to-end-of-line.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+            app_set_query_plain(mut st, "hello world")
+            st.input.query_cursor = 5
+            st.input.query_anchor = 5
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CTRL, 700)
+            assert st.query == "hello" && st.input.query_cursor == 5
+        }
+    }
+}

@@ -1,0 +1,145 @@
+/// Unit tests for `translator_net.blood`: language-code validation, URL/spec encoding,
+/// generation-gated completion, cancellation, invalid-UTF-8/truncation handling, and guards.
+namespace switchblade
+
+priv fn tr_test_resp(status: u16, body_str: str, rflags: u8) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(body_str.len())
+    b.push_str(body_str)
+    HttpEvent { kind: HttpEventKind.Response, rflags, status, req_id: 1, meta: "", body: b }
+}
+
+test "translate_net_lang_valid accepts BCP-47 picker codes and rejects bad characters" {
+    assert translate_net_lang_valid("en")
+    assert translate_net_lang_valid("auto")
+    assert translate_net_lang_valid("zh-CN")
+    assert translate_net_lang_valid("pt-BR")
+    assert translate_net_lang_valid("a")
+    assert translate_net_lang_valid("abcd-efg")
+
+    assert !translate_net_lang_valid("")
+    assert !translate_net_lang_valid("abcd-efgh")
+    assert !translate_net_lang_valid("en_US")
+    assert !translate_net_lang_valid("en1")
+    assert !translate_net_lang_valid("en&tl=fr")
+    assert !translate_net_lang_valid("en fr")
+    assert !translate_net_lang_valid("en/fr")
+}
+
+test "translate_net_spec encodes query text with RFC 3986 and sets expected request options" {
+    let spec = translate_net_spec("Hello, world! café", "auto", "es") ?? {
+        assert false
+        HttpSpec { url: "" }
+    }
+    assert spec.method == "GET" && spec.flags == 0
+    assert spec.timeout_ms == 8_000 && spec.max_bytes == 65_536
+    assert spec.url == "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=es&dt=t&q=Hello%2C%20world%21%20caf%C3%A9"
+    assert spec.headers.len() == 1
+    assert spec.headers[0] == HttpHeader { name: "User-Agent", value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" }
+
+    let unres = translate_net_spec("A-Z_a.z~09&b=c+d#e%f", "en", "zh-CN") ?? {
+        assert false
+        HttpSpec { url: "" }
+    }
+    assert unres.url == "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t&q=A-Z_a.z~09%26b%3Dc%2Bd%23e%25f"
+
+    assert translate_net_spec("", "en", "es") is .None
+    assert translate_net_spec(std.text.repeat("a", 6_001), "en", "es") is .None
+    assert translate_net_spec("hi", "bad_code", "es") is .None
+    assert translate_net_spec("hi", "en", "too-long-code") is .None
+}
+
+test "translate_net_on_event delivers 2xx UTF-8 bodies, empties failures, and ignores stale gens" {
+    let http = HttpRouter {}
+    let reply = "[[[\"Hola\",\"Hello\",null,null,10]],null,\"en\"]"
+    let ok_ev = tr_test_resp(200, reply, 0)
+
+    // Inactive router ignores events.
+    assert translate_net_on_event(mut http, 0, ok_ev) is .None
+
+    // Headers and Chunk are ignored without clearing active state; wrong gen is ignored.
+    http.tr = TranslateNetState { gen: 2, caller_seq: 4, req_id: 7, active: true }
+    assert translate_net_on_event(mut http, 1, ok_ev) is .None
+    assert translate_net_on_event(mut http, 2, HttpEvent { kind: HttpEventKind.Headers }) is .None
+    assert translate_net_on_event(mut http, 2, HttpEvent { kind: HttpEventKind.Chunk }) is .None
+    assert http.tr.active && http.tr.req_id == 7
+
+    // Matching gen returns "<caller_seq>\t<body>", clears active state, and round-trips apply_google.
+    let rec = translate_net_on_event(mut http, 2, ok_ev) ?? {
+        assert false
+        ""
+    }
+    assert rec == "4\t${reply}"
+    assert !http.tr.active && http.tr.req_id == 0
+    // Replaying the same gen is ignored once completed.
+    assert translate_net_on_event(mut http, 2, ok_ev) is .None
+
+    let tr = TranslatorState { status: TrStatus.Translating, engine: TrEngine.Google, seq: 4 }
+    tr.pending = TrRequest { text: "Hello", src: TR_LANG_DETECT, dst: 2 }
+    assert TranslatorState.apply_google(mut tr, rec)
+    assert tr.status == TrStatus.Ready && tr.result == "Hola" && tr.detected == "en"
+
+    // Non-2xx, truncated, empty, invalid UTF-8, Error, and Done all emit "<caller_seq>\t".
+    let bad_utf8 = std.bytes.Bytes.with_capacity(2)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    let failures: Vec<HttpEvent> = [
+        tr_test_resp(199, reply, 0),
+        tr_test_resp(300, reply, 0),
+        tr_test_resp(429, "rate limited", 0),
+        tr_test_resp(500, "", 0),
+        tr_test_resp(200, reply, HTTP_RFLAG_TRUNCATED),
+        tr_test_resp(200, "", 0),
+        HttpEvent { kind: HttpEventKind.Response, status: 200, body: bad_utf8 },
+        HttpEvent { kind: HttpEventKind.Error, meta: "timeout" },
+        HttpEvent { kind: HttpEventKind.Done },
+    ]
+    for i in 0..failures.len() {
+        let g = 10 + i
+        http.tr = TranslateNetState { gen: g, caller_seq: 9, req_id: 20 + i, active: true }
+        let out = translate_net_on_event(mut http, g, failures[i])
+        assert out == Option<str>.Some("9\t")
+        assert !http.tr.active && http.tr.req_id == 0
+    }
+
+    // Reusing the same caller_seq with a bumped gen rejects events for the superseded gen.
+    http.tr = TranslateNetState { gen: 30, caller_seq: 4, req_id: 50, active: true }
+    assert translate_net_on_event(mut http, 29, tr_test_resp(200, "[[[\"Viejo\"]]]", 0)) is .None
+    assert http.tr.active
+    assert translate_net_on_event(mut http, 30, ok_ev) == Option<str>.Some("4\t${reply}")
+    assert !http.tr.active
+}
+
+test "translate_net_request and translate_net_cancel enforce bounds, URL cap, and cancellation" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Http.Live } {
+        let http = HttpRouter {}
+        let null_host = HostHandle { raw: 0 }
+        let fake_host = HostHandle { raw: 1 }
+
+        // Null host rejects without disturbing an existing active request.
+        let rid = HttpRouter.alloc_id(mut http)
+        HttpRouter.register(mut http, rid, HttpOwner.Translate { seq: 1 })
+        http.tr = TranslateNetState { gen: 1, caller_seq: 5, req_id: rid, active: true }
+        assert !translate_net_request(mut http, null_host, 6, "hi", "en", "es")
+        assert http.tr.active && http.tr.req_id == rid && HttpRouter.find(http, rid) is .Some
+
+        // Overlong source text (> 6000 bytes) rejects before cancelling.
+        assert !translate_net_request(mut http, fake_host, 6, std.text.repeat("a", 6_001), "en", "es")
+        assert http.tr.active && http.tr.req_id == rid
+
+        // Cancel clears router entry and active flag so late events are dropped.
+        translate_net_cancel(mut http, null_host)
+        assert !http.tr.active && http.tr.req_id == 0 && HttpRouter.find(http, rid) is .None
+        assert translate_net_on_event(mut http, 1, tr_test_resp(200, "[[[\"Hola\"]]]", 0)) is .None
+
+        // Empty text and invalid language codes return false with req_id == 0 (no host call).
+        assert !translate_net_request(mut http, fake_host, 7, "", "en", "es")
+        assert !translate_net_request(mut http, fake_host, 7, "hi", "en_US", "es")
+        assert !translate_net_request(mut http, fake_host, 7, "hi", "en", "es2")
+        assert !http.tr.active && http.tr.req_id == 0
+
+        // Source <= 6000 bytes whose percent-encoded URL exceeds HTTP_MAX_URL_LEN (8192) returns false cleanly.
+        let wide = std.text.repeat(" ", 3_000)
+        assert !translate_net_request(mut http, fake_host, 8, wide, "en", "es")
+        assert !http.tr.active && http.tr.req_id == 0 && http.active.len() == 0
+    }
+}

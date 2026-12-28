@@ -1,0 +1,276 @@
+namespace switchblade
+
+priv fn ti_is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+priv fn ti_clamp(s: str, pos: u64) -> u64 {
+    let p = if pos > s.len() { s.len() } else { pos }
+    while p > 0 && p < s.len() && (s.byte(p) & 192) == 128 { p = p - 1 }
+    p
+}
+
+priv fn ti_prev_char(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    if p == 0 { return 0 }
+    p = p - 1
+    while p > 0 && (s.byte(p) & 192) == 128 { p = p - 1 }
+    p
+}
+
+priv fn ti_next_char(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    if p >= s.len() { return s.len() }
+    p = p + 1
+    while p < s.len() && (s.byte(p) & 192) == 128 { p = p + 1 }
+    p
+}
+
+priv fn ti_prev_word(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    while p > 0 && !ti_is_word_byte(s.byte(ti_prev_char(s, p))) { p = ti_prev_char(s, p) }
+    while p > 0 && ti_is_word_byte(s.byte(ti_prev_char(s, p))) { p = ti_prev_char(s, p) }
+    p
+}
+
+priv fn ti_next_word(s: str, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    while p < s.len() && !ti_is_word_byte(s.byte(p)) { p = ti_next_char(s, p) }
+    while p < s.len() && ti_is_word_byte(s.byte(p)) { p = ti_next_char(s, p) }
+    p
+}
+
+priv fn ti_sel_range(s: str, cursor: u64, anchor: u64) -> (u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    if c <= a { (c, a) } else { (a, c) }
+}
+
+priv fn ti_has_sel(s: str, cursor: u64, anchor: u64) -> bool {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    hi > lo
+}
+
+priv fn ti_selected_text(s: str, cursor: u64, anchor: u64) -> str {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    if hi > lo { s[lo..hi].clone() } else { "" }
+}
+
+priv fn ti_replace_sel(s: str, cursor: u64, anchor: u64, ins: str) -> (str, u64, u64) {
+    let (lo, hi) = ti_sel_range(s, cursor, anchor)
+    let buf = std.bytes.Bytes.with_capacity(s.len() - (hi - lo) + ins.len())
+    if lo > 0 { buf.push_str(s[0..lo]) }
+    if ins.len() > 0 { buf.push_str(ins) }
+    if hi < s.len() { buf.push_str(s[hi..s.len()]) }
+    let nc = lo + ins.len()
+    (bytes_into_str(buf), nc, nc)
+}
+
+priv fn ti_delete_range(s: str, del_lo: u64, del_hi: u64) -> (str, u64, u64) {
+    ti_replace_sel(s, del_lo, del_hi, "")
+}
+
+priv fn ti_move(s: str, cursor: u64, anchor: u64, target: u64, extend: bool) -> (u64, u64) {
+    let t = ti_clamp(s, target)
+    if extend { (t, ti_clamp(s, anchor)) } else { (t, t) }
+}
+
+priv fn ti_scroll_x(query_w_pt: f32, caret_x_pt: f32, input_w: f32) -> f32 {
+    let vis = input_w - 6.0
+    if query_w_pt <= vis { return 0.0 }
+    let max_sc = query_w_pt - vis
+    if caret_x_pt < 0.0 { return max_sc }
+    if caret_x_pt > vis { std.num.min(caret_x_pt - vis, max_sc) } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ti_spans_all(n: u64, c: u64, a: u64) -> bool {
+    n > 0 && ((c == 0 && a == n) || (a == 0 && c == n))
+}
+
+priv fn app_sync_query_metrics(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    let n = st.query.len()
+    if st.input.query_sel_all && n > 0 && !(st.mode is ViewMode.Translate && st.input.query_anchor == n && st.input.query_cursor == 0) {
+        st.input.query_anchor = 0
+        st.input.query_cursor = n
+    } else {
+        st.input.query_cursor = ti_clamp(st.query, st.input.query_cursor)
+        st.input.query_anchor = ti_clamp(st.query, st.input.query_anchor)
+        st.input.query_sel_all = ti_spans_all(n, st.input.query_cursor, st.input.query_anchor)
+    }
+    if st.mode is ViewMode.Translate {
+        st.input.query_w = 0.0
+        return ()
+    }
+    st.input.query_w = host_measure_pt(host, st.query, 296)
+    if n == 0 {
+        st.input.query_caret_x = 0.0
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+        return ()
+    }
+    let cur = st.input.query_cursor
+    let caret_x = if cur == n { st.input.query_w } else if cur == 0 { 0.0 } else { host_measure_pt(host, st.query[0..cur], 296) }
+    st.input.query_caret_x = caret_x
+    let (lo, hi) = ti_sel_range(st.query, cur, st.input.query_anchor)
+    if hi > lo {
+        let x0 = if lo == 0 { 0.0 } else if lo == cur { caret_x } else { host_measure_pt(host, st.query[0..lo], 296) }
+        let x1 = if hi == n { st.input.query_w } else if hi == cur { caret_x } else { host_measure_pt(host, st.query[0..hi], 296) }
+        st.input.query_sel_x0 = x0
+        st.input.query_sel_x1 = x1
+    } else {
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+    }
+}
+
+priv fn app_set_query_plain(mut st: LauncherState, text: str) {
+    st.query = text.clone()
+    st.input.query_cursor = st.query.len()
+    st.input.query_anchor = st.query.len()
+    st.input.query_sel_all = false
+}
+
+priv fn app_commit_query_move(mut st: LauncherState, host: HostHandle, target: u64, extend: bool) -> bool needs { Panel } {
+    if st.mode is ViewMode.Translate {
+        tr_place(mut st, target, extend: extend)
+        return true
+    }
+    let (nc, na) = ti_move(st.query, st.input.query_cursor, st.input.query_anchor, target, extend)
+    st.input.query_cursor = nc
+    st.input.query_anchor = na
+    st.input.query_sel_all = ti_spans_all(st.query.len(), nc, na)
+    app_sync_query_metrics(mut st, host)
+    st.dirty = true
+    true
+}
+
+/// Apply a `(query, cursor, anchor)` edit to `st`, clearing `query_sel_all`, collapsing Root's
+/// expanded focused list when emptied, clearing any transient toast, and refreshing results.
+priv fn app_commit_query_edit(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    move edit: (str, u64, u64),
+) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    let (ns, nc, na) = edit
+    if st.mode is ViewMode.Translate && ns != st.query {
+        if st.live.translator.undo.len() >= 64 { let _ = (try st.live.translator.undo.remove(0)).ok() }
+        st.live.translator.undo.push(tr_snapshot(st))
+        st.live.translator.redo.clear()
+    }
+    st.query = ns
+    st.input.query_cursor = nc
+    st.input.query_anchor = na
+    st.input.query_sel_all = false
+    if st.mode is ViewMode.Root { dt_sync_memo(mut st.input.dt_memo, st.query) }
+    if st.query.len() == 0 { st.panel.labs_root_expanded = false }
+    let _ = app_clear_system_confirm(mut st)
+    app_clear_toast(mut st)
+    app_refresh_results(mut st, mut vs, host)
+}
+
+priv fn app_try_query_edit_key(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    key: u32,
+    mods: KeyMods,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.mode is ViewMode.AppIcon || st.mode is ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall { return false }
+    if st.mode is ViewMode.Plugin && !plugin_has_search(st.live.plugin) { return false }
+    let n = st.query.len()
+    let has_sel = ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor)
+    let word_ctrl = mods.ctrl && !mods.cmd && !mods.alt
+
+    if key == KEY_LEFT || key == KEY_RIGHT {
+        let settings_cycles = (st.mode is ViewMode.Settings) && !mods.cmd && !mods.alt && !mods.shift && (settings_selected_row(st) ?? SettingRow.DockIcon).cycles_for(st.platform)
+        let take_arrow = if n == 0 || settings_cycles {
+            false
+        } else if st.mode is ViewMode.Emoji || (st.mode is ViewMode.Plugin && plugin_is_grid(st.live.plugin)) {
+            mods.alt || mods.shift || mods.cmd
+        } else if (st.mode is ViewMode.Settings || st.mode is ViewMode.Audio) && mods.cmd && !mods.shift {
+            false
+        } else {
+            true
+        }
+        if !take_arrow { return false }
+        let (lo, hi) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+        let plain = !mods.shift && has_sel && !mods.cmd && !mods.alt
+        let target: u64 = if key == KEY_LEFT {
+            if plain { lo }
+            else if mods.cmd { 0 }
+            else if mods.alt { ti_prev_word(st.query, st.input.query_cursor) }
+            else { ti_prev_char(st.query, st.input.query_cursor) }
+        } else {
+            if plain { hi }
+            else if mods.cmd { n }
+            else if mods.alt { ti_next_word(st.query, st.input.query_cursor) }
+            else { ti_next_char(st.query, st.input.query_cursor) }
+        }
+        return app_commit_query_move(mut st, host, target, mods.shift)
+    }
+
+    if word_ctrl && n > 0 && (key == 'a' || key == 'e' || key == 'b' || key == 'f') {
+        let target: u64 = if key == 'a' { 0 }
+            else if key == 'e' { n }
+            else if key == 'b' { ti_prev_char(st.query, st.input.query_cursor) }
+            else { ti_next_char(st.query, st.input.query_cursor) }
+        return app_commit_query_move(mut st, host, target, mods.shift)
+    }
+
+    let kill_eol = key == 'k' && (st.mode is ViewMode.Chat || st.mode is ViewMode.Weather)
+    if word_ctrl && n > 0 && (key == 'w' || key == 'u' || kill_eol || key == 'h') {
+        let edit = if has_sel {
+            ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "")
+        } else if key == 'w' {
+            ti_delete_range(st.query, ti_prev_word(st.query, st.input.query_cursor), st.input.query_cursor)
+        } else if key == 'u' {
+            ti_delete_range(st.query, 0, st.input.query_cursor)
+        } else if kill_eol {
+            ti_delete_range(st.query, st.input.query_cursor, n)
+        } else {
+            ti_delete_range(st.query, ti_prev_char(st.query, st.input.query_cursor), st.input.query_cursor)
+        }
+        app_commit_query_edit(mut st, mut vs, host, edit)
+        return true
+    }
+
+    if (key == KEY_DELETE || (word_ctrl && key == 'd')) && n > 0 {
+        let edit = if has_sel {
+            ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "")
+        } else if mods.alt {
+            ti_delete_range(st.query, st.input.query_cursor, ti_next_word(st.query, st.input.query_cursor))
+        } else {
+            ti_delete_range(st.query, st.input.query_cursor, ti_next_char(st.query, st.input.query_cursor))
+        }
+        app_commit_query_edit(mut st, mut vs, host, edit)
+        return true
+    }
+
+    if word_ctrl && key == 'c' {
+        if n > 0 {
+            app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+        } else if !(st.mode is ViewMode.Root) {
+            if !app_cancel_emoji_draft(mut st, mut vs, host) { app_back_step(mut st, mut vs, host) }
+        } else {
+            app_hide(mut st, host)
+        }
+        return true
+    }
+
+    if mods.only_cmd() && has_sel && (key == 'x' || key == 'c') {
+        let picked = ti_selected_text(st.query, st.input.query_cursor, st.input.query_anchor)
+        if picked.len() > 0 { host_write_clipboard(host, picked) }
+        if key == 'x' {
+            app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, ""))
+            app_set_toast(mut st, "Cut", now_ns)
+        } else {
+            app_set_toast(mut st, "Copied", now_ns)
+        }
+        return true
+    }
+
+    false
+}

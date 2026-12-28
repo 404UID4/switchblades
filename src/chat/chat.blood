@@ -1,0 +1,742 @@
+/// Agentic Quick-Ask & Chat domain: context attachment, the typed wire-event state machine,
+/// session lifecycle and scrolling. Tab routing lives in app_chat.blood, layout in chat_md.blood,
+/// and code highlighting in chat_highlight.blood.
+namespace switchblade
+
+priv const CHAT_MAX_OUTPUT_BYTES: u64 = 262144
+priv const CHAT_IDLE_RESET_NS: u64 = 300000000000
+/// After an interrupted turn, the next turn ignores late events of the old one for 1.5 s, or until
+/// its own first delta (ordinal 0) arrives: the wire carries no turn id, only the session's.
+priv const CHAT_STALE_WINDOW_NS: u64 = 1500000000
+/// Room above a newly sent prompt when it scrolls to the top: it clears the 22 pt top fade.
+priv const CHAT_ANCHOR_LEAD: f32 = SCROLL_FADE_TOP - CHAT_VP_PAD_TOP
+priv const CHAT_STATUS_H: f32 = 28.0
+
+@derive(Eq, Copy)
+pub enum AxStatus {
+    Pending,
+    Empty,
+    Ready,
+    ExcludedSecure,
+    TimedOut,
+    NoGrant,
+    NoFocus,
+    Unsupported,
+    Changed,
+    Incomplete,
+    TooLarge,
+}
+
+pub struct ContextAttachment {
+    pub capture_seq: u64 = 0
+    pub status: AxStatus = AxStatus.Empty
+    pub app_name: str = ""
+    pub bundle_id: str = ""
+    pub window_title: str = ""
+    pub doc_path: str = ""
+    pub selected_text: str = ""
+    pub attached: bool = false
+    pub from_clipboard: bool = false
+}
+
+pub fn ContextAttachment.empty() -> ContextAttachment {
+    ContextAttachment {}
+}
+
+/// An explicit clipboard attachment; the caller has already refused concealed pasteboards.
+pub fn ContextAttachment.from_clipboard_text(text: str) -> ContextAttachment {
+    ContextAttachment {
+        status: AxStatus.Ready,
+        selected_text: text.clone(),
+        attached: text.len() > 0,
+        from_clipboard: true,
+    }
+}
+
+/// Status codes from the shell's AX snapshot: 0 none, 1 loading, 2 ready, 3 no selection,
+/// 4 secure excluded, 5 no AX grant, 6 timed out, 7–11 selection failures (macOS).
+priv fn chat_ax_status_from(code: str) -> AxStatus {
+    match code {
+        "1" => AxStatus.Pending
+        "0" => AxStatus.NoFocus
+        "2" | "ready" => AxStatus.Ready
+        "4" | "secure" => AxStatus.ExcludedSecure
+        "5" | "nogrant" => AxStatus.NoGrant
+        "6" | "timeout" => AxStatus.TimedOut
+        "7" => AxStatus.NoFocus
+        "8" => AxStatus.Unsupported
+        "9" => AxStatus.Changed
+        "10" => AxStatus.Incomplete
+        "11" => AxStatus.TooLarge
+        _ => AxStatus.Empty
+    }
+}
+
+/// Parse `status\tpid\tapp\tbundle\twindow\tdoc\tsel_len[\tseq]\n<selection>` from blood_mac_ax_read_context.
+pub fn ContextAttachment.parse_wire(raw: str) -> ContextAttachment {
+    let nl: u64 = find_sub_from(raw, "\n", 0) ?? raw.len()
+    let rest = if nl < raw.len() { raw[(nl + 1)..raw.len()].clone() } else { "" }
+    let head: str = raw[0..nl].clone()
+    let cols: Vec<str> = std.text.split(head, "\t")
+    if cols.len() < 7 {
+        ContextAttachment {}
+    } else {
+        let status: AxStatus = chat_ax_status_from(std.text.trim(cols[0]))
+        let want: u64 = std.num.parse_u64(std.text.trim(cols[6])) ?? rest.len()
+        let seq = if cols.len() >= 8 { std.num.parse_u64(cols[7]) ?? 0 } else { 0 }
+        if status == AxStatus.Ready && (want > rest.len() || utf8_floor(rest, want) != want) {
+            return ContextAttachment { capture_seq: seq, status: AxStatus.Incomplete }
+        }
+        let sel: str = if status == AxStatus.Ready { rest[0..want].clone() } else { "" }
+        ContextAttachment {
+            status,
+            capture_seq: seq,
+            app_name: cols[2].clone(),
+            bundle_id: cols[3].clone(),
+            window_title: cols[4].clone(),
+            doc_path: cols[5].clone(),
+            selected_text: sel.clone(),
+            attached: status == AxStatus.Ready && sel.len() > 0,
+            from_clipboard: false,
+        }
+    }
+}
+
+/// Sub-header chip text: Selection · Brave · 142 chars, Clipboard · 84 chars, Secure field excluded, or "".
+pub fn ContextAttachment.chip_label(ctx: ContextAttachment) -> str {
+    let n: u64 = std.text.char_count(ctx.selected_text)
+    if ctx.attached && ctx.selected_text.len() > 0 {
+        if ctx.from_clipboard { "Clipboard · $n chars" }
+        else if ctx.app_name.len() > 0 { "Selection · ${ctx.app_name} · $n chars" }
+        else { "Selection · $n chars" }
+    } else if ctx.status == AxStatus.ExcludedSecure { "Secure field excluded" }
+    else { "" }
+}
+
+priv fn chat_xml_attr(s: str) -> str {
+    let amp: str = std.text.replace(s, "&", "&amp;")
+    let quot: str = std.text.replace(amp, "\"", "&quot;")
+    std.text.replace(quot, "<", "&lt;")
+}
+
+/// The prompt sent to the server: a compact context block ahead of the user's words when attached.
+pub fn ContextAttachment.build_prompt(ctx: ContextAttachment, user_prompt: str) -> str {
+    if !ctx.attached || ctx.selected_text.len() == 0 { return user_prompt.clone() }
+    let app: str = chat_xml_attr(ctx.app_name)
+    let open: str = if ctx.from_clipboard { "<context source=\"clipboard\">" }
+        else if ctx.window_title.len() > 0 { "<context app=\"$app\" window=\"${chat_xml_attr(ctx.window_title)}\">" }
+        else { "<context app=\"$app\">" }
+    "$open\n${ctx.selected_text}\n</context>\n\n$user_prompt"
+}
+
+/// Forgiving UTF-8-validated percent decoder: valid `%XX` sequences decode; literal `%` stays as
+/// written, and non-UTF-8 byte sequences fall back cleanly to `s` instead of collapsing to `""`.
+priv fn chat_percent_decode(s: str) -> str {
+    percent_decode_forgiving(s, false)
+}
+
+/// The directory holding the focused document (file:// URL or POSIX path), else home.
+pub fn ContextAttachment.workspace_dir(ctx: ContextAttachment, home: str) -> str {
+    let raw: str = std.text.trim(ctx.doc_path)
+    let off: u64 = if std.text.starts_with(raw, "file://localhost/") { 16 }
+        else if std.text.starts_with(raw, "file://") { 7 }
+        else { 0 }
+    let p: str = chat_percent_decode(raw[off..raw.len()].clone())
+    if p.len() == 0 || p.byte(0) != '/' { return home.clone() }
+    let end: u64 = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end = end - 1 }
+    if end < p.len() { return p[0..end].clone() }
+    let slash: u64 = 0
+    for i: u64 in 0..end { if p.byte(i) == '/' { slash = i } }
+    if slash == 0 { "/" } else { p[0..slash].clone() }
+}
+
+@derive(Eq, Copy)
+pub enum ChatPhase { Staged, WaitingFirstToken, Streaming, Complete, Failed }
+
+@derive(Eq, Copy)
+pub enum ToolState { Running, Done, Failed, NeedsApproval }
+
+pub struct ToolPill {
+    pub name: str
+    pub state: ToolState
+}
+
+/// Human label for an OpenCode tool name (`bash` -> `Execute`, `websearch` -> `Web Search`, `read` ->
+/// `Read` by title case); a bare permission notice maps to "" because the header pill already says it.
+priv fn chat_tool_label(name: str) -> str {
+    let raw: str = std.text.trim(name)
+    let from: u64 = if std.text.starts_with(raw, "Needs approval") { (find_sub_from(raw, "· ", 0) ?? return "") + "· ".len() } else { 0 }
+    let base: str = std.text.trim(raw[from..raw.len()])
+    match std.text.lower(base) {
+        "execute" | "bash" | "shell" => "Execute"
+        "websearch" | "web_search" => "Web Search"
+        "webfetch" | "web_fetch" => "Web Fetch"
+        "edit" | "multiedit" | "patch" => "Edit"
+        "grep" => "Search"
+        "glob" => "Find"
+        _ => chat_title_case(base)
+    }
+}
+
+/// `web_fetch-tool` -> `Web Fetch Tool`: separators become single spaces, each word gets an ASCII capital.
+priv fn chat_title_case(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let word_start: bool = true
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' || b == '-' || b == ' ' || b == '.' {
+            word_start = true
+        } else {
+            if word_start && buf.len() > 0 { buf.push_byte(' ') }
+            buf.push_byte(if word_start && b >= 'a' && b <= 'z' { b - 32 } else { b })
+            word_start = false
+        }
+    }
+    (std.bytes.to_str(buf.view_of()) ?? s).clone()
+}
+
+/// `["bash", "websearch", "web_search"]` -> `1 Execute, 2 Web Search`: counted human labels in
+/// first-seen order, permission notices skipped, "" when nothing ran.
+priv fn chat_format_tool_summary(names: Vec<str>) -> str {
+    let labels: Vec<str> = []
+    let counts: Vec<u64> = []
+    for name in names {
+        let lbl: str = chat_tool_label(name)
+        if lbl.len() > 0 {
+            let found = for i: u64 in 0..labels.len() {
+                if labels[i] == lbl { counts[i] = counts[i] + 1; break true }
+            } else { false }
+            if !found { labels.push(lbl); counts.push(1) }
+        }
+    }
+    let parts: Vec<str> = []
+    for i: u64 in 0..labels.len() { parts.push("${counts[i]} ${labels[i]}") }
+    std.text.join(parts, ", ")
+}
+
+/// Typed OpenCode chat wire frame parsed once from `K\taux\tbody`.
+@derive(Eq)
+pub enum ChatWireEvent {
+    SessionLifecycle { sid: str, created: bool },
+    SessionSnapshot { raw: str },
+    LiveStatus { live: OcLiveStatus },
+    Delta { ord: u32, text: str },
+    Full { text: str },
+    FirstToken,
+    Tool { state: ToolState, call_id: str, name: str },
+    Idle,
+    Error { msg: str },
+}
+
+pub struct ChatTurn {
+    pub user_prompt: str
+    pub context_label: str = ""
+    pub raw_md: str = ""
+    pub next_expected_ordinal: u32 = 0
+}
+
+/// One single-line text run; text.len <= CHAT_MAX_SPAN_BYTES always, so the Metal line cache hits.
+pub struct ChatSpan {
+    pub text: str
+    pub x_pt: f32
+    pub w_pt: f32
+    pub weight: u8
+    pub ink: Ink
+    pub is_code_chip: bool
+    pub is_marker: bool = false
+}
+
+pub struct ChatLine {
+    pub y_pt: f32
+    pub h_pt: f32
+    pub turn_idx: u32
+    pub spans: Vec<ChatSpan>
+    pub is_user_header: bool
+    pub in_fence: bool
+    pub fence_idx: u32
+    pub is_fence_header: bool
+    pub fence_lang: str
+}
+
+/// The calm card behind one turn's user prompt, in transcript coordinates.
+@derive(Copy)
+pub struct ChatUserCard {
+    pub turn_idx: u32
+    pub top_y: f32
+    pub bot_y: f32
+}
+
+pub struct ChatCodeFence {
+    pub idx: u32
+    pub lang: str
+    pub code: str
+    pub top_y: f32
+    pub bot_y: f32
+}
+
+pub struct ChatState {
+    pub gen: u64 = 1
+    pub session_created: bool = false
+    pub adopted_sid: str = ""
+    pub adopted_title: str = ""
+    pub adopted_dir: str = ""
+    pub adopted_status: OcStatus = OcStatus.Idle
+    /// An AI command run's own session id (see `ai_run_sid`); "" for the rolling Ask AI slot.
+    pub run_sid: str = ""
+    /// The AI command whose answer this transcript shows as a result view; "" for a normal thread.
+    pub result_title: str = ""
+    pub phase: ChatPhase = ChatPhase.Staged
+    pub ctx: ContextAttachment = ContextAttachment {}
+    pub turns: Vec<ChatTurn> = []
+    pub lines: Vec<ChatLine> = []
+    pub fences: Vec<ChatCodeFence> = []
+    pub cards: Vec<ChatUserCard> = []
+    pub tools: Vec<ToolPill> = []
+    pub total_h: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub auto_scroll: bool = true
+    pub last_activity_ns: u64 = 0
+    pub ask_started_ns: u64 = 0
+    pub ttft_ms: u32 = 0
+    pub error_msg: str = ""
+    pub gap_detected: bool = false
+    pub copied_fence_idx: Option<u32> = Option<u32>.None
+    pub pending_perm_id: str = ""
+    pub pending_perm_action: str = ""
+    /// Set by `ChatState.interrupt` or `ChatState.finalize_for_steer`; the next `begin_turn` opens the stale-event window.
+    pub drain_stale: bool = false
+    /// Until this instant, only an ordinal-0 delta or a failure reaches the newest turn.
+    pub stale_until_ns: u64 = 0
+    /// Set when steering an adopted session mid-stream without interrupting the server: trailing
+    /// non-zero deltas and `session.text.ended` repairs from turn 1 are dropped until turn 2 begins.
+    pub await_fresh_turn: bool = false
+    /// Transcript y the newest sent prompt scrolls to (viewport top); `max_scroll` never ends above it.
+    pub anchor_y: f32 = 0.0
+    /// When the glide, entry fades, tool settle and completion cross-fade began (`chat_scroll.blood`).
+    pub motion: ChatMotion = ChatMotion {}
+}
+
+pub fn ChatState.new(gen: u64) -> ChatState {
+    ChatState { gen }
+}
+
+/// True while Chat is attached to an existing OpenCode session for Quick-Steer.
+pub fn ChatState.is_adopted(st: ChatState) -> bool {
+    st.adopted_sid.len() > 0
+}
+
+/// Attach Chat to an existing OpenCode session (`sid`, `title`, `dir_name`) for Quick-Steer.
+pub fn ChatState.adopt(mut st: ChatState, sid: str, title: str, dir_name: str) {
+    st = ChatState {
+        gen: st.gen,
+        session_created: true,
+        adopted_sid: sid.clone(),
+        adopted_title: if title.len() > 0 { title.clone() } else { "OpenCode Session" },
+        adopted_dir: dir_name.clone(),
+        ctx: ContextAttachment.empty(),
+        last_activity_ns: st.last_activity_ns,
+    }
+}
+
+/// Header chip label while steering an adopted OpenCode session (`Steering · <title>`).
+pub fn ChatState.steering_chip_label(st: ChatState) -> str {
+    if st.adopted_sid.len() == 0 { "" } else { "Steering · ${st.adopted_title}" }
+}
+
+/// Active session ID: the adopted OpenCode session when steering, else the rolling quick-ask slot.
+pub fn ChatState.session_id(st: ChatState) -> str {
+    if st.adopted_sid.len() > 0 { st.adopted_sid.clone() } else if st.run_sid.len() > 0 { st.run_sid.clone() } else { "ses_switchblade_quick_${st.gen}" }
+}
+
+/// True while a turn waits for or streams its answer.
+@budget(max_heap_allocs: 0)
+pub fn ChatState.is_live(st: ChatState) -> bool {
+    chat_is_live(st)
+}
+
+/// True while the active or adopted session is paused waiting for tool permission approval.
+pub fn ChatState.needs_permission(st: ChatState) -> bool {
+    st.adopted_status is OcStatus.Permission
+        || st.pending_perm_id.len() > 0
+        || st.tools.any(|t: ToolPill| -> bool { t.state == ToolState.NeedsApproval })
+}
+
+/// Clear pending permission state locally after an inline Approve (`approve == true`) or Deny (`false`).
+pub fn ChatState.resolve_permission(mut st: ChatState, approve: bool, now_ns: u64) {
+    st.pending_perm_id = ""
+    st.pending_perm_action = ""
+    if st.adopted_sid.len() > 0 && st.adopted_status is OcStatus.Permission { st.adopted_status = OcStatus.Busy }
+    let next_tool = if approve { ToolState.Done } else { ToolState.Failed }
+    for i in 0..st.tools.len() {
+        if st.tools[i].state == ToolState.NeedsApproval { st.tools[i].state = next_tool }
+    }
+    st.last_activity_ns = now_ns
+}
+
+/// Finalize a live adopted turn locally before steer (no `/interrupt` RPC) and arm the turn boundary.
+pub fn ChatState.finalize_for_steer(mut st: ChatState, now_ns: u64) {
+    if chat_is_live(st) {
+        st.phase = ChatPhase.Complete
+        st.drain_stale = true
+        st.await_fresh_turn = true
+        st.last_activity_ns = now_ns
+    }
+}
+
+/// Finalize the live turn after `/interrupt`: keeps existing text and arms the stale-event window.
+pub fn ChatState.interrupt(mut st: ChatState, now_ns: u64) {
+    st.pending_perm_id = ""
+    st.pending_perm_action = ""
+    st.await_fresh_turn = false
+    if chat_is_live(st) {
+        st.phase = ChatPhase.Complete
+        st.drain_stale = true
+        st.last_activity_ns = now_ns
+        for i in 0..st.tools.len() {
+            if st.tools[i].state == ToolState.Running || st.tools[i].state == ToolState.NeedsApproval {
+                st.tools[i].state = ToolState.Failed
+            }
+        }
+    }
+}
+
+priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64, stale_until_ns: u64) {
+    st.stale_until_ns = stale_until_ns
+    st.drain_stale = false
+    st.pending_perm_id = ""
+    st.pending_perm_action = ""
+    st.phase = ChatPhase.WaitingFirstToken
+    st.ask_started_ns = now_ns
+    st.last_activity_ns = now_ns
+    st.ttft_ms = 0
+    st.error_msg = ""
+    st.gap_detected = false
+    st.tools = []
+    st.auto_scroll = true
+    ChatMotion.arm_turn(mut st.motion)
+    chat_relayout(mut st)
+}
+
+/// Start a turn: returns the full prompt to send (context block included) and detaches the
+/// context so follow-up turns don't resend it.
+pub fn ChatState.begin_turn(mut st: ChatState, user_prompt: str, now_ns: u64) -> str {
+    let was_live = chat_is_live(st)
+    let arm_stale = st.drain_stale || was_live
+    if was_live && st.adopted_sid.len() > 0 { st.await_fresh_turn = true }
+    if !arm_stale { st.await_fresh_turn = false }
+    let sent: str = ContextAttachment.build_prompt(st.ctx, user_prompt)
+    let label: str = if st.ctx.attached { ContextAttachment.chip_label(st.ctx) } else { "" }
+    st.turns.push(ChatTurn { user_prompt: user_prompt.clone(), context_label: label })
+    st.ctx.attached = false
+    if st.adopted_sid.len() > 0 { st.adopted_status = OcStatus.Busy }
+    chat_arm_turn_wait(mut st, now_ns, if arm_stale { now_ns + CHAT_STALE_WINDOW_NS } else { 0 })
+    st.motion.user_born_ns = now_ns
+    st.anchor_y = chat_turn_anchor_y(st.cards)
+    sent
+}
+
+/// Scroll target that puts the newest prompt card just under the top fade, or 0 for the first turn.
+priv fn chat_turn_anchor_y(cards: Vec<ChatUserCard>) -> f32 {
+    let n: u64 = cards.len()
+    if n < 2 { 0.0 } else { std.num.max(cards[n - 1].top_y - CHAT_ANCHOR_LEAD, 0.0) }
+}
+
+/// Reset the newest turn for retry and return its user prompt, or `.None` when no turn exists.
+pub fn ChatState.retry_last_turn(mut st: ChatState, now_ns: u64) -> Option<str> {
+    let n: u64 = st.turns.len()
+    if n == 0 { return .None }
+    let li: u64 = n - 1
+    let prompt: str = st.turns[li].user_prompt.clone()
+    st.turns[li].raw_md = ""
+    st.turns[li].next_expected_ordinal = 0
+    st.await_fresh_turn = false
+    chat_arm_turn_wait(mut st, now_ns, now_ns + CHAT_STALE_WINDOW_NS)
+    .Some(prompt)
+}
+
+/// The newest turn's tool calls as `1 Execute, 2 Web Search`.
+pub fn ChatState.tool_summary(st: ChatState) -> str {
+    let names: Vec<str> = []
+    for t in st.tools { names.push(t.name.clone()) }
+    chat_format_tool_summary(names)
+}
+
+/// Raw Markdown of the newest turn's answer, for paste-back and copy.
+pub fn ChatState.has_assistant_text(st: ChatState) -> bool {
+    let n: u64 = st.turns.len()
+    n > 0 && st.turns[n - 1].raw_md.len() > 0
+}
+
+pub fn ChatState.last_assistant_text(st: ChatState) -> str {
+    let n: u64 = st.turns.len()
+    if n == 0 { "" } else { st.turns[n - 1].raw_md.clone() }
+}
+
+/// Raw code of fence idx for its Copy keycap, or "" when out of range.
+pub fn ChatState.fence_code(st: ChatState, idx: u32) -> str {
+    let i: u64 = idx.to_u64()
+    if i < st.fences.len() { st.fences[i].code.clone() } else { "" }
+}
+
+priv fn chat_wire_split(raw: str) -> (str, str, str) {
+    let t1 = find_sub_from(raw, "\t", 0) ?? return (raw.clone(), "", "")
+    let t2 = find_sub_from(raw, "\t", t1 + 1) ?? return (raw[0..t1].clone(), raw[(t1 + 1)..raw.len()].clone(), "")
+    (raw[0..t1].clone(), raw[(t1 + 1)..t2].clone(), raw[(t2 + 1)..raw.len()].clone())
+}
+
+/// Parse one OpenCode wire frame into a typed `ChatWireEvent`, or `.None` on unknown/malformed frames.
+priv fn chat_parse_wire_event(raw: str) -> Option<ChatWireEvent> {
+    let (kind, aux, body) = chat_wire_split(raw)
+    match kind {
+        "S" => if (aux == "0" || aux == "1") && !std.text.contains(body, "\t") {
+            .Some(ChatWireEvent.SessionLifecycle { sid: body, created: aux == "1" })
+        } else {
+            .Some(ChatWireEvent.SessionSnapshot { raw: raw.clone() })
+        }
+        "L" => {
+            let live = oc_parse_live_status_tsv(raw) ?? return .None
+            .Some(ChatWireEvent.LiveStatus { live })
+        }
+        "D" => {
+            let n = std.num.parse_u64(aux) ?? return .None
+            .Some(ChatWireEvent.Delta { ord: n.to_u32(), text: body })
+        }
+        "F" => .Some(ChatWireEvent.Full { text: body })
+        "R" => .Some(ChatWireEvent.FirstToken)
+        "T" => {
+            let state = match aux {
+                "1" => ToolState.Done
+                "2" => ToolState.Failed
+                "3" => ToolState.NeedsApproval
+                _ => ToolState.Running
+            }
+            let tab: u64 = body.len()
+            for i: u64 in 0..body.len() { if body.byte(i) == '\t' { tab = i } }
+            let call_id = if tab < body.len() { body[0..tab].clone() } else { "" }
+            let name = if tab < body.len() { body[(tab + 1)..body.len()].clone() } else { body }
+            .Some(ChatWireEvent.Tool { state, call_id, name })
+        }
+        "E" => .Some(ChatWireEvent.Idle)
+        "X" => {
+            let msg = if body.len() > 0 { body } else { "Request failed ($aux)" }
+            .Some(ChatWireEvent.Error { msg })
+        }
+        _ => .None
+    }
+}
+
+priv fn chat_mark_first_token(mut st: ChatState, now_ns: u64) {
+    if st.phase == ChatPhase.WaitingFirstToken {
+        st.phase = ChatPhase.Streaming
+        st.motion.resp_born_ns = now_ns
+        let dt: u64 = if now_ns > st.ask_started_ns { now_ns - st.ask_started_ns } else { 0 }
+        st.ttft_ms = (dt / 1000000).to_u32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_is_live(st: ChatState) -> bool {
+    st.phase == ChatPhase.WaitingFirstToken || st.phase == ChatPhase.Streaming
+}
+
+priv fn chat_cap_output(mut st: ChatState) {
+    st.phase = ChatPhase.Failed
+    st.error_msg = "Output capped at 256 KiB"
+}
+
+priv fn chat_apply_delta(mut st: ChatState, ord: u32, delta: str, now_ns: u64) -> bool {
+    if st.turns.len() == 0 { return false }
+    let li: u64 = st.turns.len() - 1
+    let expected: u32 = st.turns[li].next_expected_ordinal
+    let prev_len: u64 = st.turns[li].raw_md.len()
+    if !chat_is_live(st) || ord < expected || prev_len >= CHAT_MAX_OUTPUT_BYTES {
+        false
+    } else {
+        if ord > expected { st.gap_detected = true }
+        st.turns[li].next_expected_ordinal = ord + 1
+        chat_mark_first_token(mut st, now_ns)
+        let room: u64 = CHAT_MAX_OUTPUT_BYTES - prev_len
+        if delta.len() <= room {
+            st.turns[li].raw_md.push(delta)
+        } else {
+            let cut: str = delta[0..utf8_floor(delta, room)].clone()
+            st.turns[li].raw_md.push(cut)
+            chat_cap_output(mut st)
+        }
+        st.last_activity_ns = now_ns
+        true
+    }
+}
+
+priv fn chat_apply_full(mut st: ChatState, full: str, now_ns: u64) -> bool {
+    if !chat_is_live(st) || st.turns.len() == 0 { return false }
+    let li: u64 = st.turns.len() - 1
+    chat_mark_first_token(mut st, now_ns)
+    if full.len() <= CHAT_MAX_OUTPUT_BYTES {
+        st.turns[li].raw_md = full.clone()
+    } else {
+        st.turns[li].raw_md = full[0..utf8_floor(full, CHAT_MAX_OUTPUT_BYTES)].clone()
+        chat_cap_output(mut st)
+    }
+    st.gap_detected = false
+    st.last_activity_ns = now_ns
+    true
+}
+
+priv fn chat_apply_tool(mut st: ChatState, state: ToolState, name: str) -> bool {
+    let found = false
+    if state == ToolState.NeedsApproval {
+        let k: u64 = st.tools.len()
+        while k > 0 {
+            k = k - 1
+            if st.tools[k].state == ToolState.NeedsApproval { st.tools[k].name = name.clone(); found = true; break () }
+        }
+    } else if !(state == ToolState.Running) {
+        let is_perm_reply = std.text.starts_with(name, "Needs approval")
+        let k: u64 = st.tools.len()
+        while k > 0 {
+            k = k - 1
+            let hit = if is_perm_reply { st.tools[k].state == ToolState.NeedsApproval } else { st.tools[k].name == name && st.tools[k].state == ToolState.Running }
+            if hit { st.tools[k].state = state; found = true; break () }
+        }
+        if is_perm_reply && !found { return false }
+    }
+    if !found { st.tools.push(ToolPill { name: name.clone(), state }) }
+    true
+}
+
+priv fn chat_sync_perm_fields(mut st: ChatState, status: OcStatus, perm_id: str, perm_action: str) -> bool {
+    let changed = false
+    if status is OcStatus.Permission {
+        if perm_id.len() > 0 && st.pending_perm_id != perm_id { st.pending_perm_id = perm_id.clone(); changed = true }
+        if perm_action.len() > 0 && st.pending_perm_action != perm_action { st.pending_perm_action = perm_action.clone(); changed = true }
+    } else if st.pending_perm_id.len() > 0 || st.pending_perm_action.len() > 0 {
+        st.pending_perm_id = ""
+        st.pending_perm_action = ""
+        changed = true
+    }
+    changed
+}
+
+priv fn chat_sync_adopted_snapshot(mut st: ChatState, raw: str) -> bool {
+    if st.adopted_sid.len() == 0 { return false }
+    let changed = false
+    for raw_line in std.text.split(raw, "\n") {
+        if oc_parse_session_tsv(raw_line) is .Some(parsed) {
+            if parsed.id == st.adopted_sid {
+                if (!chat_is_live(st) || parsed.status is OcStatus.Permission) && st.adopted_status != parsed.status {
+                    st.adopted_status = parsed.status
+                    changed = true
+                }
+                if chat_sync_perm_fields(mut st, parsed.status, parsed.perm_id, parsed.perm_action) { changed = true }
+            }
+        }
+    }
+    changed
+}
+
+/// Apply one drained wire event; true when state changed and the transcript needs relayout.
+pub fn ChatState.apply_wire_event(mut st: ChatState, raw: str, now_ns: u64) -> bool {
+    let ev = chat_parse_wire_event(raw) ?? return false
+    match ev {
+        ChatWireEvent.SessionLifecycle { sid, created } => {
+            if sid == ChatState.session_id(st) { st.session_created = created; true } else { false }
+        }
+        ChatWireEvent.SessionSnapshot { raw: snap } => chat_sync_adopted_snapshot(mut st, snap)
+        ChatWireEvent.LiveStatus { live } => {
+            if live.id != ChatState.session_id(st) { return false }
+            let changed = false
+            if st.adopted_sid.len() > 0 && st.adopted_status != live.status {
+                st.adopted_status = live.status
+                changed = true
+            }
+            if chat_sync_perm_fields(mut st, live.status, live.perm_id, live.perm_action) { changed = true }
+            changed
+        }
+        ChatWireEvent.Error { msg } => {
+            if st.turns.len() == 0 { return false }
+            st.stale_until_ns = 0
+            st.await_fresh_turn = false
+            st.phase = ChatPhase.Failed
+            st.error_msg = msg
+            st.last_activity_ns = now_ns
+            true
+        }
+        ChatWireEvent.Delta { ord, text } => {
+            if st.turns.len() == 0 || (ord != 0 && (now_ns < st.stale_until_ns || st.await_fresh_turn)) {
+                return false
+            }
+            st.stale_until_ns = 0
+            st.await_fresh_turn = false
+            chat_apply_delta(mut st, ord, text, now_ns)
+        }
+        ChatWireEvent.Full { text } => {
+            if st.turns.len() == 0 || now_ns < st.stale_until_ns || st.await_fresh_turn { return false }
+            chat_apply_full(mut st, text, now_ns)
+        }
+        ChatWireEvent.FirstToken => {
+            if st.turns.len() == 0 || now_ns < st.stale_until_ns { return false }
+            chat_mark_first_token(mut st, now_ns)
+            st.last_activity_ns = now_ns
+            true
+        }
+        ChatWireEvent.Tool { state, name, .. } => {
+            if st.turns.len() == 0 || (!(state is ToolState.NeedsApproval) && now_ns < st.stale_until_ns) {
+                return false
+            }
+            st.last_activity_ns = now_ns
+            let tools_before = st.tools.len()
+            let changed = chat_apply_tool(mut st, state, name)
+            if st.tools.len() > tools_before { st.motion.tools_bump_ns = now_ns }
+            changed
+        }
+        ChatWireEvent.Idle => {
+            if st.turns.len() == 0 || now_ns < st.stale_until_ns { return false }
+            st.await_fresh_turn = false
+            st.pending_perm_id = ""
+            st.pending_perm_action = ""
+            if chat_is_live(st) { st.motion.done_ns = now_ns }
+            if !(st.phase is ChatPhase.Failed) { st.phase = ChatPhase.Complete }
+            if st.adopted_sid.len() > 0 { st.adopted_status = OcStatus.Idle }
+            st.last_activity_ns = now_ns
+            true
+        }
+    }
+}
+
+/// Apply every event drained this frame, then relayout once if any changed.
+pub fn ChatState.apply_wire_batch(mut st: ChatState, events: Vec<str>, now_ns: u64) -> bool {
+    let changed: bool = false
+    for ev in events {
+        if ChatState.apply_wire_event(mut st, ev, now_ns) { changed = true }
+    }
+    if changed { chat_relayout(mut st) }
+    changed
+}
+
+/// A fixed --demo conversation: a Brave selection, a rich answer with inline code and an
+/// Objective-C fence. Synthetic content only.
+pub fn ChatState.demo() -> ChatState {
+    let st = ChatState.new(1)
+    st.session_created = true
+    st.ctx = ContextAttachment {
+        status: AxStatus.Ready,
+        app_name: "Brave",
+        bundle_id: "com.brave.Browser",
+        window_title: "Crash on window close - Developer Forums",
+        doc_path: "",
+        selected_text: "Thread 1: EXC_BAD_ACCESS (code=1, address=0x10) in -[AppDelegate tick:] right after the main window closes and the repeating timer fires.",
+        attached: true,
+        from_clipboard: false,
+    }
+    let _sent: str = ChatState.begin_turn(mut st, "Why does this crash when the window closes?", 1000000000)
+    let md: str = "The crash is a **use-after-free**: `NSWindow` tears down its controller on close, but the repeating `NSTimer` still targets it and calls `-tick:`.\n\n## Fix\n\n- Invalidate the timer in `windowWillClose:` before the window goes away.\n- Capture `self` weakly in block-based timers so the run loop never retains it.\n\n```objc\n- (void)windowWillClose:(NSNotification *)note {\n    [self.timer invalidate];\n    self.timer = nil;\n}\n```\n\nRe-run with **Zombies** enabled in Instruments to confirm no messages reach deallocated instances."
+    let _r: bool = ChatState.apply_wire_event(mut st, "R\t0\t", 1412000000)
+    for ev in ["T\t0\tc1\tbash", "T\t1\tc1\tbash", "T\t0\tc2\twebsearch", "T\t1\tc2\twebsearch", "T\t0\tc3\twebsearch", "T\t1\tc3\twebsearch"] { let _t: bool = ChatState.apply_wire_event(mut st, ev, 1500000000) }
+    let _f: bool = ChatState.apply_wire_event(mut st, "F\t0\t$md", 2600000000)
+    let _e: bool = ChatState.apply_wire_event(mut st, "E\t0\t", 2610000000)
+    st.ctx.attached = true
+    chat_relayout(mut st)
+    st
+}

@@ -1,0 +1,317 @@
+/// Unit and integration tests for Quit, Restart, Force Quit, and Hide running apps
+/// (prefix parsing, running-only & non-self filtering, frecency/fuzzy Root ranking, and shortcuts).
+namespace switchblade
+
+priv fn alt_fixture_catalog() -> CatalogIndex {
+    let home = "/Users/demo"
+    let tsv = std.text.join([
+        "/Applications/Safari.app\t/Applications/Safari.app\t/Applications\tcom.apple.Safari\tSafari\t\tbrowser web\t3\t1\t1\t1795500000",
+        "/Applications/Hex.app\t/Applications/Hex.app\t/Applications\tcom.kitlangton.Hex\tHex\t\tvoice dictation\t3\t1\t1\t1795580000",
+        "/Applications/Slack.app\t/Applications/Slack.app\t/Applications\tcom.tinyspeck.slackmacgap\tSlack\t\tchat team\t3\t1\t1\t1795520000",
+        "/Applications/Figma.app\t/Applications/Figma.app\t/Applications\tcom.figma.Desktop\tFigma\t\tdesign ui\t3\t1\t1\t1795510000",
+        "/System/Applications/Mail.app\t/System/Applications/Mail.app\t/System/Applications\tcom.apple.mail\tMail\t\temail inbox\t2\t1\t1\t1795490000",
+        "/System/Applications/Notes.app\t/System/Applications/Notes.app\t/System/Applications\tcom.apple.Notes\tNotes\t\tmemo\t2\t1\t0\t1795600000",
+        "/Applications/Switchblade.app\t/Applications/Switchblade.app\t/Applications\tanomaly.switchblade\tSwitchblade\t\tlauncher\t3\t1\t1\t1795700000",
+        "/Applications/Switchblade Dev.app\t/Applications/Switchblade Dev.app\t/Applications\tcom.anomaly.switchblade.dev\tSwitchblade Dev\t\tlauncher\t3\t1\t1\t1795700000",
+    ], "\n")
+    CatalogIndex.parse_tsv(tsv, home)
+}
+
+test "parse_app_lifecycle_query parses quit, restart, relaunch, force quit, forcequit, and hide prefixes and rejects non-matches" {
+    assert parse_app_lifecycle_query("quit") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Quit, filter: "" })
+    assert parse_app_lifecycle_query("  QUIT   Saf  ") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Quit, filter: "Saf" })
+    assert parse_app_lifecycle_query("quit saf") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Quit, filter: "saf" })
+    assert parse_app_lifecycle_query("restart hex") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Restart, filter: "hex" })
+    assert parse_app_lifecycle_query("relaunch") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Restart, filter: "" })
+    assert parse_app_lifecycle_query("relaunch slack") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Restart, filter: "slack" })
+    assert parse_app_lifecycle_query("force quit") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.ForceQuit, filter: "" })
+    assert parse_app_lifecycle_query("force   quit   figma") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.ForceQuit, filter: "figma" })
+    assert parse_app_lifecycle_query("forcequit") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.ForceQuit, filter: "" })
+    assert parse_app_lifecycle_query("forcequit figma") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.ForceQuit, filter: "figma" })
+    assert parse_app_lifecycle_query("hide") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Hide, filter: "" })
+    assert parse_app_lifecycle_query("hide mail") == Option<AppLifecycleQuery>.Some(AppLifecycleQuery { verb: AppLifecycleVerb.Hide, filter: "mail" })
+
+    assert parse_app_lifecycle_query("") is .None
+    assert parse_app_lifecycle_query("   ") is .None
+    assert parse_app_lifecycle_query("quicklinks") is .None
+    assert parse_app_lifecycle_query("quitters") is .None
+    assert parse_app_lifecycle_query("force quitters") is .None
+    assert parse_app_lifecycle_query("forcequitting") is .None
+    assert parse_app_lifecycle_query("restarting") is .None
+    assert parse_app_lifecycle_query("relauncher") is .None
+    assert parse_app_lifecycle_query("hider") is .None
+}
+
+test "inline lifecycle rows filter strictly to running external apps, exclude Switchblade, and rank by frecency when bare" {
+    let cat = alt_fixture_catalog()
+    let idx = SearchIndex.from_entries([])
+    let cmds = builtin_commands()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let now: i64 = 1795800000
+    UsageStore.record_launch(mut usage, "app:/Applications/Slack.app", "sl", now - 10)
+    UsageStore.record_launch(mut usage, "app:/Applications/Slack.app", "sl", now - 5)
+    let ctx = RootQueryContext { now_s: now, tz_offset_s: 0, limit: 20 }
+
+    let bare_quit = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "quit", SearchScope.Root, ctx)
+    assert bare_quit.len() >= 5
+    assert bare_quit[0].title == "Quit Slack"
+    assert bare_quit[0].subtitle == "Running · Quit application"
+    assert bare_quit[0].kind_label == "Quit"
+    assert row_primary_label(bare_quit[0]) == "Quit"
+    assert primary_action_for_row(bare_quit[0], false) is RowActionKind.QuitApp
+    assert primary_action_for_row(bare_quit[0], true) is RowActionKind.RevealInFinder
+
+    for r in bare_quit {
+        if r.kind is DisplayRowKind.App && (r.app_lifecycle is .Some) {
+            assert r.title != "Quit Notes"
+            assert r.title != "Quit Switchblade"
+            assert r.title != "Quit Switchblade Dev"
+        }
+    }
+}
+
+test "Root ranking places Quit Safari at row 0 for quit saf while quit switchblade surfaces Quit Switchblade command" {
+    let cat = alt_fixture_catalog()
+    let idx = SearchIndex.from_entries([])
+    let cmds = builtin_commands()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s: 1795800000, tz_offset_s: 0, limit: 12 }
+
+    let q_saf = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "quit saf", SearchScope.Root, ctx)
+    assert q_saf.len() >= 1
+    assert q_saf[0].kind is DisplayRowKind.App
+    assert q_saf[0].title == "Quit Safari"
+    assert q_saf[0].subtitle == "Running · Quit application"
+    assert q_saf[0].kind_label == "Quit"
+    assert q_saf[0].copy_text == "/Applications/Safari.app"
+    assert row_primary_label(q_saf[0]) == "Quit"
+    assert primary_action_for_row(q_saf[0], false) is RowActionKind.QuitApp
+
+    let r_hex = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "restart hex", SearchScope.Root, ctx)
+    assert r_hex[0].title == "Restart Hex"
+    assert r_hex[0].subtitle == "Running · Quit & relaunch"
+    assert r_hex[0].kind_label == "Restart"
+    assert row_primary_label(r_hex[0]) == "Restart"
+    assert primary_action_for_row(r_hex[0], false) is RowActionKind.RestartApp
+
+    let rel_slack = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "relaunch slack", SearchScope.Root, ctx)
+    assert rel_slack[0].title == "Restart Slack"
+    assert primary_action_for_row(rel_slack[0], false) is RowActionKind.RestartApp
+
+    let fq_figma = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "force quit figma", SearchScope.Root, ctx)
+    assert fq_figma[0].title == "Force Quit Figma"
+    assert fq_figma[0].subtitle == "Running · Force terminate"
+    assert fq_figma[0].kind_label == "Force Quit"
+    assert row_primary_label(fq_figma[0]) == "Force Quit"
+    assert primary_action_for_row(fq_figma[0], false) is RowActionKind.ForceQuitApp
+
+    let h_mail = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "hide mail", SearchScope.Root, ctx)
+    assert h_mail[0].title == "Hide Mail"
+    assert h_mail[0].subtitle == "Running · Hide windows"
+    assert h_mail[0].kind_label == "Hide"
+    assert row_primary_label(h_mail[0]) == "Hide"
+    assert primary_action_for_row(h_mail[0], false) is RowActionKind.HideApp
+
+    let q_notes = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "quit notes", SearchScope.Root, ctx)
+    for r in q_notes {
+        assert r.title != "Quit Notes"
+    }
+
+    let q_sb = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "quit switchblade", SearchScope.Root, ctx)
+    assert q_sb.len() >= 1
+    assert q_sb[0].kind is DisplayRowKind.Command
+    assert q_sb[0].uri_key == "cmd:quit"
+    assert q_sb[0].title == "Quit Switchblade"
+}
+
+test "direct Root shortcuts (⌘⌫, ⌥⌘⌫, ⌘H, ⌘R) and Return on inline lifecycle rows execute cleanly in demo mode" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = LauncherState {
+                visible: true,
+                catalog: CatalogRuntimeState { cat: alt_fixture_catalog(), cmds: builtin_commands() },
+                ..test_launcher(ViewMode.Root, true)
+            }
+
+            app_set_query_plain(mut st, "safari")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Safari" && st.rows[0].is_running
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 100)
+            assert st.overlay.toast == "" && st.rows[0].is_running
+            app_quit_tick(mut st, mut vs, host, 1_300_000_000)
+            assert st.overlay.toast == "Safari quit"
+            assert st.visible
+            assert !st.rows[0].is_running
+
+            app_set_query_plain(mut st, "figma")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Figma" && st.rows[0].is_running
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD | MOD_ALT, 200)
+            assert st.overlay.toast == "" && st.rows[0].is_running
+            app_quit_tick(mut st, mut vs, host, 100_000_000)
+            assert st.overlay.toast == "Figma was force quit"
+            assert st.visible
+            assert !st.rows[0].is_running
+
+            app_set_query_plain(mut st, "mail")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Mail" && st.rows[0].is_running
+            app_handle_key(mut st, mut vs, host, 'h', MOD_CMD, 300)
+            assert st.overlay.toast == "Hid Mail"
+            assert st.visible
+            assert st.rows[0].is_running
+
+            app_set_query_plain(mut st, "quit hex")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Quit Hex"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 400)
+            assert st.overlay.toast == "" && st.rows[0].is_running
+            app_quit_tick(mut st, mut vs, host, 1_300_000_000)
+            assert st.overlay.toast == "Hex quit"
+            assert st.visible
+
+            app_set_query_plain(mut st, "notes")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Notes" && !st.rows[0].is_running
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 500)
+            assert std.text.starts_with(st.overlay.toast, "Reindexed apps")
+            assert st.visible
+
+            app_set_query_plain(mut st, "slack")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Slack" && st.rows[0].is_running
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 600)
+            assert st.overlay.toast == "Restarting Slack…"
+            assert !st.visible
+        }
+    }
+}
+
+test "Cmd+K popover on running apps and inline lifecycle rows dispatches ⌘⌫, ⌥⌘⌫, ⌘H, and ⌘R" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = LauncherState {
+                visible: true,
+                catalog: CatalogRuntimeState { cat: alt_fixture_catalog(), cmds: builtin_commands() },
+                ..test_launcher(ViewMode.Root, true)
+            }
+
+            app_set_query_plain(mut st, "figma")
+            app_refresh_results(mut st, mut vs, host)
+            app_open_actions(mut st, host)
+            assert st.overlay.actions.open
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD | MOD_ALT, 100)
+            assert !st.overlay.actions.open
+            assert st.overlay.toast == "" && st.rows[0].is_running
+            app_quit_tick(mut st, mut vs, host, 100_000_000)
+            assert st.overlay.toast == "Figma was force quit"
+            assert !st.rows[0].is_running
+
+            app_set_query_plain(mut st, "quit mail")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Quit Mail"
+            app_open_actions(mut st, host)
+            assert st.overlay.actions.open
+            assert st.overlay.actions.filtered[0].kind is RowActionKind.QuitApp && st.overlay.actions.filtered[0].shortcut == "↵"
+            app_handle_key(mut st, mut vs, host, 'h', MOD_CMD, 200)
+            assert !st.overlay.actions.open
+            assert st.overlay.toast == "Hid Mail"
+            assert st.visible
+        }
+    }
+}
+
+priv fn quit_fixture() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.catalog.cat = CatalogIndex.demo()
+    st.rows = [row_from_app(st.catalog.cat.apps[1], 1, true, RankReceipt {})]
+    st
+}
+
+test "slow quit keeps its dot and speaks each phase once, even across the normal toast TTL" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = quit_fixture()
+        st.panel.reduced_motion = true
+        let row = st.rows[0].clone()
+        app_request_quit(mut st, mut vs, host, row, AppLifecycleVerb.Quit, 0)
+        assert app_wait_ms_for(st, WaitActivity {}, 0, 0) == 80
+        app_quit_tick(mut st, mut vs, host, QUIT_PENDING_NS - 1)
+        assert st.overlay.toast == "" && st.rows[0].is_running
+        app_quit_tick(mut st, mut vs, host, QUIT_PENDING_NS)
+        assert st.overlay.feedback.phase is ToastPhase.Pending && st.overlay.toast_until_ns == 0
+        assert app_footer_announcement(mut st) == "Quitting Safari…"
+        app_observe_quit(mut st, mut vs, host, QuitStatus.Running, TOAST_TTL_NS + 1)
+        assert st.rows[0].is_running && app_footer_announcement(mut st) == ""
+        app_observe_quit(mut st, mut vs, host, QuitStatus.Exited, 4_000_000_000)
+        assert !st.rows[0].is_running && st.catalog.quitting.next_ns == 0
+        assert st.overlay.feedback.phase is ToastPhase.Success && st.overlay.toast_until_ns == 4_000_000_000 + TOAST_TTL_NS
+        assert app_footer_announcement(mut st) == "Safari quit"
+        assert app_footer_announcement(mut st) == ""
+    }
+}
+
+test "refusal, failed verification and timeout never claim success or clear a running dot" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        for status in [QuitStatus.Refused, QuitStatus.Failed, QuitStatus.Running] {
+            let st = quit_fixture()
+            let row = st.rows[0].clone()
+            app_request_quit(mut st, mut vs, host, row, AppLifecycleVerb.Quit, 0)
+            app_observe_quit(mut st, mut vs, host, status, QUIT_TIMEOUT_NS)
+            assert st.rows[0].is_running && st.catalog.quitting.next_ns == 0
+            assert st.overlay.feedback.phase is ToastPhase.Failure
+            if status is QuitStatus.Refused { assert st.overlay.toast == "Quit request for Safari was refused" }
+            if status is QuitStatus.Failed { assert st.overlay.toast == "Couldn’t verify that Safari quit" }
+            if status is QuitStatus.Running { assert st.overlay.toast == "Quit timed out — Safari is still running" }
+            app_quit_tick(mut st, mut vs, host, QUIT_TIMEOUT_NS + 1)
+            assert st.rows[0].is_running && st.overlay.toast.contains("Safari")
+        }
+    }
+}
+
+test "typing or replacing a toast revokes the writer while exit still updates the catalog" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = quit_fixture()
+        let row = st.rows[0].clone()
+        app_request_quit(mut st, mut vs, host, row, AppLifecycleVerb.Quit, 0)
+        app_commit_query_edit(mut st, mut vs, host, ("sa", 2, 2))
+        app_quit_tick(mut st, mut vs, host, QUIT_PENDING_NS)
+        assert st.overlay.toast == "" && st.catalog.cat.apps[1].is_running
+        app_set_toast(mut st, "Copied", QUIT_PENDING_NS)
+        app_quit_tick(mut st, mut vs, host, 2_000_000_000)
+        assert !st.catalog.cat.apps[1].is_running && st.query == "sa"
+        assert st.overlay.toast == "Copied" && st.overlay.feedback.phase is ToastPhase.Plain
+    }
+}
+
+test "an old catalog index cannot target a replacement; a superseded request cannot finish a newer toast" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = quit_fixture()
+        let row = st.rows[0].clone()
+        app_request_quit(mut st, mut vs, host, row, AppLifecycleVerb.Quit, 0)
+        let old = st.catalog.quitting.generation
+        app_request_quit(mut st, mut vs, host, row, AppLifecycleVerb.ForceQuit, 0)
+        app_show_feedback(mut st, old, ToastPhase.Failure, "Old failure", 0)
+        assert st.overlay.toast == ""
+        st.catalog.cat.apps[1].bundle_id = "test.replacement"
+        app_quit_tick(mut st, mut vs, host, 100_000_000)
+        assert st.rows[0].is_running && st.overlay.toast == "Safari was force quit"
+        st.catalog.cat.apps[1].path = "/Applications/Replacement.app"
+        app_request_quit(mut st, mut vs, host, row, AppLifecycleVerb.Quit, 0)
+        assert st.catalog.quitting.next_ns == 0 && st.catalog.cat.apps[1].is_running
+        assert st.overlay.toast == "App changed — select it again"
+    }
+}

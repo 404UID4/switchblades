@@ -1,0 +1,240 @@
+/// HTML entity decoding and bounded Open Graph/Twitter Card metadata extraction for link previews.
+namespace switchblade
+
+priv fn lp_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp <= 0x10ffff {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn lp_decode_num_entity(src: str, start: u64, lim: u64) -> Option<(u32, u64)> {
+    if start >= lim { return .None }
+    let q = start
+    let cp: u32 = 0
+    let digits: u64 = 0
+    if src.byte(q) == 'x' || src.byte(q) == 'X' {
+        q = q + 1
+        while q < lim && cp < 0x110000 {
+            let d = hex_nibble(src.byte(q)) ?? break ()
+            cp = (cp << 4) | d.to_u32()
+            q = q + 1
+            digits = digits + 1
+        }
+    } else {
+        while q < lim && std.text.is_ascii_digit(src.byte(q)) && cp < 0x110000 {
+            cp = cp * 10 + (src.byte(q) - '0').to_u32()
+            q = q + 1
+            digits = digits + 1
+        }
+    }
+    if digits > 0 && q < lim && src.byte(q) == ';' && cp >= 0x20 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) {
+        .Some((cp, q + 1))
+    } else {
+        .None
+    }
+}
+
+/// Decode common named and numeric HTML entities, collapse whitespace, and clip on a UTF-8 boundary.
+priv fn lp_html_decode(src: str, max_bytes: u64) -> str {
+    let cap = if max_bytes > 0 { max_bytes } else { 511 }
+    let lim = if src.len() > cap * 4 { utf8_floor(src, cap * 4) } else { src.len() }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(lim, cap + 16))
+    let i: u64 = 0
+    while i < lim {
+        if out.len() >= cap * 2 && (src.byte(i) & 0xc0) != 0x80 { break () }
+        let b = src.byte(i)
+        if b == '&' {
+            if std.text.matches_at(src, i, "&amp;") {
+                out.push_byte('&')
+                i = i + 5
+                continue
+            }
+            if std.text.matches_at(src, i, "&lt;") {
+                out.push_byte('<')
+                i = i + 4
+                continue
+            }
+            if std.text.matches_at(src, i, "&gt;") {
+                out.push_byte('>')
+                i = i + 4
+                continue
+            }
+            if std.text.matches_at(src, i, "&quot;") {
+                out.push_byte('"')
+                i = i + 6
+                continue
+            }
+            if std.text.matches_at(src, i, "&apos;") {
+                out.push_byte('\'')
+                i = i + 6
+                continue
+            }
+            if std.text.matches_at(src, i, "&#39;") {
+                out.push_byte('\'')
+                i = i + 5
+                continue
+            }
+            if std.text.matches_at(src, i, "&#x27;") || std.text.matches_at(src, i, "&#X27;") {
+                out.push_byte('\'')
+                i = i + 6
+                continue
+            }
+            if std.text.matches_at(src, i, "&nbsp;") {
+                out.push_byte(' ')
+                i = i + 6
+                continue
+            }
+            if std.text.matches_at(src, i, "&mdash;") {
+                lp_push_utf8_cp(mut out, 0x2014)
+                i = i + 7
+                continue
+            }
+            if std.text.matches_at(src, i, "&ndash;") {
+                lp_push_utf8_cp(mut out, 0x2013)
+                i = i + 7
+                continue
+            }
+            if i + 2 < lim && src.byte(i + 1) == '#' {
+                if lp_decode_num_entity(src, i + 2, lim) is .Some((cp, next_i)) {
+                    lp_push_utf8_cp(mut out, cp)
+                    i = next_i
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    lp_clip(lp_trim_clean(bytes_into_str(out)), cap)
+}
+
+priv fn lp_ascii_eq_ci_at(s: str, pos: u64, lower_lit: str) -> bool {
+    if pos + lower_lit.len() > s.len() { return false }
+    for j in 0..lower_lit.len() {
+        if std.text.ascii_lower(s.byte(pos + j)) != lower_lit.byte(j) { return false }
+    }
+    true
+}
+
+priv fn lp_ascii_find_ci(s: str, lower_lit: str, from: u64) -> Option<u64> {
+    if lower_lit.len() == 0 || from + lower_lit.len() > s.len() { return .None }
+    let first = lower_lit.byte(0)
+    let limit = s.len() - lower_lit.len() + 1
+    for i in from..limit {
+        if std.text.ascii_lower(s.byte(i)) == first && lp_ascii_eq_ci_at(s, i, lower_lit) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lp_html_attr(html: str, start: u64, end: u64, attr_lower: str) -> Option<str> {
+    let alen = attr_lower.len()
+    for p in start..end {
+        let boundary = p == start || std.text.is_ascii_space(html.byte(p - 1))
+        if !boundary || end - p <= alen + 1 || !lp_ascii_eq_ci_at(html, p, attr_lower) { continue }
+        let q = p + alen
+        while q < end && std.text.is_ascii_space(html.byte(q)) { q = q + 1 }
+        if q >= end || html.byte(q) != '=' { continue }
+        q = q + 1
+        while q < end && std.text.is_ascii_space(html.byte(q)) { q = q + 1 }
+        if q >= end { return .None }
+        let qb = html.byte(q)
+        let quote: u8 = if qb == '"' || qb == '\'' {
+            q = q + 1
+            qb
+        } else {
+            0
+        }
+        let vs = q
+        while q < end {
+            let cb = html.byte(q)
+            if (quote != 0 && cb == quote) || (quote == 0 && (std.text.is_ascii_space(cb) || cb == '>')) { break () }
+            q = q + 1
+        }
+        return .Some(html[vs..q].clone())
+    }
+    .None
+}
+
+/// Bounded `<head>` / `<meta>` / `<title>` Open Graph and Twitter Card parser.
+priv fn lp_parse_og_html(html: str, base_host: str) -> Option<LpMeta> {
+    if html.len() == 0 { return .None }
+    let og_title = ""
+    let tw_title = ""
+    let doc_title = ""
+    let og_desc = ""
+    let tw_desc = ""
+    let meta_desc = ""
+    let og_site = ""
+    let og_img = ""
+    let tw_img = ""
+    let author = ""
+
+    let p: u64 = 0
+    while p < html.len() {
+        let lt = lp_find_byte_from(html, '<', p) ?? break ()
+        if lp_ascii_eq_ci_at(html, lt, "</head>") { break () }
+        if lp_ascii_eq_ci_at(html, lt, "<script") {
+            p = match lp_ascii_find_ci(html, "</script>", lt + 7) { .Some(se) => se + 9, .None => html.len() }
+            continue
+        }
+        if lp_ascii_eq_ci_at(html, lt, "<style") {
+            p = match lp_ascii_find_ci(html, "</style>", lt + 6) { .Some(se) => se + 8, .None => html.len() }
+            continue
+        }
+        let gt = lp_find_byte_from(html, '>', lt) ?? break ()
+        if doc_title.len() == 0 && gt - lt >= 6 && lp_ascii_eq_ci_at(html, lt, "<title") {
+            let after = if gt - lt == 6 { ' ' } else { html.byte(lt + 6) }
+            if std.text.is_ascii_space(after) || after == '/' {
+                if lp_ascii_find_ci(html, "</title>", gt + 1) is .Some(te) && te > gt + 1 {
+                    doc_title = lp_html_decode(html[(gt + 1)..te], 255)
+                }
+            }
+        } else if gt - lt > 5 && lp_ascii_eq_ci_at(html, lt, "<meta") && std.text.is_ascii_space(html.byte(lt + 5)) {
+            let raw_k = lp_html_attr(html, lt + 5, gt, "property") ?? lp_html_attr(html, lt + 5, gt, "name") ?? ""
+            let raw_v = lp_html_attr(html, lt + 5, gt, "content") ?? ""
+            if raw_k.len() > 0 && raw_k.len() <= 64 && raw_v.len() > 0 {
+                let k = std.text.lower(raw_k)
+                let dec = lp_html_decode(raw_v, 511)
+                if k == "og:title" && og_title.len() == 0 { og_title = lp_clip(dec, 255) }
+                else if k == "twitter:title" && tw_title.len() == 0 { tw_title = lp_clip(dec, 255) }
+                else if k == "og:description" && og_desc.len() == 0 { og_desc = dec }
+                else if k == "twitter:description" && tw_desc.len() == 0 { tw_desc = dec }
+                else if k == "description" && meta_desc.len() == 0 { meta_desc = dec }
+                else if k == "og:site_name" && og_site.len() == 0 { og_site = lp_clip(dec, 95) }
+                else if (k == "og:image:secure_url" || k == "og:image") && og_img.len() == 0 { og_img = dec }
+                else if (k == "twitter:image" || k == "twitter:image:src") && tw_img.len() == 0 { tw_img = dec }
+                else if (k == "author" || k == "article:author") && author.len() == 0 { author = lp_clip(dec, 95) }
+            }
+        }
+        p = gt + 1
+    }
+
+    let best_t = if og_title.len() > 0 { og_title } else if tw_title.len() > 0 { tw_title } else { doc_title }
+    if best_t.len() == 0 { return .None }
+    let best_d = if og_desc.len() > 0 { og_desc } else if tw_desc.len() > 0 { tw_desc } else { meta_desc }
+    let best_img = if og_img.len() > 0 { og_img } else { tw_img }
+    let thumb_url = if std.text.starts_with(best_img, "https://") {
+        lp_clip(best_img, 511)
+    } else if best_img.len() >= 1 && best_img.byte(0) == '/' && !(best_img.len() >= 2 && best_img.byte(1) == '/') && base_host.len() > 0 {
+        lp_clip("https://$base_host$best_img", 511)
+    } else { "" }
+    .Some(LpMeta {
+            card: LP_CARD_ARTICLE,
+            site_name: if og_site.len() > 0 { og_site } else { lp_clip(base_host, 95) },
+            title: best_t, body: best_d, author, thumb_url,
+        })
+}

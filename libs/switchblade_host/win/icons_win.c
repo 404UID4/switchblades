@@ -1,0 +1,2002 @@
+// libs: shell32.lib ole32.lib oleaut32.lib uuid.lib windowscodecs.lib user32.lib gdi32.lib
+//       d2d1.lib dwrite.lib
+// Windows app/file icons & thumbnails (libs/switchblade_host/win/icons_win.c).
+//
+// Drop-in Windows counterpart of libs/gui2/linux/icon_linux.c plus the thumb-slot half of
+// libs/switchblade_host/mac/thumb_mac.m:
+//   * gui2_linux_icon_*        -> 2048x2048 BGRA8-premultiplied icon atlas (same keys/slots/format)
+//   * switchblade_mac_resolve_thumb / evict_thumb -> async file/app thumbnails through blood_ui_image
+//   * switchblade_mac_app_icon_path -> <exe dir>\icons\<slug>.png
+//
+// Icons come from SHCreateItemFromParsingName + IShellItemImageFactory::GetImage (exe, .lnk,
+// Store "shell:AppsFolder\<AUMID>" and any file path); image thumbnails are decoded through WIC
+// (EXIF orientation aware), and HBITMAPs are converted to straight-alpha RGBA8 off the UI thread.
+// The atlas stores the exact Cairo ARGB32 layout Linux uses (little-endian BGRA, premultiplied),
+// so a shared renderer sees identical pixels.
+//
+// SF Symbols render as white tintable alpha masks from Segoe Fluent Icons (Segoe MDL2 Assets
+// fallback), emoji render in color through Segoe UI Emoji, and the Switchblade mark uses the
+// repo's exact slash vector. Windows has no flag glyphs, so country and England/Scotland/Wales
+// flag sequences render as crisp letter codes (PL, JP, ENG, SCO, WAL), matching the system picker.
+// Mac-only demo bundles that do not exist on Windows get distinct native-looking tiles, while
+// unknown files use shell file associations before a document badge.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <shlguid.h>
+#include <knownfolders.h>
+#include <shellapi.h>
+#include <commoncontrols.h>
+#include <wincodec.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#include "gui2_linux.h"
+#include "icons_win_dwrite.h"
+#include "icons_win_art.h"
+
+#define SBW_ATLAS_DIM          GUI2_LINUX_ICON_ATLAS_DIM
+#define SBW_MAP_CAP            2048u
+#define SBW_MAX_SPEC           2048u
+#define SBW_MAX_ICON_PX        256u
+#define SBW_MAX_THUMB_PX       4096u
+#define SBW_SLOT_CAP           256u
+#define SBW_READY_CAP          128u
+#define SBW_INFLIGHT_CAP       256u
+#define SBW_JOB_CAP            128u
+#define SBW_FNV_PRIME          1099511628211uLL
+
+// ----------------------------------------------------------------------------
+// UTF-8 <-> UTF-16
+// ----------------------------------------------------------------------------
+
+static wchar_t *sbw_utf8_to_wide(const uint8_t *s, uint64_t n) {
+    if (!s || n == 0u || n > 0x7fffffffu || memchr(s, 0, (size_t)n) != NULL) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)n, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)n, w, need) != need) {
+        free(w);
+        return NULL;
+    }
+    w[need] = 0;
+    return w;
+}
+
+static bool sbw_wide_into_utf8(const wchar_t *w, uint8_t *out, uint64_t cap) {
+    if (!w || !out || cap < 2u) return false;
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return false;
+    uint64_t n = (uint64_t)(need - 1);
+    if (n > cap - 1u) return false;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, (char *)out, (int)(n + 1u), NULL, NULL) <= 0) return false;
+    out[n] = 0;
+    return true;
+}
+
+static bool sbw_wcat(wchar_t *dst, size_t cap, const wchar_t *src) {
+    if (!dst || !src || cap == 0u) return false;
+    size_t n = wcslen(dst);
+    size_t add = wcslen(src);
+    if (n + add + 1u > cap) return false;
+    memcpy(dst + n, src, (add + 1u) * sizeof(wchar_t));
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Small utilities
+// ----------------------------------------------------------------------------
+
+static uint64_t sbw_fnv1a(const uint8_t *p, uint64_t n) {
+    uint64_t h = 14695981039346656037uLL;
+    for (uint64_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= SBW_FNV_PRIME;
+    }
+    return h ? h : 1uLL;
+}
+
+static bool sbw_has_prefix_ci(const wchar_t *s, const wchar_t *prefix) {
+    while (*prefix) {
+        wchar_t a = *s++, b = *prefix++;
+        if (a >= L'A' && a <= L'Z') a = (wchar_t)(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z') b = (wchar_t)(b - L'A' + L'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool sbw_ends_ci(const wchar_t *s, const wchar_t *suffix) {
+    size_t n = wcslen(s), m = wcslen(suffix);
+    if (m > n) return false;
+    return _wcsicmp(s + (n - m), suffix) == 0;
+}
+
+static bool sbw_wide_is_image(const wchar_t *path) {
+    static const wchar_t *exts[] = {
+        L".png", L".jpg", L".jpeg", L".jpe", L".gif", L".bmp", L".dib",
+        L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".jxl",
+    };
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        if (sbw_ends_ci(path, exts[i])) return true;
+    }
+    return false;
+}
+
+// UTF-8 spec -> wide shell parsing name. Bare AUMIDs (Publisher!App) become shell:AppsFolder\<AUMID>.
+static wchar_t *sbw_spec_wide(const uint8_t *spec, uint64_t len) {
+    if (!spec || len == 0u || len > SBW_MAX_SPEC) return NULL;
+    wchar_t *w = sbw_utf8_to_wide(spec, len);
+    if (!w) return NULL;
+    if (w[0] && !sbw_has_prefix_ci(w, L"shell:")) {
+        bool aumid = !wcschr(w, L'\\') && !wcschr(w, L'/') && !wcschr(w, L':') && wcschr(w, L'!') != NULL;
+        if (aumid) {
+            static const wchar_t prefix[] = L"shell:AppsFolder\\";
+            size_t plen = sizeof(prefix) / sizeof(prefix[0]) - 1u;
+            size_t wl = wcslen(w);
+            wchar_t *pref = (wchar_t *)malloc((plen + wl + 1u) * sizeof(wchar_t));
+            if (!pref) { free(w); return NULL; }
+            memcpy(pref, prefix, plen * sizeof(wchar_t));
+            memcpy(pref + plen, w, (wl + 1u) * sizeof(wchar_t));
+            free(w);
+            w = pref;
+        }
+    }
+    return w;
+}
+
+// ----------------------------------------------------------------------------
+// Per-thread COM guard
+// ----------------------------------------------------------------------------
+
+typedef struct {
+    bool uninit;
+} SbwCom;
+
+static SbwCom sbw_com_enter(void) {
+    SbwCom g;
+    g.uninit = false;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (hr == S_OK || hr == S_FALSE) g.uninit = true;
+    return g;
+}
+
+static void sbw_com_leave(SbwCom g) {
+    if (g.uninit) CoUninitialize();
+}
+
+// ----------------------------------------------------------------------------
+// WIC: PNG writer + image decoder (straight-alpha RGBA8)
+// ----------------------------------------------------------------------------
+
+static IWICImagingFactory *sbw_wic_factory(void) {
+    IWICImagingFactory *f = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IWICImagingFactory, (void **)&f);
+    return SUCCEEDED(hr) ? f : NULL;
+}
+
+static bool sbw_write_png_wide(const wchar_t *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!path || !rgba || w == 0u || h == 0u || w > SBW_MAX_THUMB_PX || h > SBW_MAX_THUMB_PX) return false;
+    SbwCom com = sbw_com_enter();
+    IWICImagingFactory *fac = sbw_wic_factory();
+    if (!fac) { sbw_com_leave(com); return false; }
+    IWICStream *stream = NULL;
+    IWICBitmapEncoder *enc = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    IPropertyBag2 *opts = NULL;
+    bool ok = false;
+    uint8_t *bgra = NULL;
+    size_t n = (size_t)w * (size_t)h;
+    bgra = (uint8_t *)malloc(n * 4u);
+    if (!bgra) goto done;
+    for (size_t i = 0; i < n; i++) {
+        bgra[i * 4u + 0u] = rgba[i * 4u + 2u];
+        bgra[i * 4u + 1u] = rgba[i * 4u + 1u];
+        bgra[i * 4u + 2u] = rgba[i * 4u + 0u];
+        bgra[i * 4u + 3u] = rgba[i * 4u + 3u];
+    }
+    if (FAILED(IWICImagingFactory_CreateStream(fac, &stream))) goto done;
+    if (FAILED(IWICStream_InitializeFromFilename(stream, path, GENERIC_WRITE))) goto done;
+    if (FAILED(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &enc))) goto done;
+    if (FAILED(IWICBitmapEncoder_Initialize(enc, (IStream *)stream, WICBitmapEncoderNoCache))) goto done;
+    if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &frame, &opts))) goto done;
+    if (FAILED(IWICBitmapFrameEncode_Initialize(frame, opts))) goto done;
+    if (FAILED(IWICBitmapFrameEncode_SetSize(frame, w, h))) goto done;
+    {
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        if (FAILED(IWICBitmapFrameEncode_SetPixelFormat(frame, &fmt))) goto done;
+    }
+    if (FAILED(IWICBitmapFrameEncode_WritePixels(frame, h, w * 4u, (UINT)(n * 4u), bgra))) goto done;
+    if (FAILED(IWICBitmapFrameEncode_Commit(frame))) goto done;
+    if (FAILED(IWICBitmapEncoder_Commit(enc))) goto done;
+    ok = true;
+done:
+    free(bgra);
+    if (opts) IPropertyBag2_Release(opts);
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (enc) IWICBitmapEncoder_Release(enc);
+    if (stream) IWICStream_Release(stream);
+    IWICImagingFactory_Release(fac);
+    sbw_com_leave(com);
+    return ok;
+}
+
+static uint16_t sbw_read_orientation(IWICBitmapFrameDecode *frame) {
+    IWICMetadataQueryReader *reader = NULL;
+    uint16_t orient = 1u;
+    if (SUCCEEDED(IWICBitmapFrameDecode_QueryInterface(frame, &IID_IWICMetadataQueryReader, (void **)&reader)) && reader) {
+        PROPVARIANT var;
+        PropVariantInit(&var);
+        if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, L"/app1/ifd/{ushort=274}", &var)) && var.vt == VT_UI2) {
+            orient = var.uiVal;
+        }
+        PropVariantClear(&var);
+        if (orient == 1u) {
+            PropVariantInit(&var);
+            if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, L"/ifd/{ushort=274}", &var)) && var.vt == VT_UI2) {
+                orient = var.uiVal;
+            }
+            PropVariantClear(&var);
+        }
+        IWICMetadataQueryReader_Release(reader);
+    }
+    if (orient < 1u || orient > 8u) orient = 1u;
+    return orient;
+}
+
+static uint8_t *sbw_apply_orientation(const uint8_t *src, uint32_t sw, uint32_t sh, uint16_t orient,
+                                      uint32_t *ow, uint32_t *oh) {
+    if (orient == 1u) { *ow = sw; *oh = sh; return NULL; }
+    bool swap = (orient >= 5u);
+    uint32_t dw = swap ? sh : sw;
+    uint32_t dh = swap ? sw : sh;
+    uint8_t *dst = (uint8_t *)calloc((size_t)dw * (size_t)dh, 4u);
+    if (!dst) return NULL;
+    for (uint32_t y = 0; y < dh; y++) {
+        for (uint32_t x = 0; x < dw; x++) {
+            uint32_t sx, sy;
+            switch (orient) {
+                case 2u: sx = sw - 1u - x; sy = y; break;
+                case 3u: sx = sw - 1u - x; sy = sh - 1u - y; break;
+                case 4u: sx = x; sy = sh - 1u - y; break;
+                case 5u: sx = y; sy = x; break;
+                case 6u: sx = y; sy = sh - 1u - x; break;
+                case 7u: sx = sw - 1u - y; sy = sh - 1u - x; break;
+                default: sx = sw - 1u - y; sy = x; break; // 8
+            }
+            memcpy(dst + ((size_t)y * dw + x) * 4u, src + ((size_t)sy * sw + sx) * 4u, 4u);
+        }
+    }
+    *ow = dw;
+    *oh = dh;
+    return dst;
+}
+
+static uint8_t *sbw_wic_decode_wide(const wchar_t *path, uint32_t max_dim, uint32_t *ow, uint32_t *oh) {
+    SbwCom com = sbw_com_enter();
+    IWICImagingFactory *fac = sbw_wic_factory();
+    if (!fac) { sbw_com_leave(com); return NULL; }
+    IWICBitmapDecoder *dec = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *conv = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    IWICBitmapSource *source = NULL;
+    uint8_t *rgba = NULL;
+    uint32_t sw = 0, sh = 0, dw = 0, dh = 0;
+    uint16_t orient = 1u;
+
+    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(fac, path, NULL, GENERIC_READ,
+                                                            WICDecodeMetadataCacheOnDemand, &dec))) goto done;
+    if (FAILED(IWICBitmapDecoder_GetFrame(dec, 0u, &frame))) goto done;
+    if (FAILED(IWICBitmapFrameDecode_GetSize(frame, &sw, &sh)) || sw == 0u || sh == 0u || sw > 16384u || sh > 16384u) goto done;
+    orient = sbw_read_orientation(frame);
+    if (FAILED(IWICImagingFactory_CreateFormatConverter(fac, &conv))) goto done;
+    if (FAILED(IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppRGBA,
+                                              WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
+    source = (IWICBitmapSource *)conv;
+    uint32_t limit = max_dim ? max_dim : 2048u;
+    if (limit < 16u) limit = 16u;
+    if (limit > 4096u) limit = 4096u;
+    dw = sw;
+    dh = sh;
+    if (sw > limit || sh > limit) {
+        double sc = fmin((double)limit / (double)sw, (double)limit / (double)sh);
+        dw = (uint32_t)fmax(1.0, round((double)sw * sc));
+        dh = (uint32_t)fmax(1.0, round((double)sh * sc));
+        if (FAILED(IWICImagingFactory_CreateBitmapScaler(fac, &scaler))) goto done;
+        if (FAILED(IWICBitmapScaler_Initialize(scaler, source, dw, dh, WICBitmapInterpolationModeFant))) goto done;
+        source = (IWICBitmapSource *)scaler;
+    }
+    rgba = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
+    if (!rgba) goto done;
+    if (FAILED(IWICBitmapSource_CopyPixels(source, NULL, dw * 4u, (UINT)((size_t)dw * (size_t)dh * 4u), rgba))) {
+        free(rgba);
+        rgba = NULL;
+        goto done;
+    }
+    if (orient != 1u) {
+        uint32_t tw = 0, th = 0;
+        uint8_t *t = sbw_apply_orientation(rgba, dw, dh, orient, &tw, &th);
+        if (t) { free(rgba); rgba = t; dw = tw; dh = th; }
+    }
+    *ow = dw;
+    *oh = dh;
+done:
+    if (scaler) IWICBitmapScaler_Release(scaler);
+    if (conv) IWICFormatConverter_Release(conv);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (dec) IWICBitmapDecoder_Release(dec);
+    IWICImagingFactory_Release(fac);
+    sbw_com_leave(com);
+    return rgba;
+}
+
+// ----------------------------------------------------------------------------
+// Shell icon / thumbnail extraction -> straight-alpha RGBA8
+// ----------------------------------------------------------------------------
+
+static void sbw_unpremultiply(uint8_t *px, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint8_t *p = px + i * 4u;
+        uint32_t a = p[3];
+        if (a == 0u) {
+            p[0] = 0u; p[1] = 0u; p[2] = 0u;
+        } else if (a < 255u) {
+            uint32_t r = ((uint32_t)p[0] * 255u + a / 2u) / a;
+            uint32_t g = ((uint32_t)p[1] * 255u + a / 2u) / a;
+            uint32_t b = ((uint32_t)p[2] * 255u + a / 2u) / a;
+            p[0] = (uint8_t)(r > 255u ? 255u : r);
+            p[1] = (uint8_t)(g > 255u ? 255u : g);
+            p[2] = (uint8_t)(b > 255u ? 255u : b);
+        }
+    }
+}
+
+static bool sbw_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    if (!hbm) return false;
+    uint8_t *px = NULL;
+    uint32_t w = 0, h = 0, stride = 0;
+    bool topdown = false;
+    const uint8_t *bits = NULL;
+    DIBSECTION ds;
+    memset(&ds, 0, sizeof(ds));
+    if (GetObjectW(hbm, (int)sizeof(ds), &ds) > 0 && ds.dsBmih.biBitCount == 32 &&
+        ds.dsBm.bmWidth > 0 && ds.dsBm.bmHeight > 0 && ds.dsBm.bmBits != NULL) {
+        w = (uint32_t)ds.dsBm.bmWidth;
+        int32_t bh = ds.dsBmih.biHeight;
+        h = (uint32_t)(bh < 0 ? -bh : bh);
+        stride = (uint32_t)(ds.dsBm.bmWidthBytes > 0 ? ds.dsBm.bmWidthBytes : (LONG)(w * 4u));
+        bits = (const uint8_t *)ds.dsBm.bmBits;
+        topdown = bh < 0;
+    } else {
+        BITMAP bm;
+        memset(&bm, 0, sizeof(bm));
+        if (GetObjectW(hbm, (int)sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
+        w = (uint32_t)bm.bmWidth;
+        h = (uint32_t)bm.bmHeight;
+        HDC dc = CreateCompatibleDC(NULL);
+        if (!dc) return false;
+        BITMAPINFO bmi;
+        memset(&bmi, 0, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = (LONG)w;
+        bmi.bmiHeader.biHeight = -(LONG)h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        px = (uint8_t *)calloc((size_t)w * (size_t)h, 4u);
+        if (!px) { DeleteDC(dc); return false; }
+        if (GetDIBits(dc, hbm, 0u, h, px, &bmi, DIB_RGB_COLORS) == 0) {
+            DeleteDC(dc);
+            free(px);
+            return false;
+        }
+        DeleteDC(dc);
+        stride = w * 4u;
+        bits = px;
+        topdown = true;
+    }
+    if (stride < w * 4u || !bits) {
+        free(px);
+        return false;
+    }
+    if (px == NULL) {
+        px = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+        if (!px) return false;
+    }
+    bool any_alpha = false;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *srow = bits + (size_t)(topdown ? y : (h - 1u - y)) * stride;
+        uint8_t *drow = px + (size_t)y * w * 4u;
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t b0 = srow[x * 4u + 0u];
+            uint8_t b1 = srow[x * 4u + 1u];
+            uint8_t b2 = srow[x * 4u + 2u];
+            uint8_t ba = srow[x * 4u + 3u];
+            drow[x * 4u + 0u] = b2;
+            drow[x * 4u + 1u] = b1;
+            drow[x * 4u + 2u] = b0;
+            drow[x * 4u + 3u] = ba;
+            if (ba != 0u) any_alpha = true;
+        }
+    }
+    if (!any_alpha) {
+        for (size_t i = 0; i < (size_t)w * (size_t)h; i++) px[i * 4u + 3u] = 255u;
+    } else {
+        sbw_unpremultiply(px, (size_t)w * (size_t)h);
+    }
+    *out = px;
+    *ow = w;
+    *oh = h;
+    return true;
+}
+
+static bool sbw_hicon_to_rgba(HICON icon, uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    if (!icon || !out || !ow || !oh) return false;
+    ICONINFO ii;
+    memset(&ii, 0, sizeof(ii));
+    if (!GetIconInfo(icon, &ii) || !ii.hbmColor) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return false;
+    }
+    bool ok = sbw_hbitmap_to_rgba(ii.hbmColor, out, ow, oh);
+    DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return ok;
+}
+
+static bool sbw_shell_image_wide(const wchar_t *parse, bool icon_only, uint32_t want_w, uint32_t want_h,
+                                 uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    SbwCom com = sbw_com_enter();
+    IShellItemImageFactory *fac = NULL;
+    HBITMAP hbm = NULL;
+    bool ok = false;
+    HRESULT hr = SHCreateItemFromParsingName(parse, NULL, &IID_IShellItemImageFactory, (void **)&fac);
+    if (FAILED(hr) || !fac) { sbw_com_leave(com); return false; }
+    uint32_t cap = icon_only ? SBW_MAX_ICON_PX : 2048u;
+    if (want_w == 0u) want_w = 256u;
+    if (want_h == 0u) want_h = 256u;
+    if (want_w > cap) want_w = cap;
+    if (want_h > cap) want_h = cap;
+    SIZE sz;
+    sz.cx = (LONG)want_w;
+    sz.cy = (LONG)want_h;
+    if (icon_only) {
+        hr = IShellItemImageFactory_GetImage(fac, sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm);
+    } else {
+        hr = IShellItemImageFactory_GetImage(fac, sz, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT, &hbm);
+        if (FAILED(hr) || !hbm) {
+            hr = IShellItemImageFactory_GetImage(fac, sz, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT, &hbm);
+        }
+    }
+    if (SUCCEEDED(hr) && hbm) {
+        ok = sbw_hbitmap_to_rgba(hbm, out, ow, oh);
+        DeleteObject(hbm);
+    }
+    IShellItemImageFactory_Release(fac);
+    sbw_com_leave(com);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// Software blits / shapes (straight-alpha RGBA8)
+// ----------------------------------------------------------------------------
+
+static double sbw_clampd(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static double sbw_sdf_rrect(double x, double y, double w, double h, double r) {
+    double hw = w * 0.5, hh = h * 0.5;
+    if (r > hw) r = hw;
+    if (r > hh) r = hh;
+    if (r < 0.0) r = 0.0;
+    double qx = fabs(x - hw) - (hw - r);
+    double qy = fabs(y - hh) - (hh - r);
+    double ax = qx > 0.0 ? qx : 0.0;
+    double ay = qy > 0.0 ? qy : 0.0;
+    double outside = sqrt(ax * ax + ay * ay);
+    double inside = fmin(fmax(qx, qy), 0.0);
+    return outside + inside - r;
+}
+
+static void sbw_blend(uint8_t *p, double r, double g, double b, double a) {
+    if (a <= 0.0) return;
+    double da = (double)p[3] / 255.0;
+    double oa = a + da * (1.0 - a);
+    if (oa <= 0.0) { p[0] = 0u; p[1] = 0u; p[2] = 0u; p[3] = 0u; return; }
+    double sr = r * 255.0, sg = g * 255.0, sb = b * 255.0;
+    double dr = (double)p[0], dg = (double)p[1], db = (double)p[2];
+    p[0] = (uint8_t)sbw_clampd((sr * a + dr * da * (1.0 - a)) / oa, 0.0, 255.0);
+    p[1] = (uint8_t)sbw_clampd((sg * a + dg * da * (1.0 - a)) / oa, 0.0, 255.0);
+    p[2] = (uint8_t)sbw_clampd((sb * a + db * da * (1.0 - a)) / oa, 0.0, 255.0);
+    p[3] = (uint8_t)sbw_clampd(oa * 255.0, 0.0, 255.0);
+}
+
+static void sbw_sample_premul(const uint8_t *src, uint32_t sw, uint32_t sh, double sx, double sy, uint8_t out[4]) {
+    double csx = sbw_clampd(sx, 0.0, (double)(sw - 1u));
+    double csy = sbw_clampd(sy, 0.0, (double)(sh - 1u));
+    uint32_t x0 = (uint32_t)floor(csx), y0 = (uint32_t)floor(csy);
+    uint32_t x1 = x0 + 1u < sw ? x0 + 1u : x0;
+    uint32_t y1 = y0 + 1u < sh ? y0 + 1u : y0;
+    double fx = csx - (double)x0, fy = csy - (double)y0;
+    const uint8_t *p00 = src + ((size_t)y0 * sw + x0) * 4u;
+    const uint8_t *p10 = src + ((size_t)y0 * sw + x1) * 4u;
+    const uint8_t *p01 = src + ((size_t)y1 * sw + x0) * 4u;
+    const uint8_t *p11 = src + ((size_t)y1 * sw + x1) * 4u;
+    double w00 = (1.0 - fx) * (1.0 - fy), w10 = fx * (1.0 - fy);
+    double w01 = (1.0 - fx) * fy, w11 = fx * fy;
+    double a = ((double)p00[3] * w00 + (double)p10[3] * w10 + (double)p01[3] * w01 + (double)p11[3] * w11) / 255.0;
+    if (a <= 0.0001) { out[0] = 0u; out[1] = 0u; out[2] = 0u; out[3] = 0u; return; }
+    double r = ((double)p00[0] * w00 * (double)p00[3] + (double)p10[0] * w10 * (double)p10[3] +
+                (double)p01[0] * w01 * (double)p01[3] + (double)p11[0] * w11 * (double)p11[3]);
+    double g = ((double)p00[1] * w00 * (double)p00[3] + (double)p10[1] * w10 * (double)p10[3] +
+                (double)p01[1] * w01 * (double)p01[3] + (double)p11[1] * w11 * (double)p11[3]);
+    double b = ((double)p00[2] * w00 * (double)p00[3] + (double)p10[2] * w10 * (double)p10[3] +
+                (double)p01[2] * w01 * (double)p01[3] + (double)p11[2] * w11 * (double)p11[3]);
+    double denom = a * 255.0;
+    out[0] = (uint8_t)sbw_clampd(r / denom, 0.0, 255.0);
+    out[1] = (uint8_t)sbw_clampd(g / denom, 0.0, 255.0);
+    out[2] = (uint8_t)sbw_clampd(b / denom, 0.0, 255.0);
+    out[3] = (uint8_t)sbw_clampd(a * 255.0, 0.0, 255.0);
+}
+
+// Shell icons often fill the entire bitmap, unlike app bundles with built-in padding.
+// Apply the row's optical inset only to oversized artwork, once on atlas insertion.
+#define SBW_FIT_APP_ICON 3
+static double sbw_icon_scale(const uint8_t *src, uint32_t w, uint32_t h) {
+    uint32_t left = w, top = h, right = 0, bottom = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            if (src[((size_t)y * w + x) * 4u + 3u] < 64u) continue;
+            if (x < left) left = x;
+            if (y < top) top = y;
+            if (x >= right) right = x + 1;
+            if (y >= bottom) bottom = y + 1;
+        }
+    }
+    if (right <= left || bottom <= top) return 1.0;
+    double coverage = fmax((double)(right - left) / w, (double)(bottom - top) / h);
+    return fmin(1.0, 0.84 / coverage);
+}
+
+// mode: 0 contain, 1 cover, 2 stretch, SBW_FIT_APP_ICON optically fit.
+static void sbw_blit(const uint8_t *src, uint32_t sw, uint32_t sh,
+                     uint8_t *dst, uint32_t dw, uint32_t dh,
+                     int mode, double radius, bool rim) {
+    if (!src || sw == 0u || sh == 0u || !dst || dw == 0u || dh == 0u) return;
+    double ox = 0.0, oy = 0.0, rw = (double)dw, rh = (double)dh;
+    if (mode != 2) {
+        double sc = (mode == 1) ? fmax((double)dw / (double)sw, (double)dh / (double)sh)
+                                : fmin((double)dw / (double)sw, (double)dh / (double)sh);
+        if (mode == SBW_FIT_APP_ICON && dw >= 24u && dh >= 24u) sc *= sbw_icon_scale(src, sw, sh);
+        rw = (double)sw * sc;
+        rh = (double)sh * sc;
+        ox = ((double)dw - rw) * 0.5;
+        oy = ((double)dh - rh) * 0.5;
+    }
+    for (uint32_t y = 0; y < dh; y++) {
+        for (uint32_t x = 0; x < dw; x++) {
+            double d = radius > 0.0 ? sbw_sdf_rrect((double)x + 0.5, (double)y + 0.5, (double)dw, (double)dh, radius) : -1.0;
+            double cov = radius > 0.0 ? sbw_clampd(0.5 - d, 0.0, 1.0) : 1.0;
+            if (cov <= 0.0) continue;
+            double sx = ((double)x + 0.5 - ox) / rw * (double)sw - 0.5;
+            double sy = ((double)y + 0.5 - oy) / rh * (double)sh - 0.5;
+            if (mode != 1 && (sx < -0.5 || sy < -0.5 || sx > (double)sw - 0.5 || sy > (double)sh - 0.5)) continue;
+            uint8_t px[4];
+            sbw_sample_premul(src, sw, sh, sx, sy, px);
+            double a = (double)px[3] / 255.0 * cov;
+            uint8_t *p = dst + ((size_t)y * dw + x) * 4u;
+            p[0] = px[0];
+            p[1] = px[1];
+            p[2] = px[2];
+            p[3] = (uint8_t)sbw_clampd(a * 255.0, 0.0, 255.0);
+            if (rim && radius > 0.0 && d < 0.0 && d > -1.5) {
+                double t = (-d) / 1.5;
+                sbw_blend(p, 1.0, 1.0, 1.0, 0.22 * cov * (1.0 - 0.5 * t));
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Fallback app/file art (mac-only demo bundles and files without a shell icon)
+// ----------------------------------------------------------------------------
+
+static bool sbw_find_bundled_icon(const wchar_t *stem, uint8_t *out, uint64_t out_cap);
+
+static const wchar_t *sbw_ext_wide(const wchar_t *path) {
+    if (!path) return NULL;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++) {
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    }
+    const wchar_t *dot = wcsrchr(base, L'.');
+    if (!dot || dot == base || dot[1] == 0) return NULL;
+    return dot;
+}
+
+static void sbw_stem_wide(const wchar_t *path, wchar_t *out, size_t cap) {
+    if (!out || cap < 2u) return;
+    out[0] = 0;
+    if (!path) return;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++) {
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    }
+    size_t n = wcslen(base);
+    while (n > 0u && (base[n - 1u] == L'\\' || base[n - 1u] == L'/' || base[n - 1u] == L' ')) n--;
+    if (n >= 4u && _wcsicmp(base + n - 4u, L".app") == 0) n -= 4u;
+    else {
+        const wchar_t *dot = wcsrchr(base, L'.');
+        if (dot && dot > base) n = (size_t)(dot - base);
+    }
+    if (n + 1u > cap) n = cap - 1u;
+    memcpy(out, base, n * sizeof(wchar_t));
+    out[n] = 0;
+}
+
+static bool sbw_bundled_icon_rgba(const wchar_t *stem, uint32_t pw, uint32_t ph,
+                                   uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    if (!stem || !stem[0] || !out || !ow || !oh) return false;
+    uint8_t asset_u8[1024];
+    if (!sbw_find_bundled_icon(stem, asset_u8, sizeof(asset_u8))) return false;
+    wchar_t *asset_w = sbw_utf8_to_wide(asset_u8, (uint64_t)strlen((const char *)asset_u8));
+    if (!asset_w) return false;
+    uint8_t *src = NULL;
+    uint32_t sw = 0, sh = 0;
+    uint32_t limit = (pw > ph ? pw : ph) * 2u;
+    if (limit < 256u) limit = 256u;
+    if (limit > 2048u) limit = 2048u;
+    src = sbw_wic_decode_wide(asset_w, limit, &sw, &sh);
+    free(asset_w);
+    if (!src) return false;
+    uint8_t *dst = (uint8_t *)calloc((size_t)pw * (size_t)ph, 4u);
+    if (!dst) { free(src); return false; }
+    sbw_blit(src, sw, sh, dst, pw, ph, 0, 0.0, false);
+    free(src);
+    *out = dst;
+    *ow = pw;
+    *oh = ph;
+    return true;
+}
+
+static bool sbw_shell_assoc_wide_raw(const wchar_t *path, uint32_t want_w, uint32_t want_h,
+                                     uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    if (!path || !out || !ow || !oh) return false;
+    const wchar_t *ext = sbw_ext_wide(path);
+    wchar_t fake[64] = L"file";
+    if (ext && wcslen(ext) < 20u) {
+        if (!sbw_wcat(fake, sizeof(fake) / sizeof(fake[0]), ext)) return false;
+    } else {
+        if (!sbw_wcat(fake, sizeof(fake) / sizeof(fake[0]), L".dat")) return false;
+    }
+    SHFILEINFOW sfi;
+    memset(&sfi, 0, sizeof(sfi));
+    if (!SHGetFileInfoW(fake, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                        SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX)) {
+        return false;
+    }
+    HICON icon = NULL;
+    IImageList *list = NULL;
+    if (SUCCEEDED(SHGetImageList(SHIL_JUMBO, &IID_IImageList, (void **)&list)) && list) {
+        (void)IImageList_GetIcon(list, sfi.iIcon, ILD_TRANSPARENT, &icon);
+        IImageList_Release(list);
+    }
+    if (!icon) {
+        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, &IID_IImageList, (void **)&list)) && list) {
+            (void)IImageList_GetIcon(list, sfi.iIcon, ILD_TRANSPARENT, &icon);
+            IImageList_Release(list);
+        }
+    }
+    if (!icon) {
+        SHFILEINFOW alt;
+        memset(&alt, 0, sizeof(alt));
+        if (SHGetFileInfoW(fake, FILE_ATTRIBUTE_NORMAL, &alt, sizeof(alt),
+                           SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_LARGEICON)) {
+            icon = alt.hIcon;
+        }
+    }
+    if (!icon) return false;
+    uint8_t *src = NULL;
+    uint32_t sw = 0, sh = 0;
+    bool ok = sbw_hicon_to_rgba(icon, &src, &sw, &sh);
+    DestroyIcon(icon);
+    if (!ok || !src) return false;
+    uint32_t dw = want_w ? want_w : sw;
+    uint32_t dh = want_h ? want_h : sh;
+    if (dw == sw && dh == sh) {
+        *out = src;
+        *ow = sw;
+        *oh = sh;
+        return true;
+    }
+    uint8_t *dst = (uint8_t *)calloc((size_t)dw * (size_t)dh, 4u);
+    if (!dst) { free(src); return false; }
+    sbw_blit(src, sw, sh, dst, dw, dh, 0, 0.0, false);
+    free(src);
+    *out = dst;
+    *ow = dw;
+    *oh = dh;
+    return true;
+}
+
+static bool sbw_shell_assoc_wide(const wchar_t *path, uint32_t want_w, uint32_t want_h,
+                                 uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    SbwCom com = sbw_com_enter();
+    bool ok = sbw_shell_assoc_wide_raw(path, want_w, want_h, out, ow, oh);
+    sbw_com_leave(com);
+    return ok;
+}
+
+// Rasterizes a distinct, recognizable tile for a path whose Windows shell icon is unavailable.
+// Bundled assets win, then known app identities, then the file association, then a document badge.
+static bool sbw_missing_app_bundle(const wchar_t *path) {
+    const wchar_t *ext = sbw_ext_wide(path);
+    return ext && _wcsicmp(ext, L".app") == 0 && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
+}
+
+static bool sbw_icon_fallback_rgba(const uint8_t *spec, uint64_t spec_len, const wchar_t *w,
+                                   uint32_t want_w, uint32_t want_h,
+                                   uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    if (!spec || spec_len == 0u || !w || !out || !ow || !oh) return false;
+    uint32_t pw = want_w ? want_w : 256u;
+    uint32_t ph = want_h ? want_h : 256u;
+    if (pw < 2u) pw = 2u;
+    if (ph < 2u) ph = 2u;
+    if (pw > 512u) pw = 512u;
+    if (ph > 512u) ph = 512u;
+
+    DWORD attrs = GetFileAttributesW(w);
+    bool is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const wchar_t *ext = sbw_ext_wide(w);
+    bool is_app = ext && _wcsicmp(ext, L".app") == 0;
+
+    wchar_t stem[96];
+    sbw_stem_wide(w, stem, sizeof(stem) / sizeof(stem[0]));
+    if (stem[0] && sbw_bundled_icon_rgba(stem, pw, ph, out, ow, oh)) return true;
+
+    if (is_dir || (w[0] && (w[wcslen(w) - 1u] == L'\\' || w[wcslen(w) - 1u] == L'/')) ||
+        _wcsicmp(stem, L"folder") == 0 || _wcsicmp(w, L"folder") == 0) {
+        uint8_t *dst = (uint8_t *)calloc((size_t)pw * (size_t)ph, 4u);
+        if (!dst) return false;
+        sbwart_draw_folder(pw, ph, dst);
+        *out = dst;
+        *ow = pw;
+        *oh = ph;
+        return true;
+    }
+
+    SbwArtApp kind = sbwart_classify((const char *)spec, (uint32_t)spec_len);
+    bool app_like = is_app || !ext || is_dir || (ext && _wcsicmp(ext, L".exe") == 0);
+    if (kind == SBW_ART_SWITCHBLADE && sbw_bundled_icon_rgba(L"titanium", pw, ph, out, ow, oh)) {
+        return true;
+    }
+    if (kind != SBW_ART_GENERIC && app_like) {
+        uint8_t *dst = (uint8_t *)calloc((size_t)pw * (size_t)ph, 4u);
+        if (!dst) return false;
+        sbwart_draw_app(kind, (const char *)spec, (uint32_t)spec_len, pw, ph, dst);
+        *out = dst;
+        *ow = pw;
+        *oh = ph;
+        return true;
+    }
+
+    if (!is_app && ext) {
+        uint8_t *assoc = NULL;
+        uint32_t aw = 0, ah = 0;
+        if (sbw_shell_assoc_wide(w, pw, ph, &assoc, &aw, &ah) && assoc) {
+            *out = assoc;
+            *ow = aw;
+            *oh = ah;
+            return true;
+        }
+        char ext_a[8] = { 0 };
+        uint32_t en = 0u;
+        for (const wchar_t *p = ext + 1; *p && en < 6u; p++) {
+            if (*p < 128) ext_a[en++] = (char)*p;
+        }
+        ext_a[en] = 0;
+        uint8_t *dst = (uint8_t *)calloc((size_t)pw * (size_t)ph, 4u);
+        if (!dst) return false;
+        sbwart_draw_document(ext_a, en, pw, ph, dst);
+        *out = dst;
+        *ow = pw;
+        *oh = ph;
+        return true;
+    }
+
+    uint8_t *dst = (uint8_t *)calloc((size_t)pw * (size_t)ph, 4u);
+    if (!dst) return false;
+    sbwart_draw_app(SBW_ART_GENERIC, (const char *)spec, (uint32_t)spec_len, pw, ph, dst);
+    *out = dst;
+    *ow = pw;
+    *oh = ph;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Public dependency-light extraction API (also the harness entry point)
+// ----------------------------------------------------------------------------
+
+// Extracts an app/file icon or an image thumbnail as straight-alpha RGBA8.
+// icon_only=true uses SIIGBF_ICONONLY (exe/.lnk/AUMID); else image files decode via WIC and other
+// files fall back to the shell thumbnail provider. want_w/want_h of 0 keeps the native size.
+bool switchblade_win_icon_extract_rgba(const uint8_t *spec, uint64_t spec_len,
+                                       uint32_t want_w, uint32_t want_h, bool icon_only,
+                                       uint8_t **out_rgba, uint32_t *out_w, uint32_t *out_h) {
+    if (!out_rgba || !out_w || !out_h) return false;
+    *out_rgba = NULL;
+    *out_w = 0;
+    *out_h = 0;
+    wchar_t *w = sbw_spec_wide(spec, spec_len);
+    if (!w) return false;
+    uint8_t *src = NULL;
+    uint32_t sw = 0, sh = 0;
+    bool ok = false;
+    if (sbw_wide_is_image(w) &&
+        (!icon_only || GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES)) {
+        uint32_t limit = 0;
+        if (want_w && want_h) {
+            uint32_t mx = want_w > want_h ? want_w : want_h;
+            limit = mx * 2u;
+            if (limit < 256u) limit = 256u;
+            if (limit > 2048u) limit = 2048u;
+        }
+        src = sbw_wic_decode_wide(w, limit, &sw, &sh);
+        ok = src != NULL;
+    }
+    if (!src && !sbw_missing_app_bundle(w)) {
+        ok = sbw_shell_image_wide(w, icon_only, want_w ? want_w : 256u, want_h ? want_h : 256u, &src, &sw, &sh);
+    }
+    if (!src) {
+        uint32_t fw = want_w ? want_w : 256u;
+        uint32_t fh = want_h ? want_h : 256u;
+        ok = sbw_icon_fallback_rgba(spec, spec_len, w, fw, fh, &src, &sw, &sh);
+    }
+    free(w);
+    if (!ok || !src) return false;
+    if (want_w == 0u || want_h == 0u) {
+        *out_rgba = src;
+        *out_w = sw;
+        *out_h = sh;
+        return true;
+    }
+    uint8_t *dst = (uint8_t *)calloc((size_t)want_w * (size_t)want_h, 4u);
+    if (!dst) { free(src); return false; }
+    sbw_blit(src, sw, sh, dst, want_w, want_h, 0, 0.0, false);
+    free(src);
+    *out_rgba = dst;
+    *out_w = want_w;
+    *out_h = want_h;
+    return true;
+}
+
+bool switchblade_win_icon_write_png(const char *path_utf8, const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!path_utf8 || !rgba) return false;
+    size_t len = strlen(path_utf8);
+    if (len == 0u || len > 30000u) return false;
+    wchar_t *wp = sbw_utf8_to_wide((const uint8_t *)path_utf8, (uint64_t)len);
+    if (!wp) return false;
+    bool ok = sbw_write_png_wide(wp, rgba, w, h);
+    free(wp);
+    return ok;
+}
+
+bool switchblade_win_icon_extract_png(const uint8_t *spec, uint64_t spec_len,
+                                      uint32_t want_w, uint32_t want_h, bool icon_only,
+                                      const char *out_png_utf8) {
+    uint8_t *rgba = NULL;
+    uint32_t w = 0, h = 0;
+    if (!out_png_utf8) return false;
+    if (!switchblade_win_icon_extract_rgba(spec, spec_len, want_w, want_h, icon_only, &rgba, &w, &h)) return false;
+    bool ok = switchblade_win_icon_write_png(out_png_utf8, rgba, w, h);
+    free(rgba);
+    return ok;
+}
+
+void switchblade_win_icon_free(void *p) { free(p); }
+
+// ----------------------------------------------------------------------------
+// Async thumbnail cache (switchblade_mac_resolve_thumb / evict_thumb)
+// ----------------------------------------------------------------------------
+
+typedef struct {
+    bool used;
+    uint64_t key;
+    uint64_t path_hash;
+    uint64_t lru;
+    uint16_t w, h;
+} SbwSlot;
+
+typedef struct {
+    uint64_t key;
+    uint64_t path_hash;
+    uint64_t host;
+    uint16_t w, h;
+    uint8_t *rgba;
+} SbwReady;
+
+typedef struct {
+    uint64_t key;
+    uint64_t path_hash;
+    uint64_t host;
+    uint64_t kind;
+    uint16_t pw, ph, rad;
+    float scale;
+    uint8_t *spec;
+    uint32_t spec_len;
+} SbwJob;
+
+typedef struct {
+    SRWLOCK lock;
+    CONDITION_VARIABLE cv;
+    HANDLE thread;
+    bool thread_started;
+    volatile LONG shutdown;
+    uint64_t host;
+    uint64_t lru_clock;
+    SbwSlot slots[SBW_SLOT_CAP];
+    uint64_t failed_keys[SBW_INFLIGHT_CAP];
+    uint32_t failed_count;
+    uint64_t inflight_keys[SBW_INFLIGHT_CAP];
+    uint64_t inflight_phashes[SBW_INFLIGHT_CAP];
+    uint32_t inflight_count;
+    SbwReady ready[SBW_READY_CAP];
+    uint32_t ready_count;
+    SbwJob jobs[SBW_JOB_CAP];
+    uint32_t job_head, job_count;
+} SbwThumbCache;
+
+static SbwThumbCache g_thumbs;
+static INIT_ONCE g_thumbs_once = INIT_ONCE_STATIC_INIT;
+
+void switchblade_win_icons_shutdown(void);
+
+static void sbw_thumbs_atexit(void) {
+    switchblade_win_icons_shutdown();
+}
+
+static BOOL CALLBACK sbw_thumbs_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeSRWLock(&g_thumbs.lock);
+    InitializeConditionVariable(&g_thumbs.cv);
+    atexit(sbw_thumbs_atexit);
+    return TRUE;
+}
+
+static SbwThumbCache *sbw_thumbs(void) {
+    InitOnceExecuteOnce(&g_thumbs_once, sbw_thumbs_init, NULL, NULL);
+    return &g_thumbs;
+}
+
+static uint64_t sbw_thumb_key(uint64_t kind, uint32_t pw, uint32_t ph, uint32_t rad,
+                              const uint8_t *spec, uint64_t len) {
+    uint64_t h = sbw_fnv1a(spec, len);
+    h = (h ^ kind) * SBW_FNV_PRIME;
+    h = (h ^ pw) * SBW_FNV_PRIME;
+    h = (h ^ ph) * SBW_FNV_PRIME;
+    h = (h ^ rad) * SBW_FNV_PRIME;
+    return h ? h : 1uLL;
+}
+
+static void sbw_mark_failed_locked(SbwThumbCache *tc, uint64_t key) {
+    for (uint32_t i = 0; i < tc->failed_count; i++) {
+        if (tc->failed_keys[i] == key) return;
+    }
+    if (tc->failed_count < SBW_INFLIGHT_CAP) tc->failed_keys[tc->failed_count++] = key;
+    else tc->failed_keys[tc->failed_count - 1u] = key;
+}
+
+static bool sbw_is_failed_locked(const SbwThumbCache *tc, uint64_t key) {
+    for (uint32_t i = 0; i < tc->failed_count; i++) {
+        if (tc->failed_keys[i] == key) return true;
+    }
+    return false;
+}
+
+static bool sbw_mark_inflight_locked(SbwThumbCache *tc, uint64_t key, uint64_t phash) {
+    for (uint32_t i = 0; i < tc->inflight_count; i++) {
+        if (tc->inflight_keys[i] == key) return false;
+    }
+    if (tc->inflight_count >= SBW_INFLIGHT_CAP) return false;
+    tc->inflight_keys[tc->inflight_count] = key;
+    tc->inflight_phashes[tc->inflight_count] = phash;
+    tc->inflight_count++;
+    return true;
+}
+
+static void sbw_clear_inflight_locked(SbwThumbCache *tc, uint64_t key) {
+    for (uint32_t i = 0; i < tc->inflight_count; i++) {
+        if (tc->inflight_keys[i] == key) {
+            tc->inflight_count--;
+            tc->inflight_keys[i] = tc->inflight_keys[tc->inflight_count];
+            tc->inflight_phashes[i] = tc->inflight_phashes[tc->inflight_count];
+            return;
+        }
+    }
+}
+
+static uint32_t sbw_alloc_slot_locked(SbwThumbCache *tc) {
+    for (uint32_t i = 0; i < SBW_SLOT_CAP; i++) {
+        if (!tc->slots[i].used) return i;
+    }
+    uint32_t oldest = 0u;
+    uint64_t min_lru = tc->slots[0].lru;
+    for (uint32_t i = 1; i < SBW_SLOT_CAP; i++) {
+        if (tc->slots[i].lru < min_lru) { min_lru = tc->slots[i].lru; oldest = i; }
+    }
+    return oldest;
+}
+
+extern uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
+extern uint64_t blood_ui_image_release(uint64_t host, uint64_t image);
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern float blood_ui_ui_scale(uint64_t host);
+extern void *ui_win_hwnd_for_host(uint64_t host);
+
+static void sbw_thumbs_drain(SbwThumbCache *tc) {
+    for (;;) {
+        SbwReady rt;
+        memset(&rt, 0, sizeof(rt));
+        AcquireSRWLockExclusive(&tc->lock);
+        if (tc->ready_count == 0u) { ReleaseSRWLockExclusive(&tc->lock); break; }
+        rt = tc->ready[--tc->ready_count];
+        tc->ready[tc->ready_count].rgba = NULL;
+        uint32_t ix = sbw_alloc_slot_locked(tc);
+        uint64_t old_id = tc->slots[ix].used ? (uint64_t)(ix + 1u) : 0u;
+        uint64_t host = tc->host;
+        ReleaseSRWLockExclusive(&tc->lock);
+
+        if (old_id != 0u && host != 0u) (void)blood_ui_image_release(host, old_id);
+        bool uploaded = false;
+        if (rt.rgba && rt.w > 0u && rt.h > 0u && rt.host == host && host != 0u) {
+            uint64_t got = blood_ui_image(host, (uint64_t)(ix + 1u), rt.rgba,
+                                          (uint64_t)rt.w * (uint64_t)rt.h * 4u, rt.w, rt.h);
+            uploaded = got != 0u;
+        }
+        free(rt.rgba);
+        if (uploaded) {
+            AcquireSRWLockExclusive(&tc->lock);
+            tc->slots[ix].used = true;
+            tc->slots[ix].key = rt.key;
+            tc->slots[ix].path_hash = rt.path_hash;
+            tc->slots[ix].lru = ++tc->lru_clock;
+            tc->slots[ix].w = rt.w;
+            tc->slots[ix].h = rt.h;
+            ReleaseSRWLockExclusive(&tc->lock);
+        }
+    }
+}
+
+static float sbw_thumb_scale(uint64_t host) {
+    float sc = blood_ui_ui_scale(host);
+    if (!(sc > 0.0f)) sc = 1.0f;
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0u;
+    float bs = dpi >= 48u ? (float)dpi / 96.0f : 1.0f;
+    return sc * bs;
+}
+
+static bool sbw_decode_thumb(uint64_t kind, const uint8_t *spec, uint32_t spec_len,
+                             uint16_t pw, uint16_t ph, uint16_t rad_milli, float scale,
+                             uint8_t **out_rgba) {
+    if (!spec || spec_len == 0u || kind == SWITCHBLADE_THUMB_FAVICON) return false;
+    wchar_t *w = sbw_spec_wide(spec, spec_len);
+    if (!w) return false;
+    uint8_t *src = NULL;
+    uint32_t sw = 0, sh = 0;
+    uint32_t mx = pw > ph ? pw : ph;
+    uint32_t limit = mx * 2u;
+    if (limit < 256u) limit = 256u;
+    if (limit > 2048u) limit = 2048u;
+    if (sbw_wide_is_image(w)) {
+        src = sbw_wic_decode_wide(w, limit, &sw, &sh);
+    }
+    if (!src) {
+        uint32_t want = mx > 512u ? 512u : mx;
+        if (want < 128u) want = 128u;
+        if (!sbw_missing_app_bundle(w)) (void)sbw_shell_image_wide(w, false, want, want, &src, &sw, &sh);
+        if (!src) (void)sbw_icon_fallback_rgba(spec, spec_len, w, want, want, &src, &sw, &sh);
+    }
+    free(w);
+    if (!src) return false;
+
+    uint8_t *dst = (uint8_t *)calloc((size_t)pw * (size_t)ph, 4u);
+    if (!dst) { free(src); return false; }
+    double radius = 0.0;
+    bool rim = false;
+    int mode = 1; // cover
+    if (kind == SWITCHBLADE_THUMB_MINI) {
+        radius = (double)pw * 0.27;
+        rim = true;
+    } else if (kind == SWITCHBLADE_THUMB_CARD) {
+        double r_pt = rad_milli > 0u ? (double)rad_milli / 16.0 : 8.0;
+        radius = fmin(r_pt * (double)scale, (double)fmin(pw, ph) * 0.5);
+    } else {
+        double stage_w = pw > 20u ? (double)pw - 20.0 : 320.0;
+        double stage_h = ph > 20u ? (double)ph - 20.0 : 240.0;
+        double fit = fmin(fmin(stage_w / (double)pw, stage_h / (double)ph), 1.0);
+        double r_pt = rad_milli > 0u ? (double)rad_milli / 16.0 : 9.0;
+        radius = fmin(r_pt / fmax(fit, 0.05), (double)fmin(pw, ph) * 0.28);
+        mode = 2; // preview stretches to the requested box exactly like thumb_mac.m
+    }
+    sbw_blit(src, sw, sh, dst, pw, ph, mode, radius, rim);
+    free(src);
+    *out_rgba = dst;
+    return true;
+}
+
+static bool sbw_decode_job(const SbwJob *job, uint8_t **out_rgba) {
+    return sbw_decode_thumb(job->kind, job->spec, job->spec_len, job->pw, job->ph, job->rad, job->scale, out_rgba);
+}
+
+static DWORD WINAPI sbw_thumb_worker(LPVOID param) {
+    SbwThumbCache *tc = (SbwThumbCache *)param;
+    for (;;) {
+        SbwJob job;
+        memset(&job, 0, sizeof(job));
+        AcquireSRWLockExclusive(&tc->lock);
+        while (tc->job_count == 0u && !tc->shutdown) {
+            (void)SleepConditionVariableSRW(&tc->cv, &tc->lock, INFINITE, 0);
+        }
+        if (tc->shutdown && tc->job_count == 0u) {
+            ReleaseSRWLockExclusive(&tc->lock);
+            break;
+        }
+        job = tc->jobs[tc->job_head];
+        tc->job_head = (tc->job_head + 1u) % SBW_JOB_CAP;
+        tc->job_count--;
+        ReleaseSRWLockExclusive(&tc->lock);
+
+        uint8_t *rgba = NULL;
+        bool ok = sbw_decode_job(&job, &rgba);
+
+        AcquireSRWLockExclusive(&tc->lock);
+        sbw_clear_inflight_locked(tc, job.key);
+        bool wake = false;
+        if (ok && rgba && tc->ready_count < SBW_READY_CAP) {
+            tc->ready[tc->ready_count].key = job.key;
+            tc->ready[tc->ready_count].path_hash = job.path_hash;
+            tc->ready[tc->ready_count].host = job.host;
+            tc->ready[tc->ready_count].w = job.pw;
+            tc->ready[tc->ready_count].h = job.ph;
+            tc->ready[tc->ready_count].rgba = rgba;
+            tc->ready_count++;
+            rgba = NULL;
+            wake = true;
+        } else if (!ok) {
+            sbw_mark_failed_locked(tc, job.key);
+        }
+        ReleaseSRWLockExclusive(&tc->lock);
+        free(rgba);
+        free(job.spec);
+        if (wake && job.host != 0u) {
+            (void)blood_ui_post_event(job.host, SWITCHBLADE_EV_TICK, 0u, SWITCHBLADE_TICK_ANIMATION, 0);
+        }
+    }
+    return 0u;
+}
+
+static void sbw_thumbs_make_host(SbwThumbCache *tc, uint64_t host) {
+    AcquireSRWLockExclusive(&tc->lock);
+    if (tc->host != host) {
+        for (uint32_t i = 0; i < SBW_SLOT_CAP; i++) tc->slots[i] = (SbwSlot){ 0 };
+        tc->host = host;
+        tc->failed_count = 0u;
+        tc->inflight_count = 0u;
+    }
+    ReleaseSRWLockExclusive(&tc->lock);
+}
+
+static bool sbw_enqueue(SbwThumbCache *tc, const SbwJob *job) {
+    bool ok = false;
+    AcquireSRWLockExclusive(&tc->lock);
+    if (!tc->shutdown && tc->job_count < SBW_JOB_CAP) {
+        tc->jobs[(tc->job_head + tc->job_count) % SBW_JOB_CAP] = *job;
+        tc->job_count++;
+        if (!tc->thread_started) {
+            tc->thread = CreateThread(NULL, 0u, sbw_thumb_worker, tc, 0u, NULL);
+            tc->thread_started = tc->thread != NULL;
+        }
+        ok = tc->thread_started;
+    }
+    ReleaseSRWLockExclusive(&tc->lock);
+    if (ok) WakeConditionVariable(&tc->cv);
+    return ok;
+}
+
+uint64_t switchblade_mac_resolve_thumb(
+    uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len,
+    uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli
+) {
+    if (host == 0u || !spec || spec_len == 0u || spec_len > SBW_MAX_SPEC) return 0u;
+    if (kind != SWITCHBLADE_THUMB_MINI && kind != SWITCHBLADE_THUMB_FAVICON &&
+        kind != SWITCHBLADE_THUMB_CARD && kind != SWITCHBLADE_THUMB_PREVIEW) return 0u;
+    if (kind == SWITCHBLADE_THUMB_FAVICON) return 0u; // no network favicon fetcher on Windows
+    SbwThumbCache *tc = sbw_thumbs();
+    sbw_thumbs_make_host(tc, host);
+    sbw_thumbs_drain(tc);
+
+    float sc = sbw_thumb_scale(host);
+    if (!(sc >= 1.0f)) sc = 1.0f;
+    float w_pt = (float)w_pt_milli / 16.0f;
+    float h_pt = (float)h_pt_milli / 16.0f;
+    uint16_t pw = 64u, ph = 64u, rad_key = (uint16_t)(radius_milli > 65535u ? 65535u : radius_milli);
+    if (kind == SWITCHBLADE_THUMB_MINI || kind == SWITCHBLADE_THUMB_FAVICON) {
+        pw = 64u; ph = 64u; rad_key = 0u;
+    } else if (kind == SWITCHBLADE_THUMB_CARD) {
+        int rw = (int)roundf(w_pt * sc), rh = (int)roundf(h_pt * sc);
+        if (rw < 8) rw = 8;
+        if (rh < 8) rh = 8;
+        int mx = rw > rh ? rw : rh;
+        if (mx > 512) {
+            float k = 512.0f / (float)mx;
+            rw = (int)fmaxf(8.0f, roundf((float)rw * k));
+            rh = (int)fmaxf(8.0f, roundf((float)rh * k));
+        }
+        pw = (uint16_t)rw; ph = (uint16_t)rh;
+    } else {
+        pw = (uint16_t)fmaxf(16.0f, fminf(4096.0f, roundf(w_pt)));
+        ph = (uint16_t)fmaxf(16.0f, fminf(4096.0f, roundf(h_pt)));
+    }
+    uint64_t key = sbw_thumb_key(kind, pw, ph, rad_key, spec, spec_len);
+    AcquireSRWLockExclusive(&tc->lock);
+    for (uint32_t i = 0; i < SBW_SLOT_CAP; i++) {
+        if (tc->slots[i].used && tc->slots[i].key == key) {
+            uint64_t packed = (uint64_t)(i + 1u) | ((uint64_t)tc->slots[i].w << 32) | ((uint64_t)tc->slots[i].h << 48);
+            tc->slots[i].lru = ++tc->lru_clock;
+            ReleaseSRWLockExclusive(&tc->lock);
+            return packed;
+        }
+    }
+    if (sbw_is_failed_locked(tc, key)) { ReleaseSRWLockExclusive(&tc->lock); return 0u; }
+    bool queued = sbw_mark_inflight_locked(tc, key, sbw_fnv1a(spec, spec_len));
+    ReleaseSRWLockExclusive(&tc->lock);
+    if (!queued) return 0u;
+
+    SbwJob job;
+    memset(&job, 0, sizeof(job));
+    job.key = key;
+    job.path_hash = sbw_fnv1a(spec, spec_len);
+    job.host = host;
+    job.kind = kind;
+    job.pw = pw;
+    job.ph = ph;
+    job.rad = rad_key;
+    job.scale = sc;
+    job.spec_len = (uint32_t)spec_len;
+    job.spec = (uint8_t *)malloc((size_t)spec_len);
+    if (!job.spec) {
+        AcquireSRWLockExclusive(&tc->lock);
+        sbw_clear_inflight_locked(tc, key);
+        ReleaseSRWLockExclusive(&tc->lock);
+        return 0u;
+    }
+    memcpy(job.spec, spec, (size_t)spec_len);
+    if (!sbw_enqueue(tc, &job)) {
+        free(job.spec);
+        AcquireSRWLockExclusive(&tc->lock);
+        sbw_clear_inflight_locked(tc, key);
+        ReleaseSRWLockExclusive(&tc->lock);
+        return 0u;
+    }
+    return 0u;
+}
+
+uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    (void)host;
+    SbwThumbCache *tc = sbw_thumbs();
+    uint64_t released[SBW_SLOT_CAP];
+    uint32_t released_n = 0u;
+    bool all = (!path || path_len == 0u);
+    uint64_t phash = all ? 0u : sbw_fnv1a(path, path_len);
+    AcquireSRWLockExclusive(&tc->lock);
+    for (uint32_t i = 0; i < SBW_SLOT_CAP; i++) {
+        if (tc->slots[i].used && (all || tc->slots[i].path_hash == phash)) {
+            released[released_n++] = (uint64_t)(i + 1u);
+            tc->slots[i] = (SbwSlot){ 0 };
+        }
+    }
+    for (uint32_t i = 0; i < tc->ready_count;) {
+        if (all || tc->ready[i].path_hash == phash) {
+            free(tc->ready[i].rgba);
+            tc->ready_count--;
+            tc->ready[i] = tc->ready[tc->ready_count];
+            tc->ready[tc->ready_count].rgba = NULL;
+        } else {
+            i++;
+        }
+    }
+    for (uint32_t i = 0; i < tc->inflight_count;) {
+        if (all || tc->inflight_phashes[i] == phash) {
+            tc->inflight_count--;
+            tc->inflight_keys[i] = tc->inflight_keys[tc->inflight_count];
+            tc->inflight_phashes[i] = tc->inflight_phashes[tc->inflight_count];
+        } else {
+            i++;
+        }
+    }
+    if (all) tc->failed_count = 0u;
+    uint64_t host_now = tc->host;
+    ReleaseSRWLockExclusive(&tc->lock);
+    if (host_now != 0u) {
+        for (uint32_t i = 0; i < released_n; i++) (void)blood_ui_image_release(host_now, released[i]);
+    }
+    return released_n;
+}
+
+// Optional explicit teardown for the host integration lane (safe to call once at shutdown).
+void switchblade_win_icons_shutdown(void) {
+    SbwThumbCache *tc = sbw_thumbs();
+    InterlockedExchange(&tc->shutdown, 1);
+    WakeAllConditionVariable(&tc->cv);
+    HANDLE th = NULL;
+    AcquireSRWLockExclusive(&tc->lock);
+    th = tc->thread;
+    ReleaseSRWLockExclusive(&tc->lock);
+    if (th) {
+        if (WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0) {
+            CloseHandle(th);
+            AcquireSRWLockExclusive(&tc->lock);
+            tc->thread = NULL;
+            tc->thread_started = false;
+            ReleaseSRWLockExclusive(&tc->lock);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Icon atlas (drop-in gui2_linux_icon_* from icon_linux.c)
+// ----------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t key;
+    uint64_t src_hash;
+    uint16_t u0, v0;
+    uint16_t w, h;
+    bool used;
+    bool evicted;
+} IconEntry;
+
+struct Gui2LinuxIcon {
+    IconEntry map[SBW_MAP_CAP];
+    uint8_t *atlas;
+    uint32_t pen_x, pen_y, shelf_h;
+    bool dirty;
+    bool reset_pending;
+};
+
+// float32 -> IEEE binary16 via integer math (avoids compiler-rt __truncsfhf2 on MSVC ABI).
+static uint16_t sbw_f16_bits(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, 4u);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    uint32_t ex = (u >> 23) & 0xFFu;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (ex == 0xFFu) return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    int32_t ne = (int32_t)ex - 127 + 15;
+    if (ne >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (ne <= 0) {
+        if (ne < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - ne);
+        uint32_t round_bit = 1u << (shift - 1u);
+        return (uint16_t)(sign | ((mant + round_bit) >> shift));
+    }
+    uint32_t h = sign | ((uint32_t)ne << 10) | (mant >> 13);
+    if ((mant & 0x1000u) != 0u && ((mant & 0x0FFFu) != 0u || (h & 1u) != 0u)) h++;
+    return (uint16_t)h;
+}
+
+static blood_f16x2 sbw_f16x2(float a, float b) {
+    uint16_t bits[2];
+    bits[0] = sbw_f16_bits(a);
+    bits[1] = sbw_f16_bits(b);
+    blood_f16x2 out;
+    memcpy(&out, bits, sizeof(out));
+    return out;
+}
+
+static blood_f16x4 sbw_f16x4(float a, float b, float c, float d) {
+    uint16_t bits[4];
+    bits[0] = sbw_f16_bits(a);
+    bits[1] = sbw_f16_bits(b);
+    bits[2] = sbw_f16_bits(c);
+    bits[3] = sbw_f16_bits(d);
+    blood_f16x4 out;
+    memcpy(&out, bits, sizeof(out));
+    return out;
+}
+
+static float sbw_srgb_to_linear(uint8_t c) {
+    float x = (float)c / 255.0f;
+    return (x <= 0.04045f) ? (x / 12.92f) : powf((x + 0.055f) / 1.055f, 2.4f);
+}
+
+static blood_f16x4 sbw_rgba8_to_p3_premul(const uint8_t rgba[4]) {
+    float sr = sbw_srgb_to_linear(rgba[0]);
+    float sg = sbw_srgb_to_linear(rgba[1]);
+    float sb = sbw_srgb_to_linear(rgba[2]);
+    float a = (float)rgba[3] / 255.0f;
+    float pr = 0.8224620f * sr + 0.1775380f * sg;
+    float pg = 0.0331942f * sr + 0.9668058f * sg;
+    float pb = 0.0170826f * sr + 0.0723974f * sg + 0.9105199f * sb;
+    return sbw_f16x4(pr * a, pg * a, pb * a, a);
+}
+
+static void sbw_draw_tile(uint8_t *dst, uint32_t w, uint32_t h, const char *name, uint32_t nlen) {
+    sbwart_generic_tile(dst, w, h, name, nlen);
+}
+
+static void sbw_draw_folder(uint8_t *dst, uint32_t w, uint32_t h) {
+    sbwart_draw_folder(w, h, dst);
+}
+
+static bool sbw_render_icon_kind(uint8_t kind, uint8_t weight, const uint8_t *str, uint32_t slen,
+                                 uint32_t pw, uint32_t ph, uint32_t size_milli, float scale,
+                                 uint8_t *dst) {
+    char name[512];
+    uint32_t cn = slen < (uint32_t)sizeof(name) - 1u ? slen : (uint32_t)sizeof(name) - 1u;
+    if (str && cn > 0u) memcpy(name, str, cn);
+    name[cn] = 0;
+
+    if (kind == GUI2_ICON_FILE_PATH) {
+        uint8_t *src = NULL;
+        uint32_t sw = 0, sh = 0;
+        bool got = switchblade_win_icon_extract_rgba(str, slen, pw, ph, true, &src, &sw, &sh);
+        if (got) {
+            sbw_blit(src, sw, sh, dst, pw, ph, SBW_FIT_APP_ICON, 0.0, false);
+            free(src);
+        } else {
+            sbw_draw_tile(dst, pw, ph, name, cn);
+        }
+        return true;
+    }
+    if (kind == GUI2_ICON_IMAGE_FILE || kind == GUI2_ICON_THUMB) {
+        wchar_t *w = sbw_spec_wide(str, slen);
+        if (!w) return false;
+        uint8_t *src = NULL;
+        uint32_t sw = 0, sh = 0;
+        uint32_t mx = pw > ph ? pw : ph;
+        uint32_t limit = mx * 2u;
+        if (limit < 256u) limit = 256u;
+        if (limit > 2048u) limit = 2048u;
+        if (sbw_wide_is_image(w)) src = sbw_wic_decode_wide(w, limit, &sw, &sh);
+        if (!src) (void)sbw_shell_image_wide(w, false, pw, ph, &src, &sw, &sh);
+        if (!src) (void)sbw_icon_fallback_rgba(str, slen, w, pw, ph, &src, &sw, &sh);
+        free(w);
+        if (!src) return false;
+        double radius = (kind == GUI2_ICON_THUMB && size_milli > 0u)
+                            ? ((double)size_milli / 16.0) * (double)scale
+                            : 0.0;
+        sbw_blit(src, sw, sh, dst, pw, ph, 1, radius, false);
+        free(src);
+        return true;
+    }
+    if (kind == GUI2_ICON_FOLDER) {
+        sbw_draw_folder(dst, pw, ph);
+        return true;
+    }
+    if (kind == GUI2_ICON_SF_SYMBOL) {
+        if (cn == 16u && memcmp(name, "switchblade.mark", 16u) == 0) {
+            sbwart_draw_brand_mark(pw, ph, dst);
+            return true;
+        }
+        return sbw_glyph_symbol(name, cn, weight, pw, ph, dst);
+    }
+    if (kind == GUI2_ICON_EMOJI) {
+        if (sbw_dw_render_emoji(str, slen, pw, ph, dst)) return true;
+        sbwart_draw_emoji_fallback(pw, ph, dst);
+        return true;
+    }
+    if (kind == GUI2_ICON_PREWARM) {
+        sbwart_draw_prewarm(pw, ph, dst);
+        return true;
+    }
+    if (kind == GUI2_ICON_EXT) {
+        sbwart_draw_extension(pw, ph, dst);
+        return true;
+    }
+    if (kind == GUI2_ICON_FAVICON) {
+        sbwart_draw_app(SBW_ART_BROWSER, (const char *)str, slen, pw, ph, dst);
+        return true;
+    }
+    return false;
+}
+
+static IconEntry *atlas_get_or_raster(
+    Gui2LinuxIcon *ic, uint8_t base_kind, uint8_t weight, uint16_t size_milli, float scale,
+    const uint8_t *str, uint32_t slen, uint32_t px_w, uint32_t px_h
+) {
+    if (px_w < 2u) px_w = 2u;
+    if (px_h < 2u) px_h = 2u;
+    if (base_kind == GUI2_ICON_THUMB) {
+        uint32_t mx = px_w > px_h ? px_w : px_h;
+        if (mx > 512u) {
+            double sc = 512.0 / (double)mx;
+            px_w = (uint32_t)fmax(8.0, round((double)px_w * sc));
+            px_h = (uint32_t)fmax(8.0, round((double)px_h * sc));
+        }
+    } else {
+        if (px_w > 256u) px_w = 256u;
+        if (px_h > 256u) px_h = 256u;
+    }
+
+    uint64_t sh = sbw_fnv1a(str, slen);
+    uint64_t key = sh ^ ((uint64_t)base_kind << 56) ^ ((uint64_t)weight << 48) ^
+                   ((uint64_t)size_milli << 32) ^ ((uint64_t)px_w << 16) ^ (uint64_t)px_h;
+    uint32_t hix = (uint32_t)((key * 11400714819323198485uLL) >> 53) & (SBW_MAP_CAP - 1u);
+
+    IconEntry *victim = NULL;
+    uint32_t victim_ix = 0;
+    for (uint32_t probe = 0; probe < 48u; probe++) {
+        uint32_t ix = (hix + probe) & (SBW_MAP_CAP - 1u);
+        IconEntry *pe = &ic->map[ix];
+        if (pe->used && !pe->evicted && pe->key == key) return pe;
+        if (!pe->used || pe->evicted) {
+            if (!victim) { victim = pe; victim_ix = ix; }
+            if (!pe->used) break;
+            continue;
+        }
+    }
+    if (!victim) {
+        ic->reset_pending = true;
+        return NULL;
+    }
+
+    uint32_t px = ic->pen_x, py = ic->pen_y, shelf = ic->shelf_h;
+    if (px + px_w + 2u >= SBW_ATLAS_DIM) {
+        px = 1u;
+        py += shelf + 2u;
+        shelf = 0u;
+    }
+    if (py + px_h + 2u >= SBW_ATLAS_DIM) {
+        ic->reset_pending = true;
+        return NULL;
+    }
+
+    uint8_t *canvas = (uint8_t *)calloc((size_t)px_w * (size_t)px_h, 4u);
+    if (!canvas) return NULL;
+    if (!sbw_render_icon_kind(base_kind, weight, str, slen, px_w, px_h, size_milli, scale, canvas)) {
+        free(canvas);
+        return NULL;
+    }
+
+    // Keep straight-alpha RGBA8 so libs/ui/win uploads it directly to R8G8B8A8_UNORM_SRGB
+    // (image_fs premultiplies in linear space after sRGB decode).
+    for (uint32_t y = 0; y < px_h; y++) {
+        const uint8_t *srow = canvas + (size_t)y * px_w * 4u;
+        uint8_t *drow = ic->atlas + ((size_t)(py + y) * SBW_ATLAS_DIM + px) * 4u;
+        memcpy(drow, srow, (size_t)px_w * 4u);
+    }
+    free(canvas);
+
+    IconEntry *e = &ic->map[victim_ix];
+    e->key = key;
+    e->used = true;
+    e->evicted = false;
+    e->src_hash = sh;
+    e->u0 = (uint16_t)px;
+    e->v0 = (uint16_t)py;
+    e->w = (uint16_t)px_w;
+    e->h = (uint16_t)px_h;
+    ic->pen_x = px + px_w + 2u;
+    ic->pen_y = py;
+    ic->shelf_h = px_h > shelf ? px_h : shelf;
+    ic->dirty = true;
+    return e;
+}
+
+Gui2LinuxIcon *gui2_linux_icon_create(void) {
+    Gui2LinuxIcon *ic = (Gui2LinuxIcon *)calloc(1, sizeof(Gui2LinuxIcon));
+    if (!ic) return NULL;
+    ic->atlas = (uint8_t *)calloc((size_t)SBW_ATLAS_DIM * SBW_ATLAS_DIM * 4u, 1u);
+    if (!ic->atlas) { free(ic); return NULL; }
+    ic->pen_x = 1u;
+    ic->pen_y = 1u;
+    ic->shelf_h = 0u;
+    ic->dirty = true;
+    return ic;
+}
+
+void gui2_linux_icon_destroy(Gui2LinuxIcon *ic) {
+    if (!ic) return;
+    free(ic->atlas);
+    free(ic);
+}
+
+const uint8_t *gui2_linux_icon_atlas_pixels(const Gui2LinuxIcon *ic) {
+    return ic ? ic->atlas : NULL;
+}
+
+void gui2_linux_icon_evict_path(Gui2LinuxIcon *ic, const uint8_t *path, uint32_t len) {
+    if (!ic || !path || len == 0u) return;
+    uint64_t sh = sbw_fnv1a(path, len);
+    for (uint32_t i = 0; i < SBW_MAP_CAP; i++) {
+        IconEntry *e = &ic->map[i];
+        if (e->used && !e->evicted && e->src_hash == sh) e->evicted = true;
+    }
+}
+
+void gui2_linux_icon_invalidate_all(Gui2LinuxIcon *ic) {
+    if (!ic) return;
+    memset(ic->map, 0, sizeof(ic->map));
+    memset(ic->atlas, 0, (size_t)SBW_ATLAS_DIM * SBW_ATLAS_DIM * 4u);
+    ic->pen_x = 1u;
+    ic->pen_y = 1u;
+    ic->shelf_h = 0u;
+    ic->dirty = true;
+    ic->reset_pending = false;
+}
+
+static blood_f32x4 sbw_rect_intersect(blood_f32x4 a, blood_f32x4 b) {
+    if (b[2] <= 0.0f || b[3] <= 0.0f) return a;
+    float x0 = fmaxf(a[0], b[0]), y0 = fmaxf(a[1], b[1]);
+    float x1 = fminf(a[0] + a[2], b[0] + b[2]), y1 = fminf(a[1] + a[3], b[1] + b[3]);
+    blood_f32x4 out;
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = fmaxf(0.0f, x1 - x0);
+    out[3] = fmaxf(0.0f, y1 - y0);
+    return out;
+}
+
+uint32_t gui2_linux_icon_shape_runs(
+    Gui2LinuxIcon *ic,
+    const IconRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    bool overlay_layer,
+    float scale,
+    GlyphInst *out_insts, uint32_t inst_start, uint32_t inst_cap,
+    blood_f32x4 *out_clips, uint32_t *io_clip_count, uint32_t clip_cap,
+    bool *out_atlas_dirty
+) {
+    if (!ic) return 0;
+    if (!overlay_layer && inst_start == 0 && ic->reset_pending) {
+        gui2_linux_icon_invalidate_all(ic);
+    }
+    uint32_t in_n = inst_start;
+    uint32_t cn = io_clip_count ? *io_clip_count : 0u;
+    float inv_dim = 1.0f / (float)SBW_ATLAS_DIM;
+
+    for (uint32_t ri = 0; ri < run_count && in_n < inst_cap; ri++) {
+        const IconRun *ir = &runs[ri];
+        bool is_ov = (ir->kind & GUI2_RUN_OV) != 0u;
+        if (is_ov != overlay_layer) continue;
+        uint8_t base_kind = ir->kind & 0x7Fu;
+        if (base_kind == GUI2_ICON_CAMERA_FEED) continue;
+        if (ir->byte_len > 0u && (uint64_t)ir->byte_off + (uint64_t)ir->byte_len > text_len) continue;
+
+        uint32_t px_w = (uint32_t)fmaxf(2.0f, roundf(ir->rect[2] * scale));
+        uint32_t px_h = (uint32_t)fmaxf(2.0f, roundf(ir->rect[3] * scale));
+        const uint8_t *str = (ir->byte_len > 0u) ? (text_bytes + ir->byte_off) : (const uint8_t *)"";
+        IconEntry *e = atlas_get_or_raster(ic, base_kind, ir->weight, ir->size_milli, scale,
+                                           str, ir->byte_len, px_w, px_h);
+        if (!e) continue;
+
+        uint32_t clip_ix = 0xFFFFFFFFu;
+        if (out_clips && cn + 1u < clip_cap / 2u) {
+            blood_f32x4 disc = (ir->clip[2] > 0.0f && ir->clip[3] > 0.0f)
+                                   ? sbw_rect_intersect(ir->rect, ir->clip)
+                                   : ir->rect;
+            clip_ix = cn;
+            out_clips[cn * 2u] = disc;
+            out_clips[cn * 2u + 1u] = ir->clip;
+            cn++;
+        }
+
+        GlyphInst *g = &out_insts[in_n++];
+        blood_f32x2 pos;
+        pos[0] = roundf(ir->rect[0] * scale);
+        pos[1] = roundf(ir->rect[1] * scale);
+        g->pos = pos;
+        if (base_kind == GUI2_ICON_SF_SYMBOL) {
+            g->color = sbw_rgba8_to_p3_premul(ir->rgba);
+        } else if (ir->rgba[3] > 0u && ir->rgba[3] < 255u) {
+            // As on Metal, negative alpha scales a full-color icon without tinting it.
+            g->color = sbw_f16x4(0.0f, 0.0f, 0.0f, -((float)ir->rgba[3] / 255.0f));
+        } else {
+            g->color = sbw_f16x4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (base_kind == GUI2_ICON_THUMB) {
+            g->size = sbw_f16x2(ir->rect[2] * scale, ir->rect[3] * scale);
+        } else {
+            g->size = sbw_f16x2((float)e->w, (float)e->h);
+        }
+        g->uv_pos = sbw_f16x2((float)e->u0 * inv_dim, (float)e->v0 * inv_dim);
+        g->uv_size = sbw_f16x2((float)e->w * inv_dim, (float)e->h * inv_dim);
+        g->clip_ix = clip_ix;
+    }
+
+    if (io_clip_count) *io_clip_count = cn;
+    if (out_atlas_dirty) *out_atlas_dirty = ic->dirty;
+    ic->dirty = false;
+    return in_n - inst_start;
+}
+
+// ----------------------------------------------------------------------------
+// libs/ui/win optional straight-alpha RGBA8 icon atlas provider (blood_win_icon_*)
+// ----------------------------------------------------------------------------
+typedef struct UiWinIconAtlas UiWinIconAtlas;
+typedef struct UiWinIconTile {
+    float u0, v0, u1, v1;
+    bool  tintable;
+} UiWinIconTile;
+
+uint32_t blood_win_icon_provider_present(void) { return 1u; }
+
+UiWinIconAtlas *blood_win_icon_atlas_create(void) {
+    return (UiWinIconAtlas *)gui2_linux_icon_create();
+}
+
+void blood_win_icon_atlas_destroy(UiWinIconAtlas *a) {
+    gui2_linux_icon_destroy((Gui2LinuxIcon *)a);
+}
+
+void blood_win_icon_atlas_begin_frame(UiWinIconAtlas *a) {
+    Gui2LinuxIcon *ic = (Gui2LinuxIcon *)a;
+    if (ic && ic->reset_pending) gui2_linux_icon_invalidate_all(ic);
+}
+
+bool blood_win_icon_atlas_lookup(
+    UiWinIconAtlas *a, uint8_t base_kind, uint8_t weight,
+    const uint8_t *spec, uint32_t spec_len,
+    uint32_t px_w, uint32_t px_h, uint16_t size_milli, float scale,
+    UiWinIconTile *out
+) {
+    Gui2LinuxIcon *ic = (Gui2LinuxIcon *)a;
+    if (!ic || !out || !spec || spec_len == 0u) return false;
+    IconEntry *e = atlas_get_or_raster(ic, base_kind, weight, size_milli, scale, spec, spec_len, px_w, px_h);
+    if (!e) return false;
+    float inv = 1.0f / (float)SBW_ATLAS_DIM;
+    out->u0 = (float)e->u0 * inv;
+    out->v0 = (float)e->v0 * inv;
+    out->u1 = (float)(e->u0 + e->w) * inv;
+    out->v1 = (float)(e->v0 + e->h) * inv;
+    out->tintable = (base_kind == GUI2_ICON_SF_SYMBOL);
+    return true;
+}
+
+const uint8_t *blood_win_icon_atlas_take_dirty(UiWinIconAtlas *a, bool force_all, uint32_t *out_dim) {
+    Gui2LinuxIcon *ic = (Gui2LinuxIcon *)a;
+    if (out_dim) *out_dim = 0u;
+    if (!ic || !ic->atlas) return NULL;
+    if (!ic->dirty && !force_all) return NULL;
+    ic->dirty = false;
+    if (out_dim) *out_dim = SBW_ATLAS_DIM;
+    return ic->atlas;
+}
+
+void blood_win_icon_atlas_evict(UiWinIconAtlas *a, const uint8_t *key, uint32_t key_len) {
+    Gui2LinuxIcon *ic = (Gui2LinuxIcon *)a;
+    if (!ic) return;
+    if (!key || key_len == 0u) gui2_linux_icon_invalidate_all(ic);
+    else gui2_linux_icon_evict_path(ic, key, key_len);
+}
+// ----------------------------------------------------------------------------
+// Icon cache file resolution (Windows stand-in for the XDG .desktop icon lookup)
+// ----------------------------------------------------------------------------
+
+static bool sbw_icon_cache_dir(wchar_t *out, size_t cap) {
+    if (!out || cap < 32u) return false;
+    PWSTR base = NULL;
+    bool have = false;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, NULL, &base)) && base) {
+        size_t n = wcslen(base);
+        if (n + 32u < cap) {
+            memcpy(out, base, (n + 1u) * sizeof(wchar_t));
+            have = sbw_wcat(out, cap, L"\\Switchblade\\iconcache");
+        }
+        CoTaskMemFree(base);
+    }
+    if (!have) {
+        wchar_t tmp[MAX_PATH];
+        DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n == 0u || n >= MAX_PATH) return false;
+        tmp[MAX_PATH - 1u] = 0;
+        if (!sbw_wcat(out, cap, tmp)) return false;
+        if (!sbw_wcat(out, cap, L"Switchblade-iconcache")) return false;
+    }
+    (void)SHCreateDirectoryExW(NULL, out, NULL);
+    return true;
+}
+
+static void sbw_hex_file_name(wchar_t *dst, size_t cap, uint64_t h) {
+    static const wchar_t digits[] = L"0123456789abcdef";
+    if (cap < 21u) { if (cap) dst[0] = 0; return; }
+    for (uint32_t i = 0; i < 16u; i++) {
+        dst[i] = digits[(h >> (60u - 4u * i)) & 0xFu];
+    }
+    dst[16] = L'.';
+    dst[17] = L'p';
+    dst[18] = L'n';
+    dst[19] = L'g';
+    dst[20] = 0;
+}
+
+// Extracts (once) an icon for a shell spec and returns the cached PNG path.
+static bool sbw_icon_cache_png(const char *utf8_spec, uint64_t len, const wchar_t *wide_spec,
+                               wchar_t *out, size_t cap) {
+    wchar_t dir[1024];
+    if (!sbw_icon_cache_dir(dir, sizeof(dir) / sizeof(dir[0]))) return false;
+    uint64_t mtime = 0u;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    memset(&fad, 0, sizeof(fad));
+    if (GetFileAttributesExW(wide_spec, GetFileExInfoStandard, &fad)) {
+        mtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+        mtime ^= ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    }
+    uint64_t h = sbw_fnv1a((const uint8_t *)utf8_spec, len);
+    h = (h ^ mtime) * SBW_FNV_PRIME;
+    wchar_t name[24];
+    sbw_hex_file_name(name, sizeof(name) / sizeof(name[0]), h);
+    if (!sbw_wcat(dir, sizeof(dir) / sizeof(dir[0]), L"\\")) return false;
+    if (!sbw_wcat(dir, sizeof(dir) / sizeof(dir[0]), name)) return false;
+    if (wide_spec && wide_spec[0] && GetFileAttributesW(dir) != INVALID_FILE_ATTRIBUTES) {
+        if (wcslen(dir) + 1u > cap) return false;
+        memcpy(out, dir, (wcslen(dir) + 1u) * sizeof(wchar_t));
+        return true;
+    }
+    char png_u8[2048];
+    if (!sbw_wide_into_utf8(dir, (uint8_t *)png_u8, sizeof(png_u8))) return false;
+    if (!switchblade_win_icon_extract_png((const uint8_t *)utf8_spec, len, 256u, 256u, true, png_u8)) {
+        return false;
+    }
+    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) return false;
+    if (wcslen(dir) + 1u > cap) return false;
+    memcpy(out, dir, (wcslen(dir) + 1u) * sizeof(wchar_t));
+    return true;
+}
+
+bool gui2_linux_find_desktop_icon(const char *desktop_path, char *out, uint64_t out_sz) {
+    if (!desktop_path || !out || out_sz < 8u) return false;
+    size_t len = strlen(desktop_path);
+    if (len == 0u || len > SBW_MAX_SPEC) return false;
+    wchar_t *w = sbw_utf8_to_wide((const uint8_t *)desktop_path, (uint64_t)len);
+    if (!w) return false;
+    bool ok = false;
+    if (GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES && sbw_wide_is_image(w)) {
+        if ((uint64_t)len + 1u <= out_sz) {
+            memcpy(out, desktop_path, len + 1u);
+            ok = true;
+        }
+    } else {
+        wchar_t png[1024];
+        if (sbw_icon_cache_png(desktop_path, (uint64_t)len, w, png, sizeof(png) / sizeof(png[0]))) {
+            ok = sbw_wide_into_utf8(png, (uint8_t *)out, out_sz);
+        }
+    }
+    free(w);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// App branding icon path (switchblade_mac_app_icon_path)
+// ----------------------------------------------------------------------------
+
+static bool sbw_slug_ok(const uint8_t *slug, uint64_t len) {
+    if (!slug || len == 0u || len > 64u) return false;
+    for (uint64_t i = 0; i < len; i++) {
+        uint8_t c = slug[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) return false;
+        if (c == '.' && i + 1u < len && slug[i + 1u] == '.') return false;
+    }
+    return true;
+}
+
+static bool sbw_known_icon_base(const wchar_t *s) {
+    return _wcsicmp(s, L"vamp") == 0 || _wcsicmp(s, L"velvet") == 0 ||
+           _wcsicmp(s, L"titanium") == 0 || _wcsicmp(s, L"silver") == 0 ||
+           _wcsicmp(s, L"stealth") == 0 || _wcsicmp(s, L"copper") == 0 ||
+           _wcsicmp(s, L"amber") == 0;
+}
+
+static bool sbw_try_icon_in(const wchar_t *dir, const wchar_t *sub, const wchar_t *stem,
+                            uint8_t *out, uint64_t out_cap) {
+    wchar_t path[1024];
+    path[0] = 0;
+    if (!sbw_wcat(path, sizeof(path) / sizeof(path[0]), dir)) return false;
+    if (!sbw_wcat(path, sizeof(path) / sizeof(path[0]), sub)) return false;
+    if (!sbw_wcat(path, sizeof(path) / sizeof(path[0]), stem)) return false;
+    if (!sbw_wcat(path, sizeof(path) / sizeof(path[0]), L".png")) return false;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return false;
+    return sbw_wide_into_utf8(path, out, out_cap);
+}
+
+// Same bundle-ish search as find_bundled_icon_stem() in desktop_mac.m, adapted to Windows:
+// <exe>\icons, <exe>\Resources\icons, up to five parent dirs' assets\icons, cwd\assets\icons,
+// then %LOCALAPPDATA%\Switchblade\icons.
+static bool sbw_find_bundled_icon(const wchar_t *stem, uint8_t *out, uint64_t out_cap) {
+    static const wchar_t *subs[] = { L"\\icons\\", L"\\Resources\\icons\\" };
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        wchar_t *slash = wcsrchr(exe, L'\\');
+        if (slash) {
+            *slash = 0;
+            for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+                if (sbw_try_icon_in(exe, subs[i], stem, out, out_cap)) return true;
+            }
+            wchar_t walk[MAX_PATH];
+            memcpy(walk, exe, (wcslen(exe) + 1u) * sizeof(wchar_t));
+            for (int up = 0; up < 5; up++) {
+                wchar_t *s = wcsrchr(walk, L'\\');
+                if (!s) break;
+                *s = 0;
+                if (!walk[0]) break;
+                if (sbw_try_icon_in(walk, L"\\assets\\icons\\", stem, out, out_cap)) return true;
+            }
+        }
+    }
+    wchar_t cwd[MAX_PATH];
+    DWORD cn = GetCurrentDirectoryW(MAX_PATH, cwd);
+    if (cn > 0u && cn < MAX_PATH && sbw_try_icon_in(cwd, L"\\assets\\icons\\", stem, out, out_cap)) {
+        return true;
+    }
+    PWSTR appdata = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, NULL, &appdata)) && appdata) {
+        wchar_t dir[1024];
+        dir[0] = 0;
+        bool ok = sbw_wcat(dir, sizeof(dir) / sizeof(dir[0]), appdata) &&
+                  sbw_wcat(dir, sizeof(dir) / sizeof(dir[0]), L"\\Switchblade");
+        CoTaskMemFree(appdata);
+        if (ok && sbw_try_icon_in(dir, L"\\icons\\", stem, out, out_cap)) return true;
+    }
+    return false;
+}
+
+uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap) {
+    if (!out || out_cap < 2u || !sbw_slug_ok(slug, slug_len)) return 0u;
+    wchar_t ws[80];
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)slug, (int)slug_len, ws, 79) != (int)slug_len) return 0u;
+    ws[slug_len] = 0;
+
+    wchar_t base_stem[80];
+    bool blood = false;
+    if (_wcsicmp(ws, L"blood") == 0) {
+        wcscpy(base_stem, L"vamp");
+        blood = true;
+    } else if (wcslen(ws) > 6u && _wcsicmp(ws + wcslen(ws) - 6u, L"-blood") == 0) {
+        size_t bl = wcslen(ws) - 6u;
+        memcpy(base_stem, ws, bl * sizeof(wchar_t));
+        base_stem[bl] = 0;
+        blood = true;
+    } else {
+        wcscpy(base_stem, ws);
+    }
+    if (!sbw_known_icon_base(base_stem)) return 0u;
+
+    wchar_t stem[96];
+    if (blood) {
+        wcscpy(stem, base_stem);
+        wcscat(stem, L"-blood");
+        if (sbw_find_bundled_icon(stem, out, out_cap)) return (uint64_t)strlen((const char *)out);
+        if (_wcsicmp(base_stem, L"titanium") == 0 && sbw_find_bundled_icon(L"blood", out, out_cap)) {
+            return (uint64_t)strlen((const char *)out);
+        }
+    }
+    if (sbw_find_bundled_icon(base_stem, out, out_cap)) return (uint64_t)strlen((const char *)out);
+    return 0u;
+}

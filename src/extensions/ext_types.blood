@@ -1,0 +1,262 @@
+/// Core Tier 0 extension types, tint codecs, diagnostic formatting, and RFC-3986 / direct-argv /
+/// AppleScript placeholder substitution.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub struct ExtCmdId {
+    pub raw: u32
+}
+
+@derive(Eq, Copy)
+pub enum ExtTint {
+    Accent,
+    Green,
+    Amber,
+    Red,
+    Blue,
+    Purple,
+    Teal,
+    Gray,
+}
+
+@derive(Eq, Copy)
+pub enum ExtSourceKind {
+    UserExt,
+    ProvidersD,
+    AppBundle,
+    Bundled,
+    Demo,
+}
+
+@derive(Eq)
+pub enum ExtExec {
+    Url { template: str },
+    Argv { argv: Vec<str> },
+    AppleScript { script: str },
+    /// AI command: `template` is sent to the OpenCode server Ask AI uses; `model` is `provider/model` or "".
+    Prompt { template: str, model: str, input: ScriptInput },
+    /// Sandboxed WebAssembly plugin command (`schema = 2`).
+    Wasm { command: str, no_view: bool, inline: bool },
+}
+
+pub struct ExtArgSpec {
+    pub name: str = "arg"
+    pub placeholder: str = "Argument"
+    pub optional: bool = false
+}
+
+@derive(Copy)
+pub struct ExtCapabilities {
+    pub exec: bool = false
+    pub network: bool = false
+    pub clipboard_write: bool = false
+    pub sensitive: bool = false
+}
+
+pub struct ExtCommandSpec {
+    pub name: str = ""
+    pub line: u32 = 1
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub icon: str = ""
+    pub tint: Option<ExtTint> = .None
+    pub keyword: str = ""
+    pub keywords: Vec<str> = []
+    pub mode: ScriptMode = ScriptMode.Compact
+    pub url: str = ""
+    pub argv: Vec<str> = []
+    pub applescript: str = ""
+    pub prompt: str = ""
+    pub model: str = ""
+    pub input: Option<ScriptInput> = .None
+    pub cwd: str = ""
+    pub wasm_no_view: bool = false
+    pub wasm_inline: bool = false
+    pub legacy_ids: Vec<str> = []
+    pub args: Vec<ExtArgSpec> = []
+}
+
+@derive(Eq)
+pub struct ExtWidgetSpec {
+    pub name: str = ""
+    pub title: str = ""
+    pub refresh_s: u32 = 300
+    pub line: u32 = 1
+}
+
+pub struct ExtManifest {
+    pub schema: u32 = 1
+    pub abi: u32 = 1
+    pub version: str = ""
+    pub wasm: str = ""
+    pub slug: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub app: str = ""
+    pub icon: str = ""
+    pub tint: ExtTint = ExtTint.Accent
+    pub legacy_ids: Vec<str> = []
+    pub caps: ExtCapabilities = ExtCapabilities {}
+    pub wasm_grants: plugin.Grants = plugin.Grants {}
+    pub commands: Vec<ExtCommandSpec> = []
+    pub widgets: Vec<ExtWidgetSpec> = []
+}
+
+@derive(Eq, Copy)
+pub enum ExtDiagSeverity {
+    Error,
+    Warning,
+}
+
+pub struct ExtDiagnostic {
+    pub line: u32
+    pub code: str
+    pub severity: ExtDiagSeverity
+    pub message: str
+}
+
+pub struct ExtParseResult {
+    pub manifest: ExtManifest
+    pub diagnostics: Vec<ExtDiagnostic>
+    pub ok: bool
+}
+
+pub struct ExtSubstContext {
+    pub arg: str = ""
+    pub arg_name: str = "arg"
+    pub selection: str = ""
+    pub clipboard: str = ""
+}
+
+priv fn ext_tint_parse(raw: str) -> Option<ExtTint> {
+    let low = std.text.lower(std.text.trim(raw))
+    if low == "accent" { .Some(ExtTint.Accent) }
+    else if low == "green" { .Some(ExtTint.Green) }
+    else if low == "amber" || low == "orange" || low == "yellow" { .Some(ExtTint.Amber) }
+    else if low == "red" { .Some(ExtTint.Red) }
+    else if low == "blue" { .Some(ExtTint.Blue) }
+    else if low == "purple" || low == "violet" { .Some(ExtTint.Purple) }
+    else if low == "teal" || low == "cyan" { .Some(ExtTint.Teal) }
+    else if low == "gray" || low == "grey" || low == "mono" { .Some(ExtTint.Gray) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ext_tint_name(t: ExtTint) -> str {
+    match t {
+        ExtTint.Accent => "accent"
+        ExtTint.Green => "green"
+        ExtTint.Amber => "amber"
+        ExtTint.Red => "red"
+        ExtTint.Blue => "blue"
+        ExtTint.Purple => "purple"
+        ExtTint.Teal => "teal"
+        ExtTint.Gray => "gray"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ext_source_label(s: ExtSourceKind) -> str {
+    match s {
+        ExtSourceKind.UserExt => "user"
+        ExtSourceKind.ProvidersD => "providers.d"
+        ExtSourceKind.AppBundle => "app"
+        ExtSourceKind.Bundled => "bundled"
+        ExtSourceKind.Demo => "demo"
+    }
+}
+
+/// Format one diagnostic as `line:code: message` for CLI and log output.
+priv fn ext_format_diagnostic(d: ExtDiagnostic) -> str {
+    "${d.line}:${d.code}: ${d.message}"
+}
+
+/// Valid `[a-z0-9][a-z0-9_-]*` slug / command identifier (1..64 ASCII bytes).
+@budget(max_heap_allocs: 0)
+priv fn ext_slug_valid(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    let b0 = s.byte(0)
+    if !(std.text.is_ascii_lower(b0) || std.text.is_ascii_digit(b0)) { return false }
+    for i: u64 in 1..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// RFC-3986 unreserved percent-encoding (`[A-Za-z0-9-._~]` stay literal; all other UTF-8 bytes encode as `%XX`).
+priv fn ext_percent_encode_rfc3986(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Component)
+    out
+}
+
+priv fn ext_applescript_escape(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' || b == '"' {
+            buf.push_byte('\\')
+            buf.push_byte(b)
+        } else if b == '\n' {
+            buf.push_str("\\n")
+        } else if b == '\r' {
+            buf.push_str("\\r")
+        } else if b != 0 {
+            buf.push_byte(b)
+        }
+    }
+    bytes_into_str(buf)
+}
+
+priv struct ExtTokenValues { arg_val: str, arg_name: str, sel_val: str, clip_val: str }
+
+priv fn ext_replace_tokens(template: str, vals: ExtTokenValues) -> str {
+    let out = std.text.replace(template, "{arg}", vals.arg_val)
+    out = std.text.replace(out, "{query}", vals.arg_val)
+    if vals.arg_name.len() > 0 && vals.arg_name != "arg" && vals.arg_name != "query" {
+        out = std.text.replace(out, "{${vals.arg_name}}", vals.arg_val)
+    }
+    out = std.text.replace(out, "{selection}", vals.sel_val)
+    out = std.text.replace(out, "{clipboard}", vals.clip_val)
+    out
+}
+
+/// Expand `{arg}`, `{<arg_name>}`, `{query}`, `{selection}`, `{clipboard}` in a URL template with RFC-3986 encoding.
+priv fn ext_expand_url(template: str, ctx: ExtSubstContext) -> str {
+    ext_replace_tokens(template, ExtTokenValues { arg_val: ext_percent_encode_rfc3986(ctx.arg), arg_name: ctx.arg_name.clone(), sel_val: ext_percent_encode_rfc3986(ctx.selection), clip_val: ext_percent_encode_rfc3986(ctx.clipboard) })
+}
+
+priv fn ext_is_exact_arg_token(elem: str, arg_name: str) -> bool {
+    elem == "{arg}" || elem == "{query}" || (arg_name.len() > 0 && elem == "{$arg_name}")
+}
+
+/// Expand placeholders across `argv` elements directly (zero shell splitting, zero percent-encoding).
+/// When `arg_optional` is true and `ctx.arg` is empty, a standalone `{arg}`/`{<name>}` element (and an
+/// immediately preceding `--flag` token without `=`) is omitted cleanly.
+priv fn ext_expand_argv(argv: Vec<str>, ctx: ExtSubstContext, arg_optional: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < argv.len() {
+        if arg_optional && ctx.arg.len() == 0 && i > 0 {
+            let cur = argv[i]
+            if i + 1 < argv.len() && cur.len() >= 2 && cur.byte(0) == '-' && !cur.contains("=")
+                && ext_is_exact_arg_token(argv[i + 1], ctx.arg_name) {
+                i = i + 2
+                continue
+            }
+            if ext_is_exact_arg_token(cur, ctx.arg_name) {
+                i = i + 1
+                continue
+            }
+        }
+        out.push(ext_replace_tokens(argv[i], ExtTokenValues { arg_val: ctx.arg.clone(), arg_name: ctx.arg_name.clone(), sel_val: ctx.selection.clone(), clip_val: ctx.clipboard.clone() }))
+        i = i + 1
+    }
+    out
+}
+
+/// Expand placeholders inside an AppleScript template with backslash/quote escaping.
+priv fn ext_expand_applescript(script: str, ctx: ExtSubstContext) -> str {
+    ext_replace_tokens(script, ExtTokenValues { arg_val: ext_applescript_escape(ctx.arg), arg_name: ctx.arg_name.clone(), sel_val: ext_applescript_escape(ctx.selection), clip_val: ext_applescript_escape(ctx.clipboard) })
+}

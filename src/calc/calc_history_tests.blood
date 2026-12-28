@@ -1,0 +1,291 @@
+/// Unit tests for Calculator History: recording, deduplication and the 100-entry cap, secret
+/// exclusion, the 0600 disk round-trip, and the Calculator History command ranking.
+namespace switchblade
+
+priv fn ch_top_action(cmds: Vec<SystemCmd>, query: str) -> Option<SystemAction> {
+    let rows = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], UsageStore.new(), OverrideStore.new(), query, SearchScope.Root, RootQueryContext { now_s: 1_795_608_000, tz_offset_s: 0, limit: 12 })
+    if rows.len() > 0 && rows[0].kind is DisplayRowKind.Command {
+        Option<SystemAction>.Some(cmd_at(cmds, rows[0].cmd_id).action)
+    } else {
+        Option<SystemAction>.None
+    }
+}
+
+test "history records newest-first, caps at 100, dedupes repeats and filters multi-term" {
+    let h = CalcHistory.new()
+    for i: u64 in 0..110 {
+        CalcHistory.record(mut h, 1000 + i.to_i64(), CalcHistoryEntry { category: "Calculator", expr: "expr-$i", title: "title-$i", copy_text: "copy-$i" })
+    }
+    assert h.items.len() == 100
+    assert h.items[0].expr == "expr-109"
+    assert h.items[99].expr == "expr-10"
+    CalcHistory.record(mut h, 9999, CalcHistoryEntry { category: "Calculator", expr: "expr-50", title: "title-50", copy_text: "copy-50" })
+    assert h.items.len() == 100 && h.items[0].expr == "expr-50" && h.items[0].at_s == 9999
+    let hit = calc_history_filter(h.items, "expr-50 title")
+    assert hit.len() == 1 && hit[0] == 0
+    let blank = calc_history_filter(h.items, "")
+    assert blank.len() == 100
+}
+
+test "candidate check accepts calc and crypto/currency/convert rows but excludes DevTools secrets" {
+    assert row_is_calc_history_candidate(mkrow(DisplayRowKind.Calc, "1440", "Calculator", "1440", "24 * 60", false))
+    assert row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "€45,567.13", "Crypto", "45567.13", "0.5 BTC", false))
+    assert row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "€92.59", "Currency", "92.59", "$100", false))
+    assert row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "22.2222 °C", "Convert", "22.2222", "72 °F", false))
+    assert !row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "ab34…", "Password", "ab34", "pw", true))
+    assert !row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "u1-…", "UUID", "u1", "uuid", false))
+    assert !row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "eJ…", "JWT", "jwt", "jwt", false))
+    assert !row_is_calc_history_candidate(mkrow(DisplayRowKind.Convert, "aGk=", "Base64", "aGk=", "b64", false))
+    assert !row_is_calc_history_candidate(mkrow(DisplayRowKind.Calc, "…", "Calculator", "", "", false))
+}
+
+/// Type `q` into a demo launcher the way a keystroke would, re-showing the panel a copy dismissed.
+priv fn ch_type(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, q: str) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    st.visible = true
+    app_commit_query_edit(mut st, mut vs, host, (q.clone(), q.len(), q.len()))
+}
+
+test "the record hook keeps calc and conversion rows under their category and drops secrets" {
+    provide { AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.home = ""
+        st.calc_history = CalcHistory.new()
+        app_record_calc_history_row(mut st, mkrow(DisplayRowKind.Calc, "1440", "Calculator", "1440", "24 * 60", false), 1000)
+        app_record_calc_history_row(mut st, mkrow(DisplayRowKind.Convert, "€45,567.13", "Crypto", "45567.13", "0.5 BTC", false), 1001)
+        app_record_calc_history_row(mut st, mkrow(DisplayRowKind.Convert, "22.2222 °C", "Convert", "22.2222", "72 °F", false), 1002)
+        assert st.calc_history.items.len() == 3
+        assert st.calc_history.items[0].category == "Convert"
+        assert st.calc_history.items[1].category == "Crypto"
+        app_record_calc_history_row(mut st, mkrow(DisplayRowKind.Convert, "ab34…", "Password", "ab34", "pw", true), 1003)
+        assert st.calc_history.items.len() == 3
+    }
+}
+
+test "copying or pasting a Root answer through its primary action records it, and DevTools secrets never land" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            assert !st.is_live()
+
+            // ↵ on arithmetic copies, dismisses the panel and records a Calculator entry.
+            ch_type(mut st, mut vs, host, "24 * 60")
+            assert st.rows.len() >= 1 && st.rows[0].kind is DisplayRowKind.Calc
+            let calc_copy = primary_action_for_row(st.rows[0], false)
+            assert calc_copy is RowActionKind.CopyResult
+            app_exec_root_action(mut st, mut vs, host, 0, calc_copy, 1000)
+            assert !st.visible
+            assert st.calc_history.items.len() == 1
+            assert st.calc_history.items[0].is_calc() && st.calc_history.items[0].copy_text == "1440"
+            assert st.calc_history.items[0].full_text() == "${st.calc_history.items[0].expr} = 1440"
+
+            // ⌘↵ on a crypto conversion pastes and records a Crypto entry.
+            ch_type(mut st, mut vs, host, "0.5 btc in eur")
+            assert st.rows[0].kind is DisplayRowKind.Convert && st.rows[0].kind_label == "Crypto"
+            let crypto_paste = primary_action_for_row(st.rows[0], true)
+            assert crypto_paste is RowActionKind.PasteClip
+            app_exec_root_action(mut st, mut vs, host, 0, crypto_paste, 1100)
+            assert st.overlay.toast == "Pasted answer"
+            assert st.calc_history.items.len() == 2
+            assert st.calc_history.items[0].category == "Crypto" && st.calc_history.items[0].expr == "0.5 BTC"
+            assert st.calc_history.items[0].title == "€45,567.13" && st.calc_history.items[0].copy_text == "45567.13"
+
+            // ↵ on a currency and a unit conversion copies and records each under its own category.
+            ch_type(mut st, mut vs, host, "$100 to eur")
+            assert st.rows[0].kind is DisplayRowKind.Convert && st.rows[0].kind_label == "Currency"
+            app_exec_root_action(mut st, mut vs, host, 0, primary_action_for_row(st.rows[0], false), 1200)
+            assert st.overlay.toast == "Copied 92.59"
+            assert st.calc_history.items.len() == 3 && st.calc_history.items[0].category == "Currency"
+            ch_type(mut st, mut vs, host, "12 km to mi")
+            assert st.rows[0].kind is DisplayRowKind.Convert && st.rows[0].kind_label == "Convert"
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyResult, 1300)
+            assert st.calc_history.items.len() == 4 && st.calc_history.items[0].category == "Convert"
+
+            // Copying then pasting the same answer again moves it to the top instead of duplicating.
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteClip, 1400)
+            assert st.calc_history.items.len() == 4 && st.calc_history.items[0].category == "Convert"
+
+            // A generated password or UUID is copied and pasted like any answer but never recorded.
+            for secret in ["pw", "uuid"] {
+                ch_type(mut st, mut vs, host, secret)
+                assert st.rows.len() >= 1 && st.rows[0].kind is DisplayRowKind.Convert
+                assert !row_is_calc_history_candidate(st.rows[0])
+                assert primary_action_for_row(st.rows[0], false) is RowActionKind.CopyResult
+                assert primary_action_for_row(st.rows[0], true) is RowActionKind.PasteClip
+                app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyResult, 1500)
+                app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyName, 1600)
+                app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteClip, 1700)
+                assert st.overlay.toast.len() > 0
+            }
+            assert st.calc_history.items.len() == 4
+            for it in st.calc_history.items {
+                assert it.category == "Calculator" || it.category == "Crypto" || it.category == "Currency" || it.category == "Convert"
+            }
+        }
+    }
+}
+
+test "Calculator History actions copy, paste, copy the full line, delete one entry and clear the list" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.CalcHistory)
+            assert st.mode is ViewMode.CalcHistory
+            assert st.calc_history.items.len() == 6 && st.calc_history.filtered.len() == 6
+
+            let acts = build_calc_history_view_actions(st.calc_history, 0)
+            assert acts.len() == 5
+            assert acts[0].kind is RowActionKind.CopyResult && acts[1].kind is RowActionKind.PasteClip && acts[2].kind is RowActionKind.CopyName
+            assert acts[3].kind is RowActionKind.CalcHistoryDelete && acts[4].kind is RowActionKind.CalcHistoryClear
+
+            // ↵ copies the bare answer and ⌘↵ pastes it; the panel stays on the history list.
+            app_calc_history_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, 1000)
+            assert st.overlay.toast == "Copied 45567.13"
+            app_calc_history_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods { cmd: true }, 1100)
+            assert st.overlay.toast == "Pasted answer"
+            assert st.mode is ViewMode.CalcHistory && st.calc_history.items.len() == 6
+
+            // Copy Expression & Answer joins the line the way the row reads: "=" for arithmetic, "→" for conversions.
+            st.selected = 2
+            app_dispatch_picked_action(mut st, mut vs, host, RowActionKind.CopyName, 0, 1200)
+            assert st.overlay.toast == "Copied (1920 * 1080) / 1000000"
+            assert st.calc_history.items[2].full_text() == "(1920 * 1080) / 1000000 = 2.0736"
+            assert st.calc_history.items[3].full_text() == "20% off 149.00 = 119.2"
+            assert st.calc_history.items[0].full_text() == "0.5 BTC → €45,567.13"
+            assert st.calc_history.items[4].full_text() == "72 °F → 22.2222 °C"
+
+            // Delete removes exactly the selected filtered entry, not the row at the same list index.
+            ch_type(mut st, mut vs, host, "eth")
+            assert st.calc_history.filtered.len() == 1 && st.calc_history.items[st.calc_history.filtered[0]].expr == "2.5 ETH"
+            app_dispatch_picked_action(mut st, mut vs, host, RowActionKind.CalcHistoryDelete, 0, 1300)
+            assert st.calc_history.items.len() == 5 && st.calc_history.filtered.len() == 0 && st.selected == 0
+            for it in st.calc_history.items { assert it.expr != "2.5 ETH" }
+            assert st.calc_history.items[0].expr == "0.5 BTC"
+
+            // With nothing selected every per-entry action is a no-op.
+            app_clear_toast(mut st)
+            app_exec_calc_history_action(mut st, host, RowActionKind.CopyResult, 1400)
+            app_exec_calc_history_action(mut st, host, RowActionKind.PasteClip, 1400)
+            app_exec_calc_history_action(mut st, host, RowActionKind.CopyName, 1400)
+            app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryDelete, 1400)
+            assert st.overlay.toast == "" && st.calc_history.items.len() == 5
+            assert build_calc_history_view_actions(st.calc_history, 0).len() == 0
+
+            // Clear empties the list and resets the selection.
+            ch_type(mut st, mut vs, host, "")
+            assert st.calc_history.filtered.len() == 5
+            st.selected = 3
+            app_dispatch_picked_action(mut st, mut vs, host, RowActionKind.CalcHistoryClear, 0, 1500)
+            assert st.calc_history.items.len() == 0 && st.calc_history.filtered.len() == 0 && st.selected == 0
+        }
+    }
+}
+
+test "the history view tells a search with no matches apart from an empty history" {
+    let full_clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    let opts = FrameOptions { mode: ViewMode.CalcHistory, headless: true }
+    provide { TextMeasure.Fixed } {
+        let h = CalcHistory.demo(1_795_608_000)
+        h.filtered = calc_history_filter(h.items, "zzz")
+        assert h.filtered.len() == 0
+        let miss = LauncherViewState.new()
+        render_calc_history_view(mut miss, GlassConfig {}, h, "zzz", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        let miss_txt = bytes_into_str(miss.text)
+        assert std.text.contains(miss_txt, "No matching calculations") && std.text.contains(miss_txt, "Try another expression or result")
+        assert !std.text.contains(miss_txt, "No calculations yet")
+
+        let first = LauncherViewState.new()
+        render_calc_history_view(mut first, GlassConfig {}, CalcHistory.new(), "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        let first_txt = bytes_into_str(first.text)
+        assert std.text.contains(first_txt, "No calculations yet") && std.text.contains(first_txt, "Copy or paste a result to start your history")
+        assert !std.text.contains(first_txt, "No matching calculations")
+
+        let hit = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut hit)
+        h.filtered = calc_history_filter(h.items, "btc")
+        render_calc_history_view(mut hit, GlassConfig {}, h, "btc", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        let hit_txt = bytes_into_str(hit.text)
+        assert std.text.contains(hit_txt, "€45,567.13") && !std.text.contains(hit_txt, "No matching calculations")
+        assert !hit.footer_hits.any(|fh: FooterHit| -> bool { fh.label == "Delete" })
+
+        let all = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut all)
+        h.filtered = calc_history_filter(h.items, "")
+        render_calc_history_view(mut all, GlassConfig {}, h, "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        assert all.footer_hits.any(|fh: FooterHit| -> bool { fh.label == "Delete" })
+    }
+}
+
+test "clicking Calculator History Delete footer hint deletes the selected filtered entry directly" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.CalcHistory)
+            ch_type(mut st, mut vs, host, "eth")
+            assert st.calc_history.filtered.len() == 1
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Delete", 2000)
+            assert st.query == "eth" && st.calc_history.items.len() == 5 && st.calc_history.filtered.len() == 0
+        }
+    }
+}
+
+priv fn mkrow(kind: DisplayRowKind, title: str, label: str, copy_text: str, answer_from: str, sensitive: bool) -> DisplayRow {
+    DisplayRow { kind, title: title.clone(), subtitle: "", kind_label: label.clone(), copy_text: copy_text.clone(), answer_from: answer_from.clone(), sensitive }
+}
+
+test "the calculator history TSV codec round-trips, skips corrupt lines, and caps at 100" {
+    let h = CalcHistory.demo(1_795_608_000)
+    let raw = CalcHistory.encode_tsv(h)
+    assert std.text.starts_with(raw, "SWITCHBLADE_CALC_HISTORY_V1")
+    let back = CalcHistory.decode_tsv(raw)
+    assert back.items.len() == 6
+    assert back.items[0].expr == "0.5 BTC"
+    assert back.items[0].title == "€45,567.13"
+    assert back.items[0].copy_text == "45567.13"
+    assert back.items[5].copy_text == "9100"
+    let h2 = CalcHistory.new()
+    CalcHistory.record(mut h2, 42, CalcHistoryEntry { category: "Calculator", expr: "a\tb\\c", title: "d\ne", copy_text: "f\\g" })
+    let rt = CalcHistory.decode_tsv(CalcHistory.encode_tsv(h2))
+    assert rt.items.len() == 1
+    assert rt.items[0].expr == "a\tb\\c" && rt.items[0].title == "d\ne"
+    let junk = "SWITCHBLADE_CALC_HISTORY_V1\nshort\n1\tOnlyThree\n\n2\tCalc\texpr\ttitle\tcopy\n"
+    let rec = CalcHistory.decode_tsv(junk)
+    assert rec.items.len() == 1
+    assert rec.items[0].category == "Calc"
+}
+
+test "calculator history persists 0600 in an isolated home and reloads identically" {
+    provide { std.sys.Host, AppTest } {
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-calc-history-test-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/Users/demo", tmp)
+        let h = CalcHistory.demo(1_795_608_000)
+        provide { switchblade_host.DesktopHost, Store.Live } { save_calc_history_tsv(iso_home, CalcHistory.encode_tsv(h)) }
+        let path = host_data_path(iso_home, "calc-history.tsv")
+        let stat = std.sys.Fs.lstat(path)?
+        assert stat.kind is std.sys.FileKind.File
+        if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
+        let loaded = CalcHistory.decode_tsv(load_calc_history_tsv(iso_home))
+        assert loaded.items.len() == 6 && loaded.items[0].copy_text == "45567.13"
+    }
+}
+
+test "the Calculator History command ranks top for its keywords and parses its mode alias" {
+    let cmds = builtin_commands()
+    assert cmds.len() == 113
+    assert ch_top_action(cmds, "calculator history") is .Some(SystemAction.OpenCalcHistory)
+    assert ch_top_action(cmds, "calc history") is .Some(SystemAction.OpenCalcHistory)
+    assert cmd_slug(SystemAction.OpenCalcHistory) == "cmd:calc_history"
+    assert ViewMode.parse("calc-history") is .Some(ViewMode.CalcHistory)
+    assert ViewMode.parse("calchistory") is .Some(ViewMode.CalcHistory)
+    assert ctl_mode_name(ViewMode.CalcHistory) == "calc-history"
+}

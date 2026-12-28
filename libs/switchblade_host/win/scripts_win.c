@@ -1,0 +1,2494 @@
+// libs: kernel32.lib user32.lib advapi32.lib shell32.lib ws2_32.lib gdi32.lib
+//
+// Windows implementation of the Switchblade DesktopHost "scripts / extensions / control socket /
+// system commands / color picker" slice. Mirrors libs/gui2/linux/os_linux_scripts.c:
+//   - script scan + async 15 s watchdog runner + TSV result ring (SWITCHBLADE_MENU_SCRIPT_DONE)
+//   - Tier 0 extension manifest / exec resolution / direct-argv async runner
+//   - AF_UNIX control socket (ctl_start / take / reply / stop / call) with the same request framing
+//   - system_command (keep awake, Explorer hidden files, mic mute, eject/dismiss no-ops + Windows extras)
+//   - screen pixel color picker (GDI)
+//   - image and region OCR live in ocr_win.c (Windows.Media.Ocr)
+// Text crosses the ABI as UTF-8 and is converted to UTF-16 at the Win32 boundary.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <winsock2.h>
+#include <windows.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
+#include <aclapi.h>
+#include <shellapi.h>
+#include <winioctl.h>
+#include <objbase.h>
+#include <oleauto.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <wctype.h>
+
+#include "switchblade_abi.h"
+
+// libs/ui/win/shell_win.c exports the event queue; kept as a plain extern so this slice stays
+// linkable in a standalone harness. A weak host->HWND hook lets us refuse work in headless mode
+// exactly like the Linux/macOS shims without hard-coupling to the renderer.
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern void *ui_win_hwnd_for_host(uint64_t host) __attribute__((weak));
+
+#define WB_SCRIPT_OUT_MAX      (32u * 1024u)
+#define WB_SCRIPT_TIMEOUT_MS   15000u
+#define WB_SCRIPT_DETACHED_BIT 512u
+#define WB_SCRIPT_RING_CAP     16
+#define WB_SCRIPT_PATH_MAX     1024u
+#define WB_EXT_PATH_MAX        4096u
+#define WB_ENV_MAX             (64u * 1024u)
+#define WB_STDIN_MAX           (256u * 1024u)
+#define WB_EXT_MANIFEST_MAX    (256u * 1024u)
+#define WB_EXT_MAX_ARGS        64
+#define WB_CTL_MAX_REQ         (64u * 1024u)
+#define WB_CTL_SLOTS           16
+
+// switchblade_mac_system_command ops 1..7 mirror SWITCHBLADE_SYS_OP_*; the Windows build also
+// accepts these app-command extensions for the launcher's session commands (the DesktopHost op
+// parameter is an untyped u64, so no ABI change is required).
+#define WB_SYS_OP_LOCK           8u
+#define WB_SYS_OP_SLEEP          9u
+#define WB_SYS_OP_RESTART        10u
+#define WB_SYS_OP_SHUTDOWN       11u
+#define WB_SYS_OP_LOGOUT         12u
+#define WB_SYS_OP_EMPTY_TRASH    13u
+#define WB_SYS_OP_SLEEP_DISPLAYS 14u
+#define WB_SYS_OP_SCREENSAVER    15u
+#define WB_SYS_OP_DARK_MODE      16u
+#define WB_SYS_OP_SHOW_DESKTOP   17u
+
+// ---------------------------------------------------------------------------
+// UTF-8 <-> UTF-16 and small string helpers
+// ---------------------------------------------------------------------------
+static wchar_t *wb_wcsdup(const wchar_t *s) {
+    if (!s) return NULL;
+    size_t n = wcslen(s);
+    wchar_t *out = (wchar_t *)malloc((n + 1u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, s, (n + 1u) * sizeof(wchar_t));
+    return out;
+}
+
+static wchar_t *wb_wide_n(const uint8_t *s, uint64_t n) {
+    if (!s || n == 0u || n > 0x7fffffffu) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)n, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *out = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)n, out, need) != need) {
+        free(out);
+        return NULL;
+    }
+    out[need] = 0;
+    return out;
+}
+
+static char *wb_utf8_alloc(const wchar_t *w) {
+    if (!w) return NULL;
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (need <= 0) return NULL;
+    char *out = (char *)malloc((size_t)need);
+    if (!out) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, need, NULL, NULL) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static size_t wb_utf8_floor(const uint8_t *bytes, size_t len, size_t max_len) {
+    if (!bytes || len == 0u || max_len == 0u) return 0u;
+    if (max_len >= len) return len;
+    size_t n = max_len;
+    while (n > 0u && (bytes[n] & 0xC0u) == 0x80u) n--;
+    return n;
+}
+
+static uint64_t wb_copy_utf8_out(const char *s, uint8_t *out, uint64_t cap) {
+    if (!s || !out || cap == 0u) return 0u;
+    size_t n = wb_utf8_floor((const uint8_t *)s, strlen(s), (size_t)cap);
+    if (n > 0u) memcpy(out, s, n);
+    if (n < (size_t)cap) out[n] = 0u;
+    return (uint64_t)n;
+}
+
+static bool wb_is_dir(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+}
+
+// Regular file; reparse-point (cloud placeholder) contents are followed.
+static bool wb_file_regular(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+// Regular file that is not itself a reparse point (manifest checks).
+static bool wb_file_plain(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES &&
+           (a & FILE_ATTRIBUTE_DIRECTORY) == 0u &&
+           (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0u;
+}
+
+static wchar_t *wb_join(const wchar_t *a, const wchar_t *b) {
+    if (!a || !b) return NULL;
+    size_t al = wcslen(a), bl = wcslen(b);
+    bool sep = al > 0u && (a[al - 1u] == L'\\' || a[al - 1u] == L'/');
+    wchar_t *out = (wchar_t *)malloc((al + bl + 2u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, a, al * sizeof(wchar_t));
+    if (!sep) out[al++] = L'\\';
+    memcpy(out + al, b, (bl + 1u) * sizeof(wchar_t));
+    return out;
+}
+
+static wchar_t *wb_parent(const wchar_t *path) {
+    if (!path) return NULL;
+    wchar_t *d = wb_wcsdup(path);
+    if (!d) return NULL;
+    wchar_t *slash = wcsrchr(d, L'\\');
+    wchar_t *fwd = wcsrchr(d, L'/');
+    if (fwd && (!slash || fwd > slash)) slash = fwd;
+    if (!slash) {
+        free(d);
+        return wb_wcsdup(L".");
+    }
+    if (slash == d + 2 && d[1] == L':') {
+        slash[1] = 0; // "C:\file" -> "C:\"
+    } else {
+        *slash = 0;
+    }
+    return d;
+}
+
+static wchar_t *wb_env_dup(const wchar_t *name) {
+    DWORD n = GetEnvironmentVariableW(name, NULL, 0);
+    if (n == 0u) return NULL;
+    wchar_t *buf = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!buf) return NULL;
+    DWORD got = GetEnvironmentVariableW(name, buf, n);
+    if (got == 0u || got >= n) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static wchar_t *wb_expand_tilde(const wchar_t *path) {
+    if (!path) return NULL;
+    if (path[0] != L'~' || (path[1] != 0 && path[1] != L'\\' && path[1] != L'/')) return wb_wcsdup(path);
+    wchar_t *home = wb_env_dup(L"USERPROFILE");
+    if (!home) home = wb_env_dup(L"HOME");
+    if (!home) return NULL;
+    wchar_t *out;
+    if (path[1] == 0) {
+        out = wb_wcsdup(home);
+    } else {
+        out = wb_join(home, path + 2);
+    }
+    free(home);
+    return out;
+}
+
+static bool wb_script_ext_ok(const wchar_t *path) {
+    const wchar_t *ext = wcsrchr(path, L'.');
+    if (!ext) return false;
+    return _wcsicmp(ext, L".ps1") == 0 || _wcsicmp(ext, L".cmd") == 0 ||
+           _wcsicmp(ext, L".bat") == 0 || _wcsicmp(ext, L".exe") == 0 ||
+           _wcsicmp(ext, L".com") == 0;
+}
+
+static int wb_cmp_wstrptr(const void *a, const void *b) {
+    const wchar_t *const *pa = (const wchar_t *const *)a;
+    const wchar_t *const *pb = (const wchar_t *const *)b;
+    return _wcsicmp(*pa, *pb);
+}
+
+static uint64_t wb_post_menu(uint64_t host, int32_t a, int32_t b) {
+    if (host == 0u) return 0u;
+    return blood_ui_post_event(host, SWITCHBLADE_EV_MENU, 0u, (int64_t)a, (int64_t)b);
+}
+
+static bool wb_headless(uint64_t host) {
+    if (host == 0u) return true;
+    if (!ui_win_hwnd_for_host) return false;
+    return ui_win_hwnd_for_host(host) == NULL;
+}
+
+// ---------------------------------------------------------------------------
+// Script result ring (16 slots, mirrors OsLinStrRing with SRWLOCK)
+// ---------------------------------------------------------------------------
+typedef struct {
+    SRWLOCK lock;
+    char *items[WB_SCRIPT_RING_CAP];
+    int head;
+    int tail;
+    int count;
+} WbStrRing;
+
+static WbStrRing g_script_ring = { SRWLOCK_INIT, { 0 }, 0, 0, 0 };
+
+static void wb_ring_push(WbStrRing *r, char *rec) {
+    if (!rec) return;
+    AcquireSRWLockExclusive(&r->lock);
+    if (r->count >= WB_SCRIPT_RING_CAP) {
+        ReleaseSRWLockExclusive(&r->lock);
+        free(rec);
+        return;
+    }
+    r->items[r->tail] = rec;
+    r->tail = (r->tail + 1) % WB_SCRIPT_RING_CAP;
+    r->count++;
+    ReleaseSRWLockExclusive(&r->lock);
+}
+
+static uint64_t wb_ring_drain(WbStrRing *r, uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    AcquireSRWLockExclusive(&r->lock);
+    if (r->count <= 0) {
+        ReleaseSRWLockExclusive(&r->lock);
+        return 0u;
+    }
+    char *rec = r->items[r->head];
+    r->items[r->head] = NULL;
+    r->head = (r->head + 1) % WB_SCRIPT_RING_CAP;
+    r->count--;
+    ReleaseSRWLockExclusive(&r->lock);
+    if (!rec) return 0u;
+    size_t len = strlen(rec);
+    size_t n = wb_utf8_floor((const uint8_t *)rec, len, (size_t)cap);
+    if (n > 0u) memcpy(buf, rec, n);
+    if (n < (size_t)cap) buf[n] = 0u;
+    free(rec);
+    return (uint64_t)n;
+}
+
+// exit\tmode\t<escaped tag>\t<escaped raw> - identical escaping to os_linux_scripts.c.
+static char *wb_record(int exit_code, uint64_t mode, const char *tag, const char *raw) {
+    size_t tag_len = strlen(tag);
+    size_t raw_len = strlen(raw);
+    size_t cap = raw_len * 2u + tag_len * 2u + 64u;
+    char *rec = (char *)malloc(cap);
+    if (!rec) return NULL;
+    size_t o = (size_t)snprintf(rec, cap, "%d\t%llu\t", exit_code, (unsigned long long)mode);
+    for (size_t i = 0; i < tag_len && o + 3u < cap; i++) {
+        char ch = tag[i];
+        if (ch == '\\') { rec[o++] = '\\'; rec[o++] = '\\'; }
+        else if (ch == '\t' || ch == '\r' || ch == '\n') { rec[o++] = ' '; }
+        else { rec[o++] = ch; }
+    }
+    if (o + 1u < cap) rec[o++] = '\t';
+    for (size_t i = 0; i < raw_len && o + 2u < cap; i++) {
+        char ch = raw[i];
+        if (ch == '\\') { rec[o++] = '\\'; rec[o++] = '\\'; }
+        else if (ch == '\n') { rec[o++] = '\\'; rec[o++] = 'n'; }
+        else if (ch == '\t') { rec[o++] = '\\'; rec[o++] = 't'; }
+        else if (ch != '\r' && ch != '\0') { rec[o++] = ch; }
+    }
+    rec[o] = '\0';
+    return rec;
+}
+
+// ---------------------------------------------------------------------------
+// Script scanning
+// ---------------------------------------------------------------------------
+uint64_t switchblade_mac_scan_scripts(const uint8_t *d, uint64_t dl, uint8_t *b, uint64_t c) {
+    if (!d || dl == 0u || dl >= WB_SCRIPT_PATH_MAX || !b || c == 0u) return 0u;
+    wchar_t *dir = wb_wide_n(d, dl);
+    if (!dir) return 0u;
+    wchar_t *pattern = wb_join(dir, L"*");
+    if (!pattern) {
+        free(dir);
+        return 0u;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(dir);
+        return 0u;
+    }
+    wchar_t **items = (wchar_t **)malloc(256u * sizeof(wchar_t *));
+    if (!items) {
+        FindClose(h);
+        free(dir);
+        return 0u;
+    }
+    size_t count = 0u, cap_items = 256u;
+    do {
+        if (fd.cFileName[0] == 0 || fd.cFileName[0] == L'.') continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+        if (!wb_script_ext_ok(fd.cFileName)) continue;
+        if (wcspbrk(fd.cFileName, L"\t\r\n") != NULL) continue;
+        if (count >= 8192u) break;
+        if (count == cap_items) {
+            size_t next = cap_items * 2u;
+            if (next > 8192u) next = 8192u;
+            wchar_t **grown = (wchar_t **)realloc(items, next * sizeof(wchar_t *));
+            if (!grown) break;
+            items = grown;
+            cap_items = next;
+        }
+        wchar_t *full = wb_join(dir, fd.cFileName);
+        if (!full) break;
+        items[count++] = full;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    free(dir);
+    if (count > 1u) qsort(items, count, sizeof(wchar_t *), wb_cmp_wstrptr);
+    size_t off = 0u;
+    for (size_t i = 0; i < count; i++) {
+        char *u = wb_utf8_alloc(items[i]);
+        if (u) {
+            size_t ulen = strlen(u);
+            if (ulen > 0u && off + ulen + 1u < (size_t)c) {
+                memcpy(b + off, u, ulen);
+                off += ulen;
+                b[off++] = '\n';
+            }
+            free(u);
+        }
+        free(items[i]);
+    }
+    free(items);
+    return (uint64_t)off;
+}
+
+// ---------------------------------------------------------------------------
+// Command line builder
+// ---------------------------------------------------------------------------
+typedef struct {
+    wchar_t *p;
+    size_t len;
+    size_t cap;
+    bool oom;
+} WbWStr;
+
+static void wb_wstr_reserve(WbWStr *s, size_t add) {
+    if (s->oom) return;
+    size_t need = s->len + add + 1u;
+    if (need <= s->cap) return;
+    size_t next = s->cap ? s->cap : 128u;
+    while (next < need) next *= 2u;
+    wchar_t *grown = (wchar_t *)realloc(s->p, next * sizeof(wchar_t));
+    if (!grown) {
+        s->oom = true;
+        return;
+    }
+    s->p = grown;
+    s->cap = next;
+}
+
+static void wb_wstr_puts(WbWStr *s, const wchar_t *text) {
+    if (!text || s->oom) return;
+    size_t n = wcslen(text);
+    wb_wstr_reserve(s, n);
+    if (s->oom) return;
+    memcpy(s->p + s->len, text, (n + 1u) * sizeof(wchar_t));
+    s->len += n;
+}
+
+static void wb_wstr_putc(WbWStr *s, wchar_t ch) {
+    wb_wstr_reserve(s, 1u);
+    if (s->oom) return;
+    s->p[s->len++] = ch;
+    s->p[s->len] = 0;
+}
+
+// MSVCRT argv quoting: wrap in quotes, escape embedded quotes, double trailing backslashes.
+static void wb_wstr_quoted(WbWStr *s, const wchar_t *arg) {
+    if (!arg || s->oom) return;
+    wb_wstr_putc(s, L'"');
+    size_t backslashes = 0u;
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'\\') {
+            backslashes++;
+        } else if (*p == L'"') {
+            for (size_t i = 0; i < backslashes * 2u + 1u; i++) wb_wstr_putc(s, L'\\');
+            wb_wstr_putc(s, L'"');
+            backslashes = 0u;
+        } else {
+            for (size_t i = 0; i < backslashes; i++) wb_wstr_putc(s, L'\\');
+            backslashes = 0u;
+            wb_wstr_putc(s, *p);
+        }
+    }
+    for (size_t i = 0; i < backslashes * 2u; i++) wb_wstr_putc(s, L'\\');
+    wb_wstr_putc(s, L'"');
+}
+
+// Leaves simple argv tokens bare so cmd.exe still sees switches like /c unquoted.
+static bool wb_arg_needs_quote(const wchar_t *arg) {
+    if (!arg[0]) return true;
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L' ' || *p == L'\t' || *p == L'"' || *p == L'&' || *p == L'|' ||
+            *p == L'<' || *p == L'>' || *p == L'^' || *p == L'(' || *p == L')') return true;
+    }
+    return false;
+}
+
+static void wb_wstr_arg(WbWStr *s, const wchar_t *arg) {
+    if (!arg || s->oom) return;
+    if (wb_arg_needs_quote(arg)) wb_wstr_quoted(s, arg);
+    else wb_wstr_puts(s, arg);
+}
+
+static wchar_t *wb_wstr_finish(WbWStr *s) {
+    if (s->oom || !s->p) {
+        free(s->p);
+        s->p = NULL;
+        return NULL;
+    }
+    return s->p;
+}
+
+static wchar_t *wb_comspec(void) {
+    // Strictly resolve cmd.exe from System32 (never ComSpec or an unqualified PATH lookup).
+    wchar_t sys[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        wchar_t *exe = wb_join(sys, L"cmd.exe");
+        if (exe && wb_file_regular(exe)) return exe;
+        free(exe);
+    }
+    return NULL;
+}
+
+// True when `path` ends with .bat or .cmd after trimming trailing dots/spaces (Win32 path folding).
+static bool wb_is_batch_path(const wchar_t *path) {
+    if (!path) return false;
+    size_t n = wcslen(path);
+    while (n > 0u && (path[n - 1u] == L'.' || path[n - 1u] == L' ')) n--;
+    if (n < 4u) return false;
+    const wchar_t *tail = path + (n - 4u);
+    return _wcsnicmp(tail, L".cmd", 4u) == 0 || _wcsnicmp(tail, L".bat", 4u) == 0;
+}
+
+// Fail closed on characters cmd.exe cannot safely keep literal inside "..." (BatBadBut).
+static bool wb_cmd_token_safe(const wchar_t *s) {
+    if (!s) return false;
+    for (const wchar_t *p = s; *p; p++) {
+        if (*p == L'"' || *p == L'%' || *p == L'\r' || *p == L'\n') return false;
+    }
+    return true;
+}
+
+static bool wb_cmd_arg_needs_quote(const wchar_t *arg) {
+    if (!arg[0]) return true;
+    for (const wchar_t *p = arg; *p; p++) {
+        wchar_t c = *p;
+        if (iswspace(c) || c == L'&' || c == L'|' || c == L'<' || c == L'>' ||
+            c == L'^' || c == L'(' || c == L')' || c == L';' || c == L',' || c == L'=') {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Wrap a validated (quote/percent/CR/LF-free) token in literal double quotes for cmd.exe /s /c.
+// Never uses backslash-quote escaping because cmd.exe does not treat backslash as an escape.
+static void wb_wstr_cmd_quoted(WbWStr *s, const wchar_t *arg) {
+    wb_wstr_putc(s, L'"');
+    wb_wstr_puts(s, arg);
+    wb_wstr_putc(s, L'"');
+}
+
+static void wb_wstr_cmd_arg(WbWStr *s, const wchar_t *arg) {
+    if (wb_cmd_arg_needs_quote(arg)) wb_wstr_cmd_quoted(s, arg);
+    else wb_wstr_puts(s, arg);
+}
+
+static wchar_t *wb_find_powershell(void) {
+    wchar_t sys[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        wchar_t *dir = wb_join(sys, L"WindowsPowerShell");
+        if (dir) {
+            wchar_t *v = wb_join(dir, L"v1.0");
+            free(dir);
+            if (v) {
+                wchar_t *exe = wb_join(v, L"powershell.exe");
+                free(v);
+                if (exe && wb_file_regular(exe)) return exe;
+                free(exe);
+            }
+        }
+    }
+    wchar_t *path = wb_env_dup(L"PATH");
+    if (path) {
+        wchar_t *cursor = path;
+        while (*cursor) {
+            wchar_t *semi = wcschr(cursor, L';');
+            size_t len = semi ? (size_t)(semi - cursor) : wcslen(cursor);
+            if (len > 0u && len < 1024u) {
+                wchar_t *dir = (wchar_t *)malloc((len + 1u) * sizeof(wchar_t));
+                if (dir) {
+                    memcpy(dir, cursor, len * sizeof(wchar_t));
+                    dir[len] = 0;
+                    wchar_t *exe = wb_join(dir, L"powershell.exe");
+                    free(dir);
+                    if (exe && wb_file_regular(exe)) {
+                        free(path);
+                        return exe;
+                    }
+                    free(exe);
+                }
+            }
+            if (!semi) break;
+            cursor = semi + 1;
+        }
+        free(path);
+    }
+    return NULL;
+}
+
+// Build (lpApplicationName, lpCommandLine) for a script path + optional single argument.
+static bool wb_build_script_cmd(const wchar_t *script, const wchar_t *arg,
+                                wchar_t **app_out, wchar_t **cmd_out) {
+    *app_out = NULL;
+    *cmd_out = NULL;
+    const wchar_t *ext = wcsrchr(script, L'.');
+    WbWStr s;
+    memset(&s, 0, sizeof(s));
+    wchar_t *app = NULL;
+    if (ext && _wcsicmp(ext, L".ps1") == 0) {
+        app = wb_find_powershell();
+        if (!app) return false;
+        wb_wstr_quoted(&s, app);
+        wb_wstr_puts(&s, L" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ");
+        wb_wstr_quoted(&s, script);
+        if (arg && arg[0]) {
+            wb_wstr_putc(&s, L' ');
+            wb_wstr_quoted(&s, arg);
+        }
+    } else if (wb_is_batch_path(script)) {
+        if (!wb_cmd_token_safe(script) || (arg && !wb_cmd_token_safe(arg))) return false;
+        app = wb_comspec();
+        if (!app) return false;
+        wb_wstr_cmd_quoted(&s, app);
+        wb_wstr_puts(&s, L" /d /v:off /s /c \"");
+        wb_wstr_cmd_quoted(&s, script);
+        if (arg && arg[0]) {
+            wb_wstr_putc(&s, L' ');
+            wb_wstr_cmd_arg(&s, arg);
+        }
+        wb_wstr_putc(&s, L'"');
+    } else {
+        app = wb_wcsdup(script);
+        if (!app) return false;
+        wb_wstr_quoted(&s, script);
+        if (arg && arg[0]) {
+            wb_wstr_putc(&s, L' ');
+            wb_wstr_quoted(&s, arg);
+        }
+    }
+    wchar_t *cmd = wb_wstr_finish(&s);
+    if (!cmd) {
+        free(app);
+        return false;
+    }
+    *app_out = app;
+    *cmd_out = cmd;
+    return true;
+}
+
+// Build (lpApplicationName, lpCommandLine) for a resolved executable + argv tail. .cmd/.bat/.ps1
+// are wrapped with their interpreter just like wb_build_script_cmd.
+static bool wb_build_argv_command(const wchar_t *exe, wchar_t *const *tail, int tail_count,
+                                  wchar_t **app_out, wchar_t **cmd_out) {
+    *app_out = NULL;
+    *cmd_out = NULL;
+    const wchar_t *ext = wcsrchr(exe, L'.');
+    bool is_cmd = wb_is_batch_path(exe);
+    bool is_ps1 = ext && _wcsicmp(ext, L".ps1") == 0;
+    WbWStr s;
+    memset(&s, 0, sizeof(s));
+    wchar_t *app = NULL;
+    if (is_cmd) {
+        if (!wb_cmd_token_safe(exe)) return false;
+        for (int i = 0; i < tail_count; i++) {
+            if (!tail || !wb_cmd_token_safe(tail[i])) return false;
+        }
+        app = wb_comspec();
+        if (!app) return false;
+        wb_wstr_cmd_quoted(&s, app);
+        wb_wstr_puts(&s, L" /d /v:off /s /c \"");
+        wb_wstr_cmd_quoted(&s, exe);
+        for (int i = 0; i < tail_count; i++) {
+            wb_wstr_putc(&s, L' ');
+            wb_wstr_cmd_arg(&s, tail[i]);
+        }
+        wb_wstr_putc(&s, L'"');
+    } else if (is_ps1) {
+        app = wb_find_powershell();
+        if (!app) return false;
+        wb_wstr_quoted(&s, app);
+        wb_wstr_puts(&s, L" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ");
+        wb_wstr_quoted(&s, exe);
+        for (int i = 0; i < tail_count; i++) {
+            wb_wstr_putc(&s, L' ');
+            wb_wstr_arg(&s, tail[i]);
+        }
+    } else {
+        app = wb_wcsdup(exe);
+        if (!app) return false;
+        wb_wstr_quoted(&s, exe);
+        for (int i = 0; i < tail_count; i++) {
+            wb_wstr_putc(&s, L' ');
+            wb_wstr_arg(&s, tail[i]);
+        }
+    }
+    wchar_t *cmd = wb_wstr_finish(&s);
+    if (!cmd) {
+        free(app);
+        return false;
+    }
+    *app_out = app;
+    *cmd_out = cmd;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Working directory + environment block
+// ---------------------------------------------------------------------------
+static wchar_t *wb_home_dir(void) {
+    wchar_t *home = wb_env_dup(L"USERPROFILE");
+    if (home && wb_is_dir(home)) return home;
+    free(home);
+    return NULL;
+}
+
+static wchar_t *wb_choose_cwd(const wchar_t *raw, const wchar_t *file, bool detached) {
+    if (raw && raw[0]) {
+        wchar_t *cwd = wb_expand_tilde(raw);
+        if (cwd && wb_is_dir(cwd)) return cwd;
+        free(cwd);
+    }
+    if (!detached && file) {
+        wchar_t *parent = wb_parent(file);
+        if (parent && wb_is_dir(parent)) return parent;
+        free(parent);
+    }
+    return wb_home_dir();
+}
+
+static int wb_cmp_envptr(const void *a, const void *b) {
+    const wchar_t *const *pa = (const wchar_t *const *)a;
+    const wchar_t *const *pb = (const wchar_t *const *)b;
+    return _wcsicmp(*pa, *pb);
+}
+
+static bool wb_env_name_is(const wchar_t *entry, const wchar_t *name) {
+    size_t n = wcslen(name);
+    return _wcsnicmp(entry, name, n) == 0 && entry[n] == L'=';
+}
+
+static wchar_t *wb_env_pair(const wchar_t *name, const wchar_t *value) {
+    size_t nl = wcslen(name), vl = wcslen(value);
+    wchar_t *out = (wchar_t *)malloc((nl + vl + 2u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, name, nl * sizeof(wchar_t));
+    out[nl] = L'=';
+    memcpy(out + nl + 1u, value, (vl + 1u) * sizeof(wchar_t));
+    return out;
+}
+
+// Sorted CREATE_UNICODE_ENVIRONMENT block with SWITCHBLADE_ARG / SWITCHBLADE_SELECTION replaced.
+static wchar_t *wb_build_env(const wchar_t *arg, const wchar_t *sel) {
+    LPWCH base = GetEnvironmentStringsW();
+    if (!base) return NULL;
+    size_t cap = 64u, count = 0u;
+    wchar_t **items = (wchar_t **)malloc(cap * sizeof(wchar_t *));
+    if (!items) {
+        FreeEnvironmentStringsW(base);
+        return NULL;
+    }
+    for (wchar_t *p = base; *p; p += wcslen(p) + 1u) {
+        if (wb_env_name_is(p, L"SWITCHBLADE_ARG") || wb_env_name_is(p, L"SWITCHBLADE_SELECTION")) continue;
+        if (count == cap) {
+            wchar_t **grown = (wchar_t **)realloc(items, cap * 2u * sizeof(wchar_t *));
+            if (!grown) break;
+            items = grown;
+            cap *= 2u;
+        }
+        items[count++] = p;
+    }
+    wchar_t *extra_arg = (arg && arg[0]) ? wb_env_pair(L"SWITCHBLADE_ARG", arg) : NULL;
+    wchar_t *extra_sel = (sel && sel[0]) ? wb_env_pair(L"SWITCHBLADE_SELECTION", sel) : NULL;
+    if ((extra_arg || extra_sel) && count + 2u > cap) {
+        wchar_t **grown = (wchar_t **)realloc(items, (count + 2u) * sizeof(wchar_t *));
+        if (grown) {
+            items = grown;
+            cap = count + 2u;
+        }
+    }
+    if (extra_arg && count < cap) items[count++] = extra_arg;
+    if (extra_sel && count < cap) items[count++] = extra_sel;
+    if (count > 1u) qsort(items, count, sizeof(wchar_t *), wb_cmp_envptr);
+    size_t total = 1u;
+    for (size_t i = 0; i < count; i++) total += wcslen(items[i]) + 1u;
+    wchar_t *block = (wchar_t *)malloc(total * sizeof(wchar_t));
+    if (block) {
+        wchar_t *o = block;
+        for (size_t i = 0; i < count; i++) {
+            size_t n = wcslen(items[i]) + 1u;
+            memcpy(o, items[i], n * sizeof(wchar_t));
+            o += n;
+        }
+        *o = 0;
+    }
+    free(extra_arg);
+    free(extra_sel);
+    free(items);
+    FreeEnvironmentStringsW(base);
+    return block;
+}
+
+// ---------------------------------------------------------------------------
+// Process execution
+// ---------------------------------------------------------------------------
+typedef struct {
+    HANDLE h;
+    const uint8_t *data;
+    size_t len;
+} WbStdinWriter;
+
+static DWORD WINAPI wb_stdin_thread(LPVOID ptr) {
+    WbStdinWriter *w = (WbStdinWriter *)ptr;
+    size_t off = 0u;
+    while (off < w->len) {
+        DWORD chunk = (w->len - off) > 65536u ? 65536u : (DWORD)(w->len - off);
+        DWORD wrote = 0u;
+        if (!WriteFile(w->h, w->data + off, chunk, &wrote, NULL) || wrote == 0u) break;
+        off += (size_t)wrote;
+    }
+    CloseHandle(w->h);
+    free(w);
+    return 0u;
+}
+
+static char *wb_last_error_utf8(DWORD err) {
+    LPWSTR msg = NULL;
+    DWORD n = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPWSTR)&msg, 0u, NULL);
+    if (n == 0u || !msg) {
+        char tmp[96];
+        snprintf(tmp, sizeof(tmp), "Windows error %lu", (unsigned long)err);
+        size_t len = strlen(tmp);
+        char *out = (char *)malloc(len + 1u);
+        if (out) memcpy(out, tmp, len + 1u);
+        return out;
+    }
+    size_t len = wcslen(msg);
+    while (len > 0u && (msg[len - 1u] == L'\r' || msg[len - 1u] == L'\n' || msg[len - 1u] == L' ')) msg[--len] = 0;
+    char *out = wb_utf8_alloc(msg);
+    LocalFree(msg);
+    return out;
+}
+
+// Decode captured bytes: UTF-16LE BOM, valid UTF-8, else the OEM console code page (cmd.exe).
+static char *wb_decode_output(const uint8_t *raw, size_t n) {
+    if (!raw || n == 0u) {
+        char *empty = (char *)malloc(1u);
+        if (empty) empty[0] = 0;
+        return empty;
+    }
+    if (n >= 2u && raw[0] == 0xFFu && raw[1] == 0xFEu) {
+        size_t units = (n - 2u) / 2u;
+        wchar_t *w = (wchar_t *)malloc((units + 1u) * sizeof(wchar_t));
+        if (w) {
+            for (size_t i = 0; i < units; i++) {
+                w[i] = (wchar_t)((uint16_t)raw[2u + i * 2u] | ((uint16_t)raw[3u + i * 2u] << 8));
+            }
+            w[units] = 0;
+            char *out = wb_utf8_alloc(w);
+            free(w);
+            if (out) return out;
+        }
+    }
+    bool valid_utf8 = true;
+    size_t i = 0u;
+    while (i < n) {
+        unsigned char c = raw[i];
+        size_t extra;
+        if (c < 0x80u) extra = 0u;
+        else if ((c & 0xE0u) == 0xC0u) extra = 1u;
+        else if ((c & 0xF0u) == 0xE0u) extra = 2u;
+        else if ((c & 0xF8u) == 0xF0u) extra = 3u;
+        else { valid_utf8 = false; break; }
+        if (i + extra >= n) { valid_utf8 = false; break; }
+        for (size_t k = 1u; k <= extra; k++) {
+            if ((raw[i + k] & 0xC0u) != 0x80u) { valid_utf8 = false; break; }
+        }
+        if (!valid_utf8) break;
+        i += extra + 1u;
+    }
+    if (valid_utf8) {
+        char *out = (char *)malloc(n + 1u);
+        if (!out) return NULL;
+        memcpy(out, raw, n);
+        out[n] = 0;
+        return out;
+    }
+    static const UINT kPages[3] = { CP_OEMCP, CP_ACP, 437u };
+    for (size_t pi = 0; pi < 3u; pi++) {
+        UINT page = kPages[pi];
+        if ((int)n > 0x7fffffff) break;
+        int need = MultiByteToWideChar(page, 0, (const char *)raw, (int)n, NULL, 0);
+        if (need <= 0) continue;
+        wchar_t *w = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(wchar_t));
+        if (!w) continue;
+        if (MultiByteToWideChar(page, 0, (const char *)raw, (int)n, w, need) == need) {
+            w[need] = 0;
+            char *out = wb_utf8_alloc(w);
+            free(w);
+            if (out) return out;
+        } else {
+            free(w);
+        }
+    }
+    char *out = (char *)malloc(n + 1u);
+    if (!out) return NULL;
+    memcpy(out, raw, n);
+    out[n] = 0;
+    return out;
+}
+
+// Runs app/cmdline, captures merged stdout+stderr (<= 32 KiB), writes stdin, enforces 15 s.
+// Returns false only when the process could not be started; *out_text then holds the error.
+static bool wb_run_capture(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
+                           const wchar_t *env, const uint8_t *stdin_buf, size_t stdin_len,
+                           char **out_text, int *out_code) {
+    *out_text = NULL;
+    *out_code = 127;
+    HANDLE in_r = INVALID_HANDLE_VALUE, in_w = INVALID_HANDLE_VALUE;
+    HANDLE out_r = INVALID_HANDLE_VALUE, out_w = INVALID_HANDLE_VALUE;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0u) || !CreatePipe(&out_r, &out_w, &sa, 0u)) {
+        DWORD err = GetLastError();
+        if (in_r != INVALID_HANDLE_VALUE) CloseHandle(in_r);
+        if (in_w != INVALID_HANDLE_VALUE) CloseHandle(in_w);
+        if (out_r != INVALID_HANDLE_VALUE) CloseHandle(out_r);
+        if (out_w != INVALID_HANDLE_VALUE) CloseHandle(out_w);
+        *out_text = wb_last_error_utf8(err);
+        return false;
+    }
+    (void)SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0u);
+    (void)SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0u);
+
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in_r;
+    si.StartupInfo.hStdOutput = out_w;
+    si.StartupInfo.hStdError = out_w;
+    SIZE_T attr_size = 0u;
+    (void)InitializeProcThreadAttributeList(NULL, 1u, 0u, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    if (attr_size > 0u) attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0u, attr_size);
+    bool attr_ok = false;
+    if (attrs && InitializeProcThreadAttributeList(attrs, 1u, 0u, &attr_size)) {
+        HANDLE inherit[2] = { in_r, out_w };
+        attr_ok = UpdateProcThreadAttribute(attrs, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                            inherit, sizeof(inherit), NULL, NULL) != FALSE;
+        if (!attr_ok) DeleteProcThreadAttributeList(attrs);
+    }
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    BOOL ok = FALSE;
+    if (attr_ok) {
+        ok = CreateProcessW(app, cmdline, NULL, NULL, TRUE,
+                            flags | EXTENDED_STARTUPINFO_PRESENT, (LPVOID)env, cwd,
+                            (LPSTARTUPINFOW)&si, &pi);
+    }
+    if (!ok) {
+        if (attr_ok) {
+            DeleteProcThreadAttributeList(attrs);
+            attr_ok = false;
+        }
+        STARTUPINFOW si2;
+        memset(&si2, 0, sizeof(si2));
+        si2.cb = sizeof(si2);
+        si2.dwFlags = STARTF_USESTDHANDLES;
+        si2.hStdInput = in_r;
+        si2.hStdOutput = out_w;
+        si2.hStdError = out_w;
+        ok = CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, (LPVOID)env, cwd, &si2, &pi);
+    }
+    if (attrs) {
+        if (attr_ok) DeleteProcThreadAttributeList(attrs);
+        HeapFree(GetProcessHeap(), 0u, attrs);
+    }
+    if (!ok) {
+        DWORD err = GetLastError();
+        CloseHandle(in_r);
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        CloseHandle(out_w);
+        *out_text = wb_last_error_utf8(err);
+        return false;
+    }
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    CloseHandle(pi.hThread);
+    pi.hThread = NULL;
+
+    HANDLE writer = NULL;
+    if (stdin_len > 0u && stdin_buf) {
+        WbStdinWriter *w = (WbStdinWriter *)malloc(sizeof(WbStdinWriter));
+        if (w) {
+            w->h = in_w;
+            w->data = stdin_buf;
+            w->len = stdin_len;
+            writer = CreateThread(NULL, 0u, wb_stdin_thread, w, 0u, NULL);
+            if (writer) {
+                in_w = INVALID_HANDLE_VALUE;
+            } else {
+                free(w);
+            }
+        }
+    }
+    if (in_w != INVALID_HANDLE_VALUE) CloseHandle(in_w);
+
+    uint8_t *raw = (uint8_t *)malloc(WB_SCRIPT_OUT_MAX);
+    size_t got = 0u;
+    bool timed_out = false;
+    uint64_t deadline = GetTickCount64() + WB_SCRIPT_TIMEOUT_MS;
+    for (;;) {
+        DWORD avail = 0u;
+        if (raw && PeekNamedPipe(out_r, NULL, 0u, NULL, &avail, NULL) && avail > 0u) {
+            char tmp[4096];
+            DWORD want = avail > (DWORD)sizeof(tmp) ? (DWORD)sizeof(tmp) : avail;
+            DWORD read_n = 0u;
+            if (!ReadFile(out_r, tmp, want, &read_n, NULL) || read_n == 0u) break;
+            size_t room = got < WB_SCRIPT_OUT_MAX ? WB_SCRIPT_OUT_MAX - got : 0u;
+            size_t copy = (size_t)read_n < room ? (size_t)read_n : room;
+            if (copy > 0u) {
+                memcpy(raw + got, tmp, copy);
+                got += copy;
+            }
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 0u) == WAIT_OBJECT_0) {
+            if (!raw || !PeekNamedPipe(out_r, NULL, 0u, NULL, &avail, NULL) || avail == 0u) break;
+            continue;
+        }
+        if (GetTickCount64() >= deadline) {
+            timed_out = true;
+            (void)TerminateProcess(pi.hProcess, 124u);
+            (void)WaitForSingleObject(pi.hProcess, 2000u);
+            break;
+        }
+        Sleep(10u);
+    }
+    CloseHandle(out_r);
+
+    DWORD exit_code = 124u;
+    if (!timed_out && WaitForSingleObject(pi.hProcess, 2000u) != WAIT_OBJECT_0) {
+        (void)TerminateProcess(pi.hProcess, 124u);
+        (void)WaitForSingleObject(pi.hProcess, 2000u);
+        timed_out = true;
+    }
+    (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (timed_out) exit_code = 124u;
+    CloseHandle(pi.hProcess);
+    if (writer) {
+        (void)WaitForSingleObject(writer, 2000u);
+        CloseHandle(writer);
+    }
+
+    char *text = wb_decode_output(raw, got);
+    free(raw);
+    if (!text) {
+        text = (char *)malloc(1u);
+        if (text) text[0] = 0;
+    }
+    if (timed_out && text) {
+        const char prefix[] = "Timed out after 15 s\n";
+        size_t plen = sizeof(prefix) - 1u;
+        size_t tlen = strlen(text);
+        char *joined = (char *)malloc(plen + tlen + 1u);
+        if (joined) {
+            memcpy(joined, prefix, plen);
+            memcpy(joined + plen, text, tlen + 1u);
+            free(text);
+            text = joined;
+        }
+    }
+    *out_text = text;
+    *out_code = (int)exit_code;
+    return true;
+}
+
+static bool wb_spawn_detached(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
+                              const wchar_t *env) {
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    bool nul_inherit = false;
+    if (nul != INVALID_HANDLE_VALUE) {
+        (void)SetHandleInformation(nul, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        nul_inherit = true;
+    }
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    if (nul_inherit) {
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = nul;
+        si.StartupInfo.hStdOutput = nul;
+        si.StartupInfo.hStdError = nul;
+    }
+    SIZE_T attr_size = 0u;
+    (void)InitializeProcThreadAttributeList(NULL, 1u, 0u, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    if (attr_size > 0u) attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0u, attr_size);
+    bool attr_ok = false;
+    if (attrs && nul_inherit && InitializeProcThreadAttributeList(attrs, 1u, 0u, &attr_size)) {
+        HANDLE inherit[1] = { nul };
+        attr_ok = UpdateProcThreadAttribute(attrs, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                            inherit, sizeof(inherit), NULL, NULL) != FALSE;
+        if (!attr_ok) DeleteProcThreadAttributeList(attrs);
+    }
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+    BOOL ok = FALSE;
+    if (attr_ok) {
+        ok = CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags | EXTENDED_STARTUPINFO_PRESENT,
+                            (LPVOID)env, cwd, (LPSTARTUPINFOW)&si, &pi);
+    }
+    if (!ok) {
+        if (attr_ok) {
+            DeleteProcThreadAttributeList(attrs);
+            attr_ok = false;
+        }
+        STARTUPINFOW si2;
+        memset(&si2, 0, sizeof(si2));
+        si2.cb = sizeof(si2);
+        if (nul_inherit) {
+            si2.dwFlags = STARTF_USESTDHANDLES;
+            si2.hStdInput = nul;
+            si2.hStdOutput = nul;
+            si2.hStdError = nul;
+        }
+        ok = CreateProcessW(app, cmdline, NULL, NULL, nul_inherit, flags, (LPVOID)env, cwd, &si2, &pi);
+    }
+    if (attrs) {
+        if (attr_ok) DeleteProcThreadAttributeList(attrs);
+        HeapFree(GetProcessHeap(), 0u, attrs);
+    }
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    return ok != FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// Async run job
+// ---------------------------------------------------------------------------
+typedef struct {
+    uint64_t host;
+    uint64_t mode;
+    char tag[WB_SCRIPT_PATH_MAX];
+    wchar_t *app;
+    wchar_t *cmdline;
+    wchar_t *cwd;
+    wchar_t *env;
+    uint8_t *stdin_buf;
+    size_t stdin_len;
+} WbScriptJob;
+
+static void wb_job_free(WbScriptJob *j) {
+    if (!j) return;
+    free(j->app);
+    free(j->cmdline);
+    free(j->cwd);
+    free(j->env);
+    free(j->stdin_buf);
+    free(j);
+}
+
+static uint8_t *wb_dup_stdin(const uint8_t *src, uint64_t len, size_t *out_len) {
+    *out_len = 0u;
+    if (!src || len == 0u) return NULL;
+    size_t n = wb_utf8_floor(src, (size_t)len, WB_STDIN_MAX);
+    if (n == 0u) return NULL;
+    uint8_t *buf = (uint8_t *)malloc(n);
+    if (!buf) return NULL;
+    memcpy(buf, src, n);
+    *out_len = n;
+    return buf;
+}
+
+static DWORD WINAPI wb_script_thread(LPVOID ptr) {
+    WbScriptJob *j = (WbScriptJob *)ptr;
+    char *text = NULL;
+    int code = 127;
+    if (!wb_run_capture(j->app, j->cmdline, j->cwd, j->env, j->stdin_buf, j->stdin_len, &text, &code)) {
+        code = 127;
+        if (!text) text = wb_utf8_alloc(L"Could not start command");
+    }
+    if (!text) text = wb_utf8_alloc(L"Out of memory");
+    char *rec = wb_record(code, j->mode, j->tag, text ? text : "");
+    wb_ring_push(&g_script_ring, rec);
+    wb_post_menu(j->host, SWITCHBLADE_MENU_SCRIPT_DONE, 0);
+    free(text);
+    wb_job_free(j);
+    return 0u;
+}
+
+static bool wb_start_job_thread(WbScriptJob *j) {
+    HANDLE th = CreateThread(NULL, 0u, wb_script_thread, j, 0u, NULL);
+    if (!th) {
+        wb_job_free(j);
+        return false;
+    }
+    CloseHandle(th);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Script runner
+// ---------------------------------------------------------------------------
+uint64_t switchblade_mac_run_script(
+    uint64_t host,
+    const uint8_t *p, uint64_t pl,
+    uint64_t m,
+    const uint8_t *arg, uint64_t arg_len,
+    const uint8_t *stdin_text, uint64_t stdin_len,
+    const uint8_t *cwd, uint64_t cwd_len,
+    const uint8_t *sel, uint64_t sel_len
+) {
+    if (wb_headless(host) || !p || pl == 0u || pl >= WB_SCRIPT_PATH_MAX || cwd_len >= WB_SCRIPT_PATH_MAX) return 0u;
+    wchar_t *wpath = wb_wide_n(p, pl);
+    if (!wpath) return 0u;
+    if (!wb_script_ext_ok(wpath) || !wb_file_regular(wpath)) {
+        free(wpath);
+        return 0u;
+    }
+    wchar_t *warg = (arg && arg_len > 0u) ? wb_wide_n(arg, wb_utf8_floor(arg, (size_t)arg_len, WB_ENV_MAX)) : NULL;
+    wchar_t *wcwd = (cwd && cwd_len > 0u) ? wb_wide_n(cwd, cwd_len) : NULL;
+    wchar_t *wsel = (sel && sel_len > 0u) ? wb_wide_n(sel, wb_utf8_floor(sel, (size_t)sel_len, WB_ENV_MAX)) : NULL;
+    bool detached = (m & WB_SCRIPT_DETACHED_BIT) != 0u;
+    wchar_t *app = NULL, *cmdline = NULL;
+    if (!wb_build_script_cmd(wpath, warg, &app, &cmdline)) {
+        free(wpath); free(warg); free(wcwd); free(wsel);
+        return 0u;
+    }
+    wchar_t *job_cwd = wb_choose_cwd(wcwd, wpath, detached);
+    wchar_t *env = wb_build_env(warg, wsel);
+
+    if (detached) {
+        bool ok = wb_spawn_detached(app, cmdline, job_cwd, env);
+        free(app); free(cmdline); free(job_cwd); free(env);
+        free(wpath); free(warg); free(wcwd); free(wsel);
+        return ok ? 1u : 0u;
+    }
+
+    WbScriptJob *j = (WbScriptJob *)calloc(1u, sizeof(WbScriptJob));
+    if (!j) {
+        free(app); free(cmdline); free(job_cwd); free(env);
+        free(wpath); free(warg); free(wcwd); free(wsel);
+        return 0u;
+    }
+    j->host = host;
+    j->mode = m;
+    char *tag_utf8 = wb_utf8_alloc(wpath);
+    if (tag_utf8) {
+        size_t n = wb_utf8_floor((const uint8_t *)tag_utf8, strlen(tag_utf8), sizeof(j->tag) - 1u);
+        memcpy(j->tag, tag_utf8, n);
+        j->tag[n] = 0;
+        free(tag_utf8);
+    }
+    j->app = app;
+    j->cmdline = cmdline;
+    j->cwd = job_cwd;
+    j->env = env;
+    j->stdin_buf = wb_dup_stdin(stdin_text, stdin_len, &j->stdin_len);
+    free(wpath);
+    free(warg);
+    free(wcwd);
+    free(wsel);
+    return wb_start_job_thread(j) ? 1u : 0u;
+}
+
+uint64_t switchblade_mac_script_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host;
+    return wb_ring_drain(&g_script_ring, buf, cap);
+}
+
+// ---------------------------------------------------------------------------
+// Tier 0 extensions
+// ---------------------------------------------------------------------------
+uint64_t switchblade_mac_ext_read_manifest(const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t out_cap) {
+    if (!path || path_len == 0u || path_len >= WB_EXT_PATH_MAX || !out || out_cap == 0u) return 0u;
+    wchar_t *wpath = wb_wide_n(path, path_len);
+    if (!wpath) return 0u;
+    if (!wb_file_plain(wpath)) {
+        free(wpath);
+        return 0u;
+    }
+    HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return 0u;
+    FILE_ATTRIBUTE_TAG_INFO info;
+    memset(&info, 0, sizeof(info));
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info)) ||
+        (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u ||
+        (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ||
+        (info.FileAttributes & FILE_ATTRIBUTE_DEVICE) != 0u) {
+        CloseHandle(h);
+        return 0u;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        (uint64_t)size.QuadPart > WB_EXT_MANIFEST_MAX || (uint64_t)size.QuadPart > out_cap) {
+        CloseHandle(h);
+        return 0u;
+    }
+    uint64_t want = (uint64_t)size.QuadPart;
+    uint64_t got = 0u;
+    while (got < want) {
+        DWORD chunk = (want - got) > 0x40000000u ? 0x40000000u : (DWORD)(want - got);
+        DWORD read_n = 0u;
+        if (!ReadFile(h, out + got, chunk, &read_n, NULL)) {
+            CloseHandle(h);
+            return 0u;
+        }
+        if (read_n == 0u) break;
+        got += read_n;
+    }
+    CloseHandle(h);
+    return got;
+}
+
+uint64_t switchblade_mac_ext_verify_app_bundle(const uint8_t *app_path, uint64_t app_len) {
+    if (!app_path || app_len == 0u || app_len >= WB_EXT_PATH_MAX) return 0u;
+    wchar_t *wpath = wb_wide_n(app_path, app_len);
+    if (!wpath) return 0u;
+    DWORD a = GetFileAttributesW(wpath);
+    free(wpath);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0u;
+    if ((a & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) return 0u;
+    if ((a & FILE_ATTRIBUTE_DEVICE) != 0u) return 0u;
+    return 1u;
+}
+
+// Try dir\name, then dir\name<ext> for each PATHEXT entry when name has no extension.
+static wchar_t *wb_try_candidate(const wchar_t *dir, const wchar_t *name, const wchar_t *pathext) {
+    wchar_t *cand = wb_join(dir, name);
+    if (cand && wb_file_regular(cand)) return cand;
+    free(cand);
+    if (!pathext) return NULL;
+    const wchar_t *p = pathext;
+    while (*p) {
+        const wchar_t *semi = wcschr(p, L';');
+        size_t el = semi ? (size_t)(semi - p) : wcslen(p);
+        if (el > 0u) {
+            size_t nl = wcslen(name);
+            wchar_t *joined = (wchar_t *)malloc((nl + el + 1u) * sizeof(wchar_t));
+            if (joined) {
+                memcpy(joined, name, nl * sizeof(wchar_t));
+                memcpy(joined + nl, p, el * sizeof(wchar_t));
+                joined[nl + el] = 0;
+                cand = wb_join(dir, joined);
+                free(joined);
+                if (cand && wb_file_regular(cand)) return cand;
+                free(cand);
+            }
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return NULL;
+}
+
+// Regular-file PATH + PATHEXT resolution (used by ext_check_exec and ext_run_argv).
+static wchar_t *wb_resolve_exec(const wchar_t *bin, const wchar_t *app_path) {
+    if (!bin || !bin[0] || wcscmp(bin, L".") == 0 || wcscmp(bin, L"..") == 0) return NULL;
+    bool explicit_path = wcschr(bin, L'\\') != NULL || wcschr(bin, L'/') != NULL || bin[0] == L'~' ||
+                         (bin[1] == L':' && ((bin[0] >= L'A' && bin[0] <= L'Z') ||
+                                             (bin[0] >= L'a' && bin[0] <= L'z')));
+    if (explicit_path) {
+        wchar_t *cand = wb_expand_tilde(bin);
+        if (cand && wb_file_regular(cand)) return cand;
+        free(cand);
+        return NULL;
+    }
+    wchar_t *pathext = wb_env_dup(L"PATHEXT");
+    if (!pathext) pathext = wb_wcsdup(L".COM;.EXE;.BAT;.CMD;.PS1");
+    wchar_t *found = NULL;
+    if (app_path && app_path[0]) {
+        if (wb_is_dir(app_path)) {
+            found = wb_try_candidate(app_path, bin, pathext);
+            if (!found) {
+                wchar_t *appbin = wb_join(app_path, L"bin");
+                if (appbin) {
+                    found = wb_try_candidate(appbin, bin, pathext);
+                    free(appbin);
+                }
+            }
+        } else if (wb_file_regular(app_path)) {
+            wchar_t *parent = wb_parent(app_path);
+            if (parent) {
+                found = wb_try_candidate(parent, bin, pathext);
+                free(parent);
+            }
+        }
+    }
+    if (!found) {
+        wchar_t *path = wb_env_dup(L"PATH");
+        if (path) {
+            wchar_t *cursor = path;
+            while (*cursor && !found) {
+                wchar_t *semi = wcschr(cursor, L';');
+                size_t len = semi ? (size_t)(semi - cursor) : wcslen(cursor);
+                if (len > 0u && len < 4096u) {
+                    wchar_t *dir = (wchar_t *)malloc((len + 1u) * sizeof(wchar_t));
+                    if (dir) {
+                        memcpy(dir, cursor, len * sizeof(wchar_t));
+                        dir[len] = 0;
+                        found = wb_try_candidate(dir, bin, pathext);
+                        free(dir);
+                    }
+                }
+                if (!semi) break;
+                cursor = semi + 1;
+            }
+            free(path);
+        }
+    }
+    free(pathext);
+    return found;
+}
+
+uint64_t switchblade_mac_ext_check_exec(
+    const uint8_t *bin, uint64_t bin_len,
+    const uint8_t *app_path, uint64_t app_len,
+    uint8_t *resolved_out, uint64_t out_cap
+) {
+    if (!bin || bin_len == 0u || bin_len >= 1024u) return 0u;
+    wchar_t *b = wb_wide_n(bin, bin_len);
+    if (!b) return 0u;
+    wchar_t *a = (app_path && app_len > 0u && app_len < WB_EXT_PATH_MAX) ? wb_wide_n(app_path, app_len) : NULL;
+    wchar_t *found = wb_resolve_exec(b, a);
+    free(b);
+    free(a);
+    if (!found) return 0u;
+    if (!resolved_out || out_cap == 0u) {
+        free(found);
+        return 1u;
+    }
+    char *u = wb_utf8_alloc(found);
+    free(found);
+    if (!u) return 0u;
+    uint64_t n = wb_copy_utf8_out(u, resolved_out, out_cap);
+    free(u);
+    return n;
+}
+
+typedef struct {
+    uint64_t host;
+    uint64_t mode;
+    char tag[512];
+    wchar_t **argv;
+    int argc;
+    wchar_t *cwd;
+    wchar_t *sel;
+    wchar_t *app_path;
+    uint8_t *stdin_buf;
+    size_t stdin_len;
+} WbExtJob;
+
+static void wb_ext_job_free(WbExtJob *j) {
+    if (!j) return;
+    if (j->argv) {
+        for (int i = 0; i < j->argc; i++) free(j->argv[i]);
+        free(j->argv);
+    }
+    free(j->cwd);
+    free(j->sel);
+    free(j->app_path);
+    free(j->stdin_buf);
+    free(j);
+}
+
+static void wb_push_not_found(const char *tag, uint64_t mode, const wchar_t *name, uint64_t host) {
+    char *u = wb_utf8_alloc(name);
+    size_t cap = (u ? strlen(u) : 0u) + 32u;
+    char *text = (char *)malloc(cap);
+    if (text) snprintf(text, cap, "Command not found: %s", u ? u : "");
+    char *rec = wb_record(127, mode, tag, text ? text : "Command not found");
+    wb_ring_push(&g_script_ring, rec);
+    wb_post_menu(host, SWITCHBLADE_MENU_SCRIPT_DONE, 0);
+    free(text);
+    free(u);
+}
+
+static DWORD WINAPI wb_ext_thread(LPVOID ptr) {
+    WbExtJob *j = (WbExtJob *)ptr;
+    wchar_t *exe = wb_resolve_exec(j->argv[0], j->app_path);
+    if (!exe) {
+        wb_push_not_found(j->tag, j->mode, j->argv[0], j->host);
+        wb_ext_job_free(j);
+        return 0u;
+    }
+    char *text = NULL;
+    int code = 127;
+    wchar_t *app = NULL, *cmd = NULL;
+    if (!wb_build_argv_command(exe, j->argv + 1, j->argc - 1, &app, &cmd)) {
+        text = wb_utf8_alloc(L"Could not build command line");
+        code = 127;
+    } else {
+        wchar_t *cwd = wb_choose_cwd(j->cwd, exe, false);
+        wchar_t *env = wb_build_env(NULL, j->sel);
+        if (!wb_run_capture(app, cmd, cwd, env, j->stdin_buf, j->stdin_len, &text, &code)) code = 127;
+        free(cwd);
+        free(env);
+    }
+    free(app);
+    free(cmd);
+    free(exe);
+    if (!text) text = wb_utf8_alloc(L"Out of memory");
+    char *rec = wb_record(code, j->mode, j->tag, text ? text : "");
+    wb_ring_push(&g_script_ring, rec);
+    wb_post_menu(j->host, SWITCHBLADE_MENU_SCRIPT_DONE, 0);
+    free(text);
+    wb_ext_job_free(j);
+    return 0u;
+}
+
+uint64_t switchblade_mac_ext_run_argv(
+    uint64_t host,
+    const uint8_t *tag, uint64_t tag_len,
+    const uint8_t *argv_nul, uint64_t argv_len,
+    uint64_t mode_code,
+    const uint8_t *stdin_text, uint64_t stdin_len,
+    const uint8_t *cwd, uint64_t cwd_len,
+    const uint8_t *sel, uint64_t sel_len,
+    const uint8_t *app_path, uint64_t app_len
+) {
+    if (wb_headless(host) || !tag || tag_len == 0u || tag_len >= 512u || !argv_nul || argv_len == 0u ||
+        argv_len > WB_ENV_MAX || cwd_len >= WB_EXT_PATH_MAX) return 0u;
+    WbExtJob *j = (WbExtJob *)calloc(1u, sizeof(WbExtJob));
+    if (!j) return 0u;
+    j->host = host;
+    j->mode = mode_code;
+    size_t tn = wb_utf8_floor(tag, (size_t)tag_len, sizeof(j->tag) - 1u);
+    memcpy(j->tag, tag, tn);
+    j->tag[tn] = 0;
+    j->argv = (wchar_t **)calloc((size_t)WB_EXT_MAX_ARGS + 1u, sizeof(wchar_t *));
+    if (!j->argv) {
+        wb_ext_job_free(j);
+        return 0u;
+    }
+    uint64_t start = 0u;
+    for (uint64_t i = 0u; i <= argv_len && j->argc < WB_EXT_MAX_ARGS; i++) {
+        if (i == argv_len || argv_nul[i] == 0u) {
+            if (i == argv_len && start == argv_len) break;
+            size_t seg = (size_t)(i - start);
+            wchar_t *item = seg > 0u ? wb_wide_n(argv_nul + start, seg) : wb_wcsdup(L"");
+            if (!item) {
+                wb_ext_job_free(j);
+                return 0u;
+            }
+            j->argv[j->argc++] = item;
+            start = i + 1u;
+        }
+    }
+    if (j->argc == 0 || !j->argv[0][0]) {
+        wb_ext_job_free(j);
+        return 0u;
+    }
+    j->cwd = (cwd && cwd_len > 0u) ? wb_wide_n(cwd, cwd_len) : NULL;
+    j->sel = (sel && sel_len > 0u) ? wb_wide_n(sel, wb_utf8_floor(sel, (size_t)sel_len, WB_ENV_MAX)) : NULL;
+    j->app_path = (app_path && app_len > 0u && app_len < WB_EXT_PATH_MAX) ? wb_wide_n(app_path, app_len) : NULL;
+    j->stdin_buf = wb_dup_stdin(stdin_text, stdin_len, &j->stdin_len);
+    HANDLE th = CreateThread(NULL, 0u, wb_ext_thread, j, 0u, NULL);
+    if (!th) {
+        wb_ext_job_free(j);
+        return 0u;
+    }
+    CloseHandle(th);
+    return 1u;
+}
+
+// ---------------------------------------------------------------------------
+// Color picker (GDI screen pixel)
+// ---------------------------------------------------------------------------
+typedef struct {
+    uint64_t host;
+} WbColorJob;
+
+static DWORD WINAPI wb_color_thread(LPVOID ptr) {
+    WbColorJob *j = (WbColorJob *)ptr;
+    uint64_t host = j->host;
+    free(j);
+    bool was_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    uint64_t deadline = GetTickCount64() + 120000u;
+    for (;;) {
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) break;
+        bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (!was_down && down) {
+            POINT pt;
+            if (GetCursorPos(&pt)) {
+                HDC dc = GetDC(NULL);
+                if (dc) {
+                    COLORREF c = GetPixel(dc, pt.x, pt.y);
+                    ReleaseDC(NULL, dc);
+                    if (c != CLR_INVALID) {
+                        int32_t packed = (int32_t)((GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c));
+                        wb_post_menu(host, SWITCHBLADE_MENU_COLOR_PICKED, packed);
+                        return 0u;
+                    }
+                }
+            }
+            break;
+        }
+        was_down = down;
+        if (GetTickCount64() >= deadline) break;
+        Sleep(15u);
+    }
+    wb_post_menu(host, SWITCHBLADE_MENU_COLOR_CANCELLED, 0);
+    return 0u;
+}
+
+uint64_t switchblade_mac_pick_color(uint64_t h) {
+    if (h == 0u) return 0u;
+    WbColorJob *j = (WbColorJob *)malloc(sizeof(WbColorJob));
+    if (!j) return 0u;
+    j->host = h;
+    HANDLE th = CreateThread(NULL, 0u, wb_color_thread, j, 0u, NULL);
+    if (!th) {
+        free(j);
+        return 0u;
+    }
+    CloseHandle(th);
+    return 1u;
+}
+
+// ---------------------------------------------------------------------------
+// OCR lives in ocr_win.c (Windows.Media.Ocr via the WinRT C ABI); this slice does not define it.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// system_command
+// ---------------------------------------------------------------------------
+static SRWLOCK g_sys_lock = SRWLOCK_INIT;
+static bool g_keep_awake = false;
+
+static uint64_t wb_keep_awake_status(void) {
+    AcquireSRWLockShared(&g_sys_lock);
+    bool on = g_keep_awake;
+    ReleaseSRWLockShared(&g_sys_lock);
+    return on ? 1u : 0u;
+}
+
+static uint64_t wb_keep_awake_toggle(void) {
+    AcquireSRWLockExclusive(&g_sys_lock);
+    uint64_t out = 0u;
+    if (g_keep_awake) {
+        if (SetThreadExecutionState(ES_CONTINUOUS)) {
+            g_keep_awake = false;
+            out = 1u;
+        }
+    } else {
+        if (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0u) {
+            g_keep_awake = true;
+            out = 2u;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_sys_lock);
+    return out;
+}
+
+static bool wb_hidden_files_show(void) {
+    HKEY key = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER,
+                            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                            0u, KEY_READ, &key);
+    if (rc != ERROR_SUCCESS) return false;
+    DWORD value = 2u, size = sizeof(value), type = 0u;
+    rc = RegQueryValueExW(key, L"Hidden", NULL, &type, (LPBYTE)&value, &size);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(value)) return false;
+    return value == 1u;
+}
+
+static uint64_t wb_hidden_files_status(void) {
+    return wb_hidden_files_show() ? 2u : 1u;
+}
+
+static uint64_t wb_hidden_files_toggle(void) {
+    bool show = !wb_hidden_files_show();
+    HKEY key = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER,
+                              L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                              0u, NULL, 0u, KEY_SET_VALUE, NULL, &key, NULL);
+    if (rc != ERROR_SUCCESS) return 0u;
+    DWORD value = show ? 1u : 2u;
+    rc = RegSetValueExW(key, L"Hidden", 0u, REG_DWORD, (const BYTE *)&value, sizeof(value));
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS) return 0u;
+    (void)SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0u,
+                              (LPARAM)L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                              SMTO_ABORTIFHUNG, 1000u, NULL);
+    return show ? 2u : 1u;
+}
+
+// SetSuspendState lives in powrprof.dll; loaded dynamically so the portable link line stays small.
+typedef BOOLEAN (WINAPI *WbSetSuspendStateFn)(BOOLEAN, BOOLEAN, BOOLEAN);
+
+static BOOLEAN wb_set_suspend_state(void) {
+    HMODULE mod = LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) return FALSE;
+    WbSetSuspendStateFn fn = (WbSetSuspendStateFn)(void *)GetProcAddress(mod, "SetSuspendState");
+    BOOLEAN ok = fn ? fn(FALSE, TRUE, FALSE) : FALSE;
+    FreeLibrary(mod);
+    return ok;
+}
+
+static bool wb_shutdown_privilege(void) {
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return false;
+    TOKEN_PRIVILEGES tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.PrivilegeCount = 1u;
+    if (!LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid)) {
+        CloseHandle(token);
+        return false;
+    }
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    SetLastError(ERROR_SUCCESS);
+    BOOL ok = AdjustTokenPrivileges(token, FALSE, &tp, 0u, NULL, NULL);
+    DWORD err = GetLastError();
+    CloseHandle(token);
+    return ok != FALSE && err == ERROR_SUCCESS;
+}
+
+extern uint64_t switchblade_win_toggle_mic_mute(void);
+// ---------------------------------------------------------------------------
+// Windows session actions: monitors, screen saver, theme, desktop and disk eject
+// ---------------------------------------------------------------------------
+
+// SC_MONITORPOWER turns the displays off; the shell handles it for a broadcast.
+static bool wb_sleep_displays(void) {
+    DWORD_PTR result = 0u;
+    LRESULT sent = SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER,
+                                       (LPARAM)2, SMTO_ABORTIFHUNG, 1500u, &result);
+    return sent != 0;
+}
+
+// Start the user's configured .scr in screensaver mode; false when none is configured.
+static bool wb_start_screensaver(void) {
+    wchar_t path[1024];
+    path[0] = 0;
+    HKEY key = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0u, KEY_READ, &key);
+    if (rc == ERROR_SUCCESS) {
+        DWORD type = 0u, size = (DWORD)sizeof(path);
+        rc = RegQueryValueExW(key, L"SCRNSAVE.EXE", NULL, &type, (LPBYTE)path, &size);
+        RegCloseKey(key);
+        if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || size < sizeof(wchar_t)) {
+            path[0] = 0;
+        } else {
+            DWORD chars = size / (DWORD)sizeof(wchar_t);
+            if (chars > 0u) path[chars - 1u] = 0;
+            path[1023] = 0;
+            if (type == REG_EXPAND_SZ) {
+                wchar_t expanded[1024];
+                DWORD n = ExpandEnvironmentStringsW(path, expanded, 1024u);
+                if (n > 0u && n <= 1024u) {
+                    memcpy(path, expanded, (size_t)n * sizeof(wchar_t));
+                    path[1023] = 0;
+                }
+            }
+        }
+    }
+    if (path[0]) {
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            SHELLEXECUTEINFOW ei;
+            memset(&ei, 0, sizeof(ei));
+            ei.cbSize = sizeof(ei);
+            ei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            ei.lpVerb = L"open";
+            ei.lpFile = path;
+            ei.lpParameters = L"/s";
+            ei.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&ei) != FALSE;
+        }
+    }
+    return false;
+}
+
+static bool wb_personalize_read(const wchar_t *name, DWORD *out) {
+    HKEY key = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER,
+                            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                            0u, KEY_READ, &key);
+    if (rc != ERROR_SUCCESS) return false;
+    DWORD value = 0u, size = sizeof(value), type = 0u;
+    rc = RegQueryValueExW(key, name, NULL, &type, (LPBYTE)&value, &size);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(value)) return false;
+    *out = value;
+    return true;
+}
+
+static bool wb_personalize_write(const wchar_t *name, DWORD value) {
+    HKEY key = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER,
+                              L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                              0u, NULL, 0u, KEY_SET_VALUE, NULL, &key, NULL);
+    if (rc != ERROR_SUCCESS) return false;
+    rc = RegSetValueExW(key, name, 0u, REG_DWORD, (const BYTE *)&value, sizeof(value));
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+// Toggle app and system light mode together, then tell running apps the immersive theme changed.
+static bool wb_toggle_dark_mode(void) {
+    DWORD apps = 1u;
+    bool have = wb_personalize_read(L"AppsUseLightTheme", &apps);
+    bool dark = have && apps == 0u;
+    DWORD light = dark ? 1u : 0u;
+    if (!wb_personalize_write(L"AppsUseLightTheme", light)) return false;
+    (void)wb_personalize_write(L"SystemUsesLightTheme", light);
+    (void)SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0u,
+                              (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 1500u, NULL);
+    return true;
+}
+
+// Shell.Application.ToggleDesktop is the documented Show Desktop entry point; Win+D is the
+// supported keyboard fallback when the shell's COM object is unavailable.
+static bool wb_toggle_desktop_com(void) {
+    HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool uninit = SUCCEEDED(init);
+    CLSID clsid;
+    IDispatch *dispatch = NULL;
+    bool ok = false;
+    if (SUCCEEDED(CLSIDFromProgID(L"Shell.Application", &clsid)) &&
+        SUCCEEDED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&dispatch)) &&
+        dispatch) {
+        OLECHAR name[] = L"ToggleDesktop";
+        LPOLESTR names[1] = { name };
+        DISPID id = 0;
+        if (SUCCEEDED(dispatch->lpVtbl->GetIDsOfNames(dispatch, &IID_NULL, names, 1, LOCALE_USER_DEFAULT, &id))) {
+            DISPPARAMS args;
+            VARIANT result;
+            memset(&args, 0, sizeof(args));
+            VariantInit(&result);
+            ok = SUCCEEDED(dispatch->lpVtbl->Invoke(dispatch, id, &IID_NULL, LOCALE_USER_DEFAULT,
+                                                    DISPATCH_METHOD, &args, &result, NULL, NULL));
+            VariantClear(&result);
+        }
+        dispatch->lpVtbl->Release(dispatch);
+    }
+    if (uninit) CoUninitialize();
+    return ok;
+}
+
+static bool wb_toggle_desktop_keys(void) {
+    INPUT in[4];
+    memset(in, 0, sizeof(in));
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = VK_LWIN;
+    in[1].type = INPUT_KEYBOARD;
+    in[1].ki.wVk = (WORD)'D';
+    in[2].type = INPUT_KEYBOARD;
+    in[2].ki.wVk = (WORD)'D';
+    in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD;
+    in[3].ki.wVk = VK_LWIN;
+    in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    if (SendInput(4u, in, (int)sizeof(INPUT)) == 4u) return true;
+    // A partial injection can leave Win or D down; release both before reporting failure.
+    INPUT up[2];
+    memset(up, 0, sizeof(up));
+    up[0].type = INPUT_KEYBOARD;
+    up[0].ki.wVk = (WORD)'D';
+    up[0].ki.dwFlags = KEYEVENTF_KEYUP;
+    up[1].type = INPUT_KEYBOARD;
+    up[1].ki.wVk = VK_LWIN;
+    up[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    (void)SendInput(2u, up, (int)sizeof(INPUT));
+    return false;
+}
+
+static bool wb_toggle_desktop(void) {
+    return wb_toggle_desktop_com() || wb_toggle_desktop_keys();
+}
+
+static bool wb_volume_is_usb(wchar_t letter) {
+    wchar_t dev[7] = { L'\\', L'\\', L'.', L'\\', letter, L':', 0 };
+    HANDLE h = CreateFileW(dev, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    STORAGE_PROPERTY_QUERY query;
+    memset(&query, 0, sizeof(query));
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+    BYTE desc[1024];
+    DWORD bytes = 0u;
+    bool usb = false;
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &query, (DWORD)sizeof(query),
+                        desc, (DWORD)sizeof(desc), &bytes, NULL) &&
+        bytes >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+        const STORAGE_DEVICE_DESCRIPTOR *d = (const STORAGE_DEVICE_DESCRIPTOR *)(const void *)desc;
+        usb = d->BusType == BusTypeUsb;
+    }
+    CloseHandle(h);
+    return usb;
+}
+
+// Lock the volume so no file writes race the eject, request media ejection, then always unlock.
+// Anything in use refuses the lock and is left untouched: no forced removal.
+static bool wb_eject_volume(wchar_t letter) {
+    wchar_t dev[7] = { L'\\', L'\\', L'.', L'\\', letter, L':', 0 };
+    HANDLE h = CreateFileW(dev, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(dev, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD bytes = 0u;
+    if (!DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL, 0u, NULL, 0u, &bytes, NULL)) {
+        CloseHandle(h);
+        return false;
+    }
+    bool ejected = DeviceIoControl(h, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0u, NULL, 0u, &bytes, NULL) != 0;
+    (void)DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, NULL, 0u, NULL, 0u, &bytes, NULL);
+    CloseHandle(h);
+    return ejected;
+}
+
+// Count and eject every removable volume plus external USB fixed disks, never the system drive.
+static uint64_t wb_eject_all_disks(void) {
+    DWORD mask = GetLogicalDrives();
+    wchar_t windir[MAX_PATH];
+    wchar_t system_letter = 0;
+    if (GetWindowsDirectoryW(windir, MAX_PATH) > 0u) system_letter = (wchar_t)towupper(windir[0]);
+    uint64_t count = 0u;
+    for (wchar_t letter = L'A'; letter <= L'Z'; letter++) {
+        if ((mask & (1u << (unsigned)(letter - L'A'))) == 0u) continue;
+        if (letter == system_letter) continue;
+        wchar_t root[4] = { letter, L':', L'\\', 0 };
+        UINT type = GetDriveTypeW(root);
+        bool candidate = type == DRIVE_REMOVABLE || type == DRIVE_CDROM;
+        if (!candidate && type == DRIVE_FIXED) candidate = wb_volume_is_usb(letter);
+        if (!candidate) continue;
+        if (wb_eject_volume(letter)) count++;
+    }
+    return count == 0u ? 0u : count + 1u;
+}
+
+#define WB_RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define WB_RUN_VAL L"Switchblade"
+
+static uint64_t wb_login_item_status(void) {
+    DWORD type = 0u, sz = 0u;
+    LSTATUS st = RegGetValueW(HKEY_CURRENT_USER, WB_RUN_KEY, WB_RUN_VAL, RRF_RT_REG_SZ, &type, NULL, &sz);
+    if (st == ERROR_SUCCESS && sz > sizeof(wchar_t)) return 2u; // On
+    if (st == ERROR_FILE_NOT_FOUND || st == ERROR_SUCCESS) return 1u; // Off
+    return 0u;
+}
+
+static uint64_t wb_login_item_set(bool enable) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, WB_RUN_KEY, 0u, NULL, 0u, KEY_SET_VALUE | KEY_QUERY_VALUE,
+                        NULL, &hk, NULL) != ERROR_SUCCESS) {
+        return 0u;
+    }
+    uint64_t rc = 0u;
+    if (!enable) {
+        LSTATUS st = RegDeleteValueW(hk, WB_RUN_VAL);
+        if (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND) rc = 1u;
+    } else {
+        wchar_t exe[MAX_PATH * 4];
+        DWORD n = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+        if (n > 0u && n < (DWORD)(sizeof(exe) / sizeof(exe[0])) - 20u) {
+            wchar_t cmd[MAX_PATH * 4 + 24];
+            int w = _snwprintf(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\" --background", exe);
+            if (w > 0 && (size_t)w < sizeof(cmd) / sizeof(cmd[0])) {
+                DWORD bytes = (DWORD)(((size_t)w + 1u) * sizeof(wchar_t));
+                if (RegSetValueExW(hk, WB_RUN_VAL, 0u, REG_SZ, (const BYTE *)cmd, bytes) == ERROR_SUCCESS) {
+                    rc = 2u;
+                }
+            }
+        }
+    }
+    RegCloseKey(hk);
+    return rc;
+}
+
+uint64_t switchblade_mac_system_command(uint64_t op) {
+    switch (op) {
+        case SWITCHBLADE_SYS_OP_KEEP_AWAKE_STATUS:
+            return wb_keep_awake_status();
+        case SWITCHBLADE_SYS_OP_KEEP_AWAKE_TOGGLE:
+            return wb_keep_awake_toggle();
+        case SWITCHBLADE_SYS_OP_HIDDEN_FILES_STATUS:
+            return wb_hidden_files_status();
+        case SWITCHBLADE_SYS_OP_HIDDEN_FILES_TOGGLE:
+            return wb_hidden_files_toggle();
+        case SWITCHBLADE_SYS_OP_MIC_MUTE_TOGGLE:
+            return switchblade_win_toggle_mic_mute();
+        case SWITCHBLADE_SYS_OP_EJECT_ALL_DISKS:
+            return wb_eject_all_disks();
+        case SWITCHBLADE_SYS_OP_DISMISS_NOTIFICATIONS:
+            return 0u; // Windows has no supported toast-dismiss API
+        case WB_SYS_OP_LOCK:
+            return LockWorkStation() ? 1u : 0u;
+        case WB_SYS_OP_SLEEP:
+            (void)wb_shutdown_privilege();
+            return wb_set_suspend_state() ? 1u : 0u;
+        case WB_SYS_OP_RESTART:
+            (void)wb_shutdown_privilege();
+            return ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, 0u) ? 1u : 0u;
+        case WB_SYS_OP_SHUTDOWN:
+            (void)wb_shutdown_privilege();
+            return ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, 0u) ? 1u : 0u;
+        case WB_SYS_OP_LOGOUT:
+            (void)wb_shutdown_privilege();
+            return ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, 0u) ? 1u : 0u;
+        case WB_SYS_OP_EMPTY_TRASH:
+            // The shell owns the confirmation and progress UI, including hotkey invocations.
+            return SUCCEEDED(SHEmptyRecycleBinW(NULL, NULL, 0u)) ? 1u : 0u;
+        case WB_SYS_OP_SLEEP_DISPLAYS:
+            return wb_sleep_displays() ? 1u : 0u;
+        case WB_SYS_OP_SCREENSAVER:
+            return wb_start_screensaver() ? 1u : 0u;
+        case WB_SYS_OP_DARK_MODE:
+            return wb_toggle_dark_mode() ? 1u : 0u;
+        case WB_SYS_OP_SHOW_DESKTOP:
+            return wb_toggle_desktop() ? 1u : 0u;
+        case SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS:
+            return wb_login_item_status();
+        case SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE:
+            return wb_login_item_set(true);
+        case SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE:
+            return wb_login_item_set(false);
+        default:
+            return 0u;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AF_UNIX control socket (ctl_start / take / reply / stop / call)
+// ---------------------------------------------------------------------------
+static SRWLOCK g_ctl_lock = SRWLOCK_INIT;
+static SOCKET g_ctl_listen = INVALID_SOCKET;
+static volatile LONG g_ctl_stop = 0;
+static volatile LONG g_ctl_generation = 0;
+static char g_ctl_path[512];
+static uint64_t g_ctl_host = 0u;
+static SOCKET g_ctl_fd[WB_CTL_SLOTS];
+static bool g_ctl_fd_valid[WB_CTL_SLOTS];
+static uint64_t g_ctl_id[WB_CTL_SLOTS];
+static char *g_ctl_body[WB_CTL_SLOTS];
+static int g_ctl_head = 0;
+static int g_ctl_tail = 0;
+static uint64_t g_ctl_next_id = 1u;
+
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK wb_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}
+
+static bool wb_wsa_ready(void) {
+    return InitOnceExecuteOnce(&g_wsa_once, wb_wsa_init, NULL, NULL) != FALSE;
+}
+
+static bool wb_ctl_write_all(SOCKET s, const char *buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        size_t left = len - off;
+        int chunk = left > 0x40000000u ? 0x40000000 : (int)left;
+        int n = send(s, buf + off, chunk, 0);
+        if (n == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static size_t wb_ctl_read_line(SOCKET s, char *buf, size_t cap) {
+    size_t len = 0u;
+    while (len + 1u < cap) {
+        char ch = 0;
+        int r = recv(s, &ch, 1, 0);
+        if (r == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            break;
+        }
+        if (r == 0 || ch == '\n') break;
+        if (ch != '\r') buf[len++] = ch;
+    }
+    buf[len] = '\0';
+    return len;
+}
+
+static void wb_ctl_socket_timeouts(SOCKET s, DWORD ms) {
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+}
+
+static void wb_ctl_clear_locked(void) {
+    for (int i = 0; i < WB_CTL_SLOTS; i++) {
+        if (g_ctl_fd_valid[i]) {
+            (void)shutdown(g_ctl_fd[i], SD_BOTH);
+            closesocket(g_ctl_fd[i]);
+            g_ctl_fd_valid[i] = false;
+        }
+        free(g_ctl_body[i]);
+        g_ctl_body[i] = NULL;
+        g_ctl_id[i] = 0u;
+    }
+    g_ctl_head = 0;
+    g_ctl_tail = 0;
+}
+
+#ifndef IO_REPARSE_TAG_AF_UNIX
+#define IO_REPARSE_TAG_AF_UNIX 0x80000023L
+#endif
+#ifndef SIO_AF_UNIX_GETPEERPID
+#define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_VENDOR, 256)
+#endif
+
+extern PSECURITY_DESCRIPTOR switchblade_win_owner_sd(bool dir);
+
+// Windows surfaces an AF_UNIX socket as a reparse-point file tagged IO_REPARSE_TAG_AF_UNIX.
+// Only such an entry may be replaced/removed (never a symlink, junction, or regular file).
+static bool wb_socket_file(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+    if (wcschr(path, L'*') || wcschr(path, L'?')) return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u &&
+           (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u &&
+           fd.dwReserved0 == (DWORD)IO_REPARSE_TAG_AF_UNIX;
+}
+
+static bool wb_apply_owner_dacl(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+    PSECURITY_DESCRIPTOR sd = switchblade_win_owner_sd(false);
+    if (!sd) return false;
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = NULL;
+    bool ok = false;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl) {
+        HANDLE fh = CreateFileW(
+            path, READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD rc = SetSecurityInfo(
+                fh, SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                NULL, NULL, dacl, NULL);
+            ok = (rc == ERROR_SUCCESS);
+            CloseHandle(fh);
+        }
+    }
+    LocalFree(sd);
+    return ok;
+}
+
+static TOKEN_USER *wb_process_token_user(HANDLE proc) {
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return NULL;
+    DWORD need = 0u;
+    (void)GetTokenInformation(tok, TokenUser, NULL, 0u, &need);
+    if (need == 0u) { CloseHandle(tok); return NULL; }
+    TOKEN_USER *tu = (TOKEN_USER *)malloc(need);
+    if (!tu) { CloseHandle(tok); return NULL; }
+    bool ok = GetTokenInformation(tok, TokenUser, tu, need, &need) != FALSE;
+    CloseHandle(tok);
+    if (!ok || !tu->User.Sid || !IsValidSid(tu->User.Sid)) { free(tu); return NULL; }
+    return tu;
+}
+
+static bool wb_ctl_peer_same_user(SOCKET cfd) {
+    ULONG peer_pid = 0u;
+    DWORD ret = 0u;
+    // Note: Windows afunix.sys populates peer_pid on success while leaving lpcbBytesReturned as 0.
+    if (WSAIoctl(cfd, SIO_AF_UNIX_GETPEERPID, NULL, 0u,
+                 &peer_pid, (DWORD)sizeof(peer_pid), &ret, NULL, NULL) != 0 ||
+        peer_pid == 0u) {
+        return false;
+    }
+    HANDLE peer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)peer_pid);
+    if (!peer) return false;
+    TOKEN_USER *self_tu = wb_process_token_user(GetCurrentProcess());
+    TOKEN_USER *peer_tu = wb_process_token_user(peer);
+    CloseHandle(peer);
+    bool same = self_tu && peer_tu && EqualSid(self_tu->User.Sid, peer_tu->User.Sid) != FALSE;
+    free(self_tu);
+    free(peer_tu);
+    return same;
+}
+
+static void wb_unlink_socket(const wchar_t *path) {
+    if (wb_socket_file(path)) (void)DeleteFileW(path);
+}
+
+static bool wb_ctl_probe(const char *path, size_t path_len) {
+    if (path_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) return false;
+    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return false;
+    (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0u);
+    wb_ctl_socket_timeouts(s, 250u);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, path_len + 1u);
+    bool live = connect(s, (struct sockaddr *)&addr, (int)sizeof(addr)) == 0;
+    closesocket(s);
+    return live;
+}
+
+static DWORD WINAPI wb_ctl_accept_thread(LPVOID ptr) {
+    LONG gen = (LONG)(intptr_t)ptr;
+    for (;;) {
+        if (InterlockedCompareExchange(&g_ctl_stop, 0, 0) != 0) break;
+        if (gen != InterlockedCompareExchange(&g_ctl_generation, 0, 0)) break;
+        AcquireSRWLockShared(&g_ctl_lock);
+        SOCKET lfd = g_ctl_listen;
+        ReleaseSRWLockShared(&g_ctl_lock);
+        if (lfd == INVALID_SOCKET) break;
+        SOCKET cfd = accept(lfd, NULL, NULL);
+        if (cfd == INVALID_SOCKET) {
+            if (InterlockedCompareExchange(&g_ctl_stop, 0, 0) != 0) break;
+            if (gen != InterlockedCompareExchange(&g_ctl_generation, 0, 0)) break;
+            if (WSAGetLastError() == WSAEINTR) continue;
+            break;
+        }
+        (void)SetHandleInformation((HANDLE)cfd, HANDLE_FLAG_INHERIT, 0u);
+        if (!wb_ctl_peer_same_user(cfd)) {
+            closesocket(cfd);
+            continue;
+        }
+        wb_ctl_socket_timeouts(cfd, 5000u);
+        char *buf = (char *)malloc(WB_CTL_MAX_REQ);
+        if (!buf) {
+            closesocket(cfd);
+            continue;
+        }
+        size_t n = wb_ctl_read_line(cfd, buf, WB_CTL_MAX_REQ);
+        if (n == 0u) {
+            free(buf);
+            closesocket(cfd);
+            continue;
+        }
+        AcquireSRWLockExclusive(&g_ctl_lock);
+        int next = (g_ctl_tail + 1) % WB_CTL_SLOTS;
+        bool queued = false;
+        uint64_t host = 0u;
+        if (InterlockedCompareExchange(&g_ctl_stop, 0, 0) == 0 && next != g_ctl_head) {
+            uint64_t id = g_ctl_next_id++;
+            if (g_ctl_fd_valid[g_ctl_tail]) {
+                closesocket(g_ctl_fd[g_ctl_tail]);
+                g_ctl_fd_valid[g_ctl_tail] = false;
+            }
+            free(g_ctl_body[g_ctl_tail]);
+            g_ctl_body[g_ctl_tail] = NULL;
+            g_ctl_fd[g_ctl_tail] = cfd;
+            g_ctl_fd_valid[g_ctl_tail] = true;
+            g_ctl_id[g_ctl_tail] = id;
+            g_ctl_body[g_ctl_tail] = buf;
+            g_ctl_tail = next;
+            host = g_ctl_host;
+            queued = true;
+        }
+        ReleaseSRWLockExclusive(&g_ctl_lock);
+        if (queued) {
+            wb_post_menu(host, SWITCHBLADE_MENU_CONTROL_REQ, 0);
+        } else {
+            free(buf);
+            closesocket(cfd);
+        }
+    }
+    return 0u;
+}
+
+static bool wb_mkdir_one_private(const wchar_t *dir, SECURITY_ATTRIBUTES *sa) {
+    if (CreateDirectoryW(dir, sa)) return true;
+    return wb_is_dir(dir);
+}
+
+static bool wb_mkdir_parent(const wchar_t *file) {
+    wchar_t *buf = wb_wcsdup(file);
+    if (!buf) return false;
+    wchar_t *cut = wcsrchr(buf, L'\\');
+    wchar_t *fwd = wcsrchr(buf, L'/');
+    if (fwd && (!cut || fwd > cut)) cut = fwd;
+    if (!cut) {
+        free(buf);
+        return true;
+    }
+    if (cut == buf + 2 && buf[1] == L':') {
+        free(buf);
+        return true;
+    }
+    *cut = 0;
+    PSECURITY_DESCRIPTOR sd = switchblade_win_owner_sd(true);
+    if (!sd) {
+        free(buf);
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    wchar_t *start = buf + 1;
+    if (buf[0] && buf[1] == L':') start = buf + 3;
+    bool ok = true;
+    if (start < cut) {
+        for (wchar_t *p = start; ok && *p; p++) {
+            if (*p == L'\\' || *p == L'/') {
+                wchar_t saved = *p;
+                *p = 0;
+                if (!wb_mkdir_one_private(buf, &sa)) ok = false;
+                *p = saved;
+            }
+        }
+    }
+    if (ok) ok = wb_mkdir_one_private(buf, &sa);
+    LocalFree(sd);
+    free(buf);
+    return ok;
+}
+
+uint64_t switchblade_mac_ctl_start(uint64_t h, const uint8_t *p, uint64_t pl) {
+    if (!wb_wsa_ready() || !p || pl == 0u || pl >= sizeof(g_ctl_path)) return 0u;
+    char path[sizeof(g_ctl_path)];
+    size_t n = wb_utf8_floor(p, (size_t)pl, sizeof(path) - 1u);
+    if (n == 0u || n != (size_t)pl) return 0u;
+    memcpy(path, p, n);
+    path[n] = 0;
+    if (n >= sizeof(((struct sockaddr_un *)0)->sun_path)) return 0u;
+    wchar_t *wpath = wb_wide_n(p, pl);
+    if (!wpath) return 0u;
+    if (!wb_mkdir_parent(wpath)) {
+        free(wpath);
+        return 0u;
+    }
+
+    AcquireSRWLockShared(&g_ctl_lock);
+    SOCKET existing = g_ctl_listen;
+    ReleaseSRWLockShared(&g_ctl_lock);
+    if (existing != INVALID_SOCKET) (void)switchblade_mac_ctl_stop(h);
+
+    SOCKET fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) {
+        free(wpath);
+        return 0u;
+    }
+    (void)SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0u);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, n + 1u);
+    if (bind(fd, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+        int err = WSAGetLastError();
+        bool retry = false;
+        if (err == WSAEADDRINUSE || err == WSAEACCES) {
+            if (wb_ctl_probe(path, n)) {
+                closesocket(fd);
+                free(wpath);
+                return 0u; // another live server owns it
+            }
+            DWORD attrs = GetFileAttributesW(wpath);
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                retry = true; // stale entry already gone
+            } else if (wb_socket_file(wpath)) {
+                (void)DeleteFileW(wpath);
+                retry = true;
+            }
+        }
+        if (!retry || bind(fd, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+            closesocket(fd);
+            free(wpath);
+            return 0u;
+        }
+    }
+    if (!wb_apply_owner_dacl(wpath) || listen(fd, 8) != 0) {
+        closesocket(fd);
+        wb_unlink_socket(wpath);
+        free(wpath);
+        return 0u;
+    }
+    free(wpath);
+    AcquireSRWLockExclusive(&g_ctl_lock);
+    wb_ctl_clear_locked();
+    snprintf(g_ctl_path, sizeof(g_ctl_path), "%s", path);
+    g_ctl_host = h;
+    g_ctl_listen = fd;
+    InterlockedExchange(&g_ctl_stop, 0);
+    LONG gen = InterlockedIncrement(&g_ctl_generation);
+    ReleaseSRWLockExclusive(&g_ctl_lock);
+
+    HANDLE th = CreateThread(NULL, 0u, wb_ctl_accept_thread, (LPVOID)(intptr_t)gen, 0u, NULL);
+    if (!th) {
+        (void)switchblade_mac_ctl_stop(h);
+        return 0u;
+    }
+    CloseHandle(th);
+    return 1u;
+}
+
+uint64_t switchblade_mac_ctl_take(uint64_t h, uint8_t *b, uint64_t c) {
+    (void)h;
+    if (!b || c == 0u) return 0u;
+    AcquireSRWLockExclusive(&g_ctl_lock);
+    if (g_ctl_head == g_ctl_tail) {
+        ReleaseSRWLockExclusive(&g_ctl_lock);
+        return 0u;
+    }
+    int slot = g_ctl_head;
+    uint64_t id = g_ctl_id[slot];
+    char *body = g_ctl_body[slot];
+    g_ctl_body[slot] = NULL;
+    g_ctl_head = (slot + 1) % WB_CTL_SLOTS;
+    int w = snprintf((char *)b, (size_t)c, "%llu\t%s", (unsigned long long)id, body ? body : "");
+    bool ok = (w > 0 && (uint64_t)w < c);
+    SOCKET orphan = INVALID_SOCKET;
+    if (!ok && g_ctl_fd_valid[slot]) {
+        orphan = g_ctl_fd[slot];
+        g_ctl_fd_valid[slot] = false;
+        g_ctl_id[slot] = 0u;
+    }
+    ReleaseSRWLockExclusive(&g_ctl_lock);
+    if (orphan != INVALID_SOCKET) closesocket(orphan);
+    free(body);
+    return ok ? (uint64_t)w : 0u;
+}
+
+uint64_t switchblade_mac_ctl_reply(uint64_t h, uint64_t id, const uint8_t *r, uint64_t rl) {
+    (void)h;
+    SOCKET fd = INVALID_SOCKET;
+    AcquireSRWLockExclusive(&g_ctl_lock);
+    for (int i = 0; i < WB_CTL_SLOTS; i++) {
+        if (g_ctl_id[i] == id && g_ctl_fd_valid[i]) {
+            fd = g_ctl_fd[i];
+            g_ctl_fd_valid[i] = false;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_ctl_lock);
+    if (fd == INVALID_SOCKET) return 0u;
+    if (r && rl > 0u) (void)wb_ctl_write_all(fd, (const char *)r, (size_t)rl);
+    (void)wb_ctl_write_all(fd, "\n", 1u);
+    (void)shutdown(fd, SD_SEND);
+    closesocket(fd);
+    return 1u;
+}
+
+uint64_t switchblade_mac_ctl_stop(uint64_t h) {
+    (void)h;
+    InterlockedExchange(&g_ctl_stop, 1);
+    AcquireSRWLockExclusive(&g_ctl_lock);
+    SOCKET lfd = g_ctl_listen;
+    g_ctl_listen = INVALID_SOCKET;
+    char path[sizeof(g_ctl_path)];
+    memcpy(path, g_ctl_path, sizeof(path));
+    g_ctl_path[0] = '\0';
+    g_ctl_host = 0u;
+    wb_ctl_clear_locked();
+    ReleaseSRWLockExclusive(&g_ctl_lock);
+    if (lfd != INVALID_SOCKET) {
+        (void)shutdown(lfd, SD_BOTH);
+        closesocket(lfd);
+    }
+    if (path[0]) {
+        wchar_t *wpath = wb_wide_n((const uint8_t *)path, strlen(path));
+        if (wpath) {
+            wb_unlink_socket(wpath);
+            free(wpath);
+        }
+    }
+    return 1u;
+}
+
+uint64_t switchblade_mac_ctl_call(const uint8_t *p, uint64_t pl, const uint8_t *r, uint64_t rl,
+                                  uint8_t *o, uint64_t oc) {
+    if (!wb_wsa_ready() || !p || pl == 0u || pl >= sizeof(g_ctl_path) || !r || !o || oc == 0u) return 0u;
+    if (pl >= sizeof(((struct sockaddr_un *)0)->sun_path)) return 0u;
+    char path[sizeof(g_ctl_path)];
+    size_t n = wb_utf8_floor(p, (size_t)pl, sizeof(path) - 1u);
+    if (n != (size_t)pl) return 0u;
+    memcpy(path, p, n);
+    path[n] = 0;
+    SOCKET fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return 0u;
+    (void)SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0u);
+    wb_ctl_socket_timeouts(fd, 5000u);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, n + 1u);
+    if (connect(fd, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+        closesocket(fd);
+        return 0u;
+    }
+    if (!wb_ctl_write_all(fd, (const char *)r, (size_t)rl) ||
+        !wb_ctl_write_all(fd, "\n", 1u)) {
+        closesocket(fd);
+        return 0u;
+    }
+    size_t total = wb_ctl_read_line(fd, (char *)o, (size_t)oc);
+    closesocket(fd);
+    return (uint64_t)total;
+}
+
+#ifdef SCRIPTS_WIN_TEST_HOOKS
+bool sb_scripts_win_test_build_script_cmd(const wchar_t *script, const wchar_t *arg,
+                                          wchar_t **app_out, wchar_t **cmd_out) {
+    return wb_build_script_cmd(script, arg, app_out, cmd_out);
+}
+bool sb_scripts_win_test_build_argv_cmd(const wchar_t *exe, wchar_t *const *tail, int n,
+                                        wchar_t **app_out, wchar_t **cmd_out) {
+    return wb_build_argv_command(exe, tail, n, app_out, cmd_out);
+}
+bool sb_scripts_win_test_socket_file(const wchar_t *path) {
+    return wb_socket_file(path);
+}
+#endif

@@ -1,0 +1,38 @@
+namespace switchblade
+
+priv fn is_incomplete_download_name(name: str) -> bool {
+    let low = std.text.lower(name)
+    for ext in [".crdownload", ".download", ".part", ".tmp", ".opdownload", ".partial"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Return `(full_path, filename)` of the newest completed regular file in `dir` (`~/Downloads`),
+/// skipping dotfiles, directories, and in-progress browser downloads, and breaking ties by name.
+priv fn latest_download_in_dir(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if dir.len() == 0 { return .None }
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    let base = trim_trailing_slash(dir)
+    let has_best = false
+    let best_ns: i64 = 0
+    let best_name = ""
+    let best_path = ""
+    for e in entries {
+        if e.name.len() == 0 || e.name.byte(0) == '.' || is_incomplete_download_name(e.name) { continue }
+        let full = "$base/${e.name}"
+        let meta = match (try std.sys.Fs.stat(full)).ok() {
+            .Some(m) => m
+            .None => continue
+        }
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        let mtime_ns = meta.modified.ns
+        if !has_best || mtime_ns > best_ns || (mtime_ns == best_ns && (e.name.cmp(best_name) is std.Ordering.Greater)) {
+            has_best = true
+            best_ns = mtime_ns
+            best_name = e.name.clone()
+            best_path = full
+        }
+    }
+    if has_best { .Some((best_path, best_name)) } else { .None }
+}

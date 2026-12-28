@@ -1,0 +1,213 @@
+/// Standard stdio Model Context Protocol (JSON-RPC 2.0) server built into Switchblade (`switchblade mcp`)
+/// and `@derive(std.Json)` control request wire types shared across MCP and CLI.
+namespace switchblade
+
+@derive(std.Json, Copy)
+pub struct CtlEmptyArgs {}
+@derive(std.Json) pub struct CtlInspectArgs { @std.Json(omit_empty: true) pub mode: str = "" }
+@derive(std.Json) pub struct CtlPathArgs { pub path: str }
+@derive(std.Json, Copy)
+pub struct CtlLogsArgs { pub limit: u32 = 50, pub clear: bool = false }
+@derive(std.Json) pub struct CtlModeArgs { pub mode: str, pub reveal: bool = false }
+@derive(std.Json) pub struct CtlSearchArgs { pub query: str, pub limit: u32 = 10 }
+@derive(std.Json) pub struct CtlRunArgs { pub command: str, pub reveal: bool = false }
+@derive(std.Json) pub struct CtlToastArgs { pub message: str, pub reveal: bool = false }
+@derive(std.Json) pub struct CtlQuicklinkAddArgs { pub keyword: str, pub url: str, pub name: str = "", pub symbol: str = "", pub app: str = "" }
+@derive(std.Json) pub struct CtlKeywordArgs { pub keyword: str }
+@derive(std.Json) pub struct CtlSaveTabArgs { pub keyword: str = "", pub name: str = "" }
+@derive(std.Json) pub struct CtlSnippetAddArgs { pub name: str, pub content: str, pub keyword: str = "" }
+@derive(std.Json) pub struct CtlPinArgs { pub mode: str }
+@derive(std.Json) pub struct CtlReloadShadersArgs { pub dir: str }
+
+/// Encode a zero-argument control request (`{"op":"..."}`).
+priv fn ctl_op_req_json(op: str) -> str {
+    "{\"op\":${jstr(op)}}"
+}
+
+/// Encode a typed control request by prepending `"op"` to `args`'s derived JSON object.
+priv fn ctl_req_json<T: std.Json>(op: str, args: T) -> str {
+    let body = std.json.encode<T>(args)
+    if body.len() <= 2 {
+        ctl_op_req_json(op)
+    } else {
+        "{\"op\":${jstr(op)},${body[1..body.len()]}"
+    }
+}
+
+priv fn mcp_id_json(v: std.json.Value) -> str {
+    match json_get(v, "id") {
+        .Some(std.json.Value.Number { value: n }) => n.text.clone()
+        .Some(std.json.Value.Str { value: s }) => jstr(s)
+        _ => "null"
+    }
+}
+
+priv fn mcp_result_envelope(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+}
+
+priv fn mcp_error_envelope(id_json: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${jstr(msg)}}}"
+}
+
+/// True when a control-protocol response represents an error rather than a top-level `{"ok":true,...}` reply.
+priv fn mcp_response_is_error(ctl_resp: str) -> bool {
+    !ctl_response_is_ok(ctl_resp)
+}
+
+@derive(Copy)
+priv enum McpArgShape { Empty, Inspect, Path, Logs, Mode, Search, Run, Toast, QuicklinkAdd, Keyword, SaveTab, SnippetAdd }
+
+priv struct McpToolSpec { name: str, op: str, shape: McpArgShape, desc: str }
+
+priv const MCP_TOOLS: [McpToolSpec; 19] = [
+    McpToolSpec { name: "switchblade_status", op: "status", shape: McpArgShape.Empty, desc: "Read Switchblade's version, running status, socket, visibility, active view mode, and catalog counts." },
+    McpToolSpec { name: "switchblade_inspect", op: "inspect", shape: McpArgShape.Inspect, desc: "Read Switchblade's semantic UI tree, exact control rects, state flags, and GPU frame-buffer layout audit." },
+    McpToolSpec { name: "switchblade_screenshot", op: "screenshot", shape: McpArgShape.Path, desc: "Render an offscreen 1500x920 Display-P3 PNG without screen capture or focus theft and return frame stats + layout audit warnings." },
+    McpToolSpec { name: "switchblade_logs_tail", op: "logs.tail", shape: McpArgShape.Logs, desc: "Read recent diagnostic log lines from Switchblade's in-memory LogRing." },
+    McpToolSpec { name: "switchblade_quit", op: "quit", shape: McpArgShape.Empty, desc: "Cleanly stop a running Switchblade daemon." },
+    McpToolSpec { name: "switchblade_show", op: "show", shape: McpArgShape.Empty, desc: "Show the Switchblade launcher panel." },
+    McpToolSpec { name: "switchblade_hide", op: "hide", shape: McpArgShape.Empty, desc: "Hide the Switchblade launcher panel." },
+    McpToolSpec { name: "switchblade_switch_mode", op: "mode", shape: McpArgShape.Mode, desc: "Open a specific Switchblade view (root, quicklinks, snippets, clipboard, emoji, settings, chat, audio, bluetooth, weather, schedule, contacts, monitor, translate, processes, camera, widgets, menu_items, calc-history)." },
+    McpToolSpec { name: "switchblade_search", op: "search", shape: McpArgShape.Search, desc: "Search Switchblade across apps, commands, files, quicklinks, and snippets." },
+    McpToolSpec { name: "switchblade_run", op: "run", shape: McpArgShape.Run, desc: "Run a Switchblade command by key or title, or launch the top matching app or quicklink." },
+    McpToolSpec { name: "switchblade_toast", op: "toast", shape: McpArgShape.Toast, desc: "Show a brief status toast message in Switchblade." },
+    McpToolSpec { name: "switchblade_active_tab", op: "active_tab", shape: McpArgShape.Empty, desc: "Read the URL, title, and browser name of the active macOS browser tab (Brave, Safari, Chrome, Arc, etc.)." },
+    McpToolSpec { name: "switchblade_quicklinks_list", op: "quicklinks.list", shape: McpArgShape.Empty, desc: "List all configured quicklinks in Switchblade." },
+    McpToolSpec { name: "switchblade_quicklinks_add", op: "quicklinks.add", shape: McpArgShape.QuicklinkAdd, desc: "Add or update a quicklink in Switchblade. Include {query} in url to make it searchable; app opens it in that app instead of the default browser." },
+    McpToolSpec { name: "switchblade_quicklinks_remove", op: "quicklinks.remove", shape: McpArgShape.Keyword, desc: "Remove or hide a quicklink by keyword." },
+    McpToolSpec { name: "switchblade_quicklinks_save_active_tab", op: "quicklinks.save_tab", shape: McpArgShape.SaveTab, desc: "Save the currently active browser tab as a Switchblade quicklink with an auto-suggested or custom keyword." },
+    McpToolSpec { name: "switchblade_snippets_list", op: "snippets.list", shape: McpArgShape.Empty, desc: "List all saved text snippets in Switchblade." },
+    McpToolSpec { name: "switchblade_snippets_add", op: "snippets.add", shape: McpArgShape.SnippetAdd, desc: "Add a reusable text snippet to Switchblade." },
+    McpToolSpec { name: "switchblade_snippets_remove", op: "snippets.remove", shape: McpArgShape.Keyword, desc: "Delete a snippet by keyword or name." },
+]
+
+priv fn mcp_shape_schema(shape: McpArgShape) -> str {
+    match shape {
+        McpArgShape.Empty => "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+        McpArgShape.Inspect => "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+        McpArgShape.Path => "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
+        McpArgShape.Logs => "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0},\"clear\":{\"type\":\"boolean\"}},\"additionalProperties\":false}"
+        McpArgShape.Mode => "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"},\"reveal\":{\"type\":\"boolean\"}},\"required\":[\"mode\"],\"additionalProperties\":false}"
+        McpArgShape.Search => "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"query\"],\"additionalProperties\":false}"
+        McpArgShape.Run => "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"reveal\":{\"type\":\"boolean\"}},\"required\":[\"command\"],\"additionalProperties\":false}"
+        McpArgShape.Toast => "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"reveal\":{\"type\":\"boolean\"}},\"required\":[\"message\"],\"additionalProperties\":false}"
+        McpArgShape.QuicklinkAdd => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"}},\"required\":[\"keyword\",\"url\"],\"additionalProperties\":false}"
+        McpArgShape.Keyword => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"}},\"required\":[\"keyword\"],\"additionalProperties\":false}"
+        McpArgShape.SaveTab => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+        McpArgShape.SnippetAdd => "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"keyword\":{\"type\":\"string\"}},\"required\":[\"name\",\"content\"],\"additionalProperties\":false}"
+    }
+}
+
+/// Complete MCP tool catalog for controlling Switchblade from an OpenCode session.
+priv fn mcp_tools_list_json() -> str {
+    let buf = std.bytes.Bytes.with_capacity(2560)
+    buf.push_str("{\"tools\":[")
+    for i in 0..MCP_TOOLS.len() {
+        if i > 0 { buf.push_str(",") }
+        let t = MCP_TOOLS[i]
+        buf.push_str("{\"name\":${jstr(t.name)},\"description\":${jstr(t.desc)},\"inputSchema\":${mcp_shape_schema(t.shape)}}")
+    }
+    buf.push_str("]}")
+    bytes_into_str(buf)
+}
+
+priv fn mcp_find_tool_idx(name: str) -> Option<u64> {
+    for i in 0..MCP_TOOLS.len() {
+        if MCP_TOOLS[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mcp_args_object_json(args: std.json.Value) -> str {
+    match args {
+        std.json.Value.Null => "{}"
+        std.json.Value.Object { keys, values } => {
+            let b = std.bytes.Bytes.with_capacity(64)
+            b.push_str("{")
+            let wrote = false
+            for i in 0..keys.len() {
+                if !(values[i] is std.json.Value.Null) {
+                    if wrote { b.push_str(",") }
+                    b.push_str("${jstr(keys[i])}:${std.json.encode<std.json.Value>(values[i])}")
+                    wrote = true
+                }
+            }
+            b.push_str("}")
+            bytes_into_str(b)
+        }
+        _ => std.json.encode<std.json.Value>(args)
+    }
+}
+
+priv fn mcp_decode_req<T: std.Json>(op: str, raw: str) -> Option<str> {
+    let parsed = (try std.json.decode<T>(raw)).ok() ?? return .None
+    .Some(ctl_req_json<T>(op, parsed))
+}
+
+priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
+    let op = MCP_TOOLS[idx].op
+    let raw = mcp_args_object_json(args)
+    match MCP_TOOLS[idx].shape {
+        McpArgShape.Empty => mcp_decode_req<CtlEmptyArgs>(op, raw)
+        McpArgShape.Inspect => mcp_decode_req<CtlInspectArgs>(op, raw)
+        McpArgShape.Path => mcp_decode_req<CtlPathArgs>(op, raw)
+        McpArgShape.Logs => mcp_decode_req<CtlLogsArgs>(op, raw)
+        McpArgShape.Mode => mcp_decode_req<CtlModeArgs>(op, raw)
+        McpArgShape.Search => mcp_decode_req<CtlSearchArgs>(op, raw)
+        McpArgShape.Run => mcp_decode_req<CtlRunArgs>(op, raw)
+        McpArgShape.Toast => mcp_decode_req<CtlToastArgs>(op, raw)
+        McpArgShape.QuicklinkAdd => mcp_decode_req<CtlQuicklinkAddArgs>(op, raw)
+        McpArgShape.Keyword => mcp_decode_req<CtlKeywordArgs>(op, raw)
+        McpArgShape.SaveTab => mcp_decode_req<CtlSaveTabArgs>(op, raw)
+        McpArgShape.SnippetAdd => mcp_decode_req<CtlSnippetAddArgs>(op, raw)
+    }
+}
+
+/// Map an MCP tool name + JSON arguments into our canonical control request JSON.
+priv fn mcp_build_ctl_request(tool_name: str, args: std.json.Value) -> Option<str> {
+    let idx = mcp_find_tool_idx(tool_name) ?? return .None
+    mcp_encode_tool_idx(idx, args)
+}
+
+/// Handle one JSON-RPC 2.0 MCP line; returns Option.None for notifications that take no reply.
+priv fn mcp_handle_line(home: str, explicit_sock: str, line: str) -> Option<str> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0 { return .None }
+    let msg = json_parse(trimmed) ?? return .Some(mcp_error_envelope("null", -32700, "Parse error"))
+    if !json_has(msg, "id") { return .None }
+    let id_json = mcp_id_json(msg)
+    let method = json_str(msg, "method")
+    if method == "initialize" {
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"switchblade\",\"version\":${jstr(SWITCHBLADE_VERSION)}}}"
+        return .Some(mcp_result_envelope(id_json, res))
+    }
+    if method == "ping" { return .Some(mcp_result_envelope(id_json, "{}")) }
+    if method == "tools/list" { return .Some(mcp_result_envelope(id_json, mcp_tools_list_json())) }
+    if method != "tools/call" { return .Some(mcp_error_envelope(id_json, -32601, "Method not found: $method")) }
+    let params = json_get(msg, "params") ?? std.json.Value.Null
+    let tname = json_str(params, "name")
+    let targs = json_get(params, "arguments") ?? std.json.Value.Null
+    if mcp_find_tool_idx(tname) is .None {
+        return .Some(mcp_error_envelope(id_json, -32602, "Unknown tool: $tname"))
+    }
+    let ctl_req = mcp_build_ctl_request(tname, targs) ?? return .Some(mcp_error_envelope(id_json, -32602, "Invalid arguments for $tname"))
+    let ctl_resp = ctl_send_to_or_offline(home, explicit_sock, ctl_req)
+    let payload = "{\"content\":[{\"type\":\"text\",\"text\":${jstr(ctl_resp)}}],\"isError\":${jbool(mcp_response_is_error(ctl_resp))}}"
+    .Some(mcp_result_envelope(id_json, payload))
+}
+
+/// Stdio loop for `switchblade mcp`.
+priv fn mcp_run_stdio(home: str, explicit_sock: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    while true {
+        match host_stdin_readline() {
+            .None => break ()
+            .Some(line) => {
+                if mcp_handle_line(home, explicit_sock, line) is .Some(reply) {
+                    let _ = std.os.print("$reply\n") ?? ()
+                }
+            }
+        }
+    }
+    0
+}

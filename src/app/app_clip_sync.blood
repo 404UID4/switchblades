@@ -1,0 +1,142 @@
+/// Clipboard polling, eviction cleanup, and link-preview sync extracted from app_modes.blood.
+namespace switchblade
+
+priv fn app_link_preview_cache_dir(home: str) -> str {
+    host_cache_dir(home, "link-previews")
+}
+
+priv fn app_unlink_evicted_clip_files(mut st: LauncherState) needs { Store } {
+    let img_dir = host_data_path(st.home, "clip-images")
+    let lp_dir = app_link_preview_cache_dir(st.home)
+    for p in ClipboardHistory.drain_evicted_images(mut st.clipboard) {
+        if preview_unlink_ok(p, lp_dir) || preview_unlink_ok(p, img_dir) {
+            host_unlink_file(p)
+        }
+    }
+}
+
+priv fn app_after_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) needs { Store, std.sys.Clock } {
+    app_unlink_evicted_clip_files(mut st)
+    app_save_clipboard(st)
+    if st.mode is ViewMode.Clipboard { app_refresh_clip_keep_at(mut st, keep, now_epoch_s()) }
+    if widget_tick_visible(st) && st.live.widgets_cfg.is_enabled(WidgetKind.Clipboard) {
+        app_sync_live_widgets(mut st, now_epoch_s())
+        st.dirty = true
+    }
+}
+
+/// Pure gate deciding whether selected Clipboard links may trigger background rich link-preview fetches.
+@budget(max_heap_allocs: 0)
+priv fn link_preview_fetch_allowed(st: LauncherState) -> bool {
+    st.overrides.link_previews && st.visible && (st.mode is ViewMode.Clipboard) && st.clipboard.recording && st.is_live()
+}
+
+/// Lazy, debounced (250 ms) rich link preview trigger strictly for the selected Clipboard link row.
+priv fn app_maybe_fetch_selected_link(mut st: LauncherState, host: HostHandle, now_ns: u64, now_s: i64) needs { AppServices } {
+    if !link_preview_fetch_allowed(st) { return () }
+    let idx = clip_selected_item_idx(st) ?? return ()
+    if !(st.clipboard.items[idx].kind is ClipKind.Link) {
+        st.live.link_sel_id = ClipId { raw: 0 }
+        return ()
+    }
+    let cid = st.clipboard.items[idx].id
+    if st.live.link_sel_id.raw != cid.raw {
+        st.live.link_sel_id = cid
+        st.live.link_sel_since_ns = now_ns
+        return ()
+    }
+    if now_ns < st.live.link_sel_since_ns + LINK_SETTLE_NS { return () }
+    let meta_status = st.clipboard.items[idx].link_meta.status
+    let fetched_s = st.clipboard.items[idx].link_meta.fetched_at_s
+    let need = match meta_status {
+        LinkPreviewStatus.LocalOnly => true,
+        LinkPreviewStatus.Pending => false,
+        LinkPreviewStatus.Ready => fetched_s > 0 && now_s > fetched_s + LINK_TTL_S,
+        LinkPreviewStatus.Failed => fetched_s > 0 && now_s > fetched_s + LINK_NEG_TTL_S,
+    }
+    if !need || st.live.link_in_flight_url == st.clipboard.items[idx].text { return () }
+    if !(preview_policy(st.clipboard.items[idx].text) is PreviewPolicy.Fetchable) { return () }
+    let url = st.clipboard.items[idx].text.clone()
+    if st.live.link_budget_window_ns == 0 || now_ns >= st.live.link_budget_window_ns + 60_000_000_000 {
+        st.live.link_budget_window_ns = now_ns
+        st.live.link_budget_used = 0
+    }
+    if st.live.link_budget_used >= 20 { return () }
+    let cache_dir = app_link_preview_cache_dir(st.home)
+    let key_hex = link_cache_key_hex(url)
+    let queued = lp_net_fetch(mut st.live.http, host, url, cache_dir, key_hex, now_ns, now_s)
+    if queued {
+        st.clipboard.items[idx].link_meta.status = LinkPreviewStatus.Pending
+        st.live.link_in_flight_url = url
+        st.live.link_budget_used = st.live.link_budget_used + 1
+        st.dirty = true
+    }
+    let errs = lp_net_drain_pending_errs(mut st.live.http)
+    if errs.len() > 0 { app_apply_lp_errs_at(mut st, errs, now_s) }
+}
+
+/// True when a known frontmost source app `(front_bid, front_name)` permits clipboard image capture
+/// before `host_poll_clipboard_image_raw` writes any PNG bytes to disk.
+priv fn clip_image_preflight_allowed(ov: OverrideStore, front_bid: str, front_name: str) -> bool {
+    let has_front = (front_bid.len() > 0 || front_name.len() > 0) && !quit_front_is_self(front_bid, front_name)
+    !has_front || !clip_should_skip_source(ov, front_bid, front_name)
+}
+
+/// True when a freshly written clipboard PNG from a skipped source app is unreferenced and safe to unlink.
+priv fn clip_should_unlink_skipped_image(items: Vec<ClipEntry>, path: str, img_dir: str) -> bool {
+    (clip_find_image(items, path) is .None) && preview_unlink_ok(path, img_dir)
+}
+
+priv fn app_known_frontmost_source(st: LauncherState, host: HostHandle) -> (str, str) needs { Input } {
+    if !st.visible { return ("", "") }
+    let ax_raw = host_ax_read_context(host)
+    if ax_raw.len() > 0 {
+        let parsed = ContextAttachment.parse_wire(ax_raw)
+        (parsed.bundle_id, parsed.app_name)
+    } else {
+        (st.chat.ctx.bundle_id.clone(), st.chat.ctx.app_name.clone())
+    }
+}
+
+priv fn app_poll_clipboard(mut st: LauncherState, host: HostHandle, mut clip_buf: [u8]) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.clipboard.recording {
+        let keep = app_selected_clip_id(st)
+        if host_poll_clipboard_into(host, mut clip_buf) is .Some(text) {
+            let (sb, sn) = host_clipboard_source(host)
+            if !clip_should_skip_source(st.overrides, sb, sn) && !clip_should_ignore_text(text, st.overrides.ignored_patterns) {
+                if ClipboardHistory.record(mut st.clipboard, text, now_epoch_s()) {
+                    clip_set_top_source(mut st.clipboard, sb, sn)
+                    app_clip_capture_rich(mut st, host)
+                    app_after_clip_recorded(mut st, keep)
+                }
+            }
+        } else {
+            let (pre_bid, pre_name) = app_known_frontmost_source(st, host)
+            if !clip_image_preflight_allowed(st.overrides, pre_bid, pre_name) {
+                host_clipboard_sync(host)
+                return ()
+            }
+            if host_poll_clipboard_image_raw(host, st.home) is .Some(raw) {
+                let (sb, sn) = host_clipboard_source(host)
+                let cols: Vec<str> = std.text.split(raw, "\t")
+                if !clip_should_skip_source(st.overrides, sb, sn) {
+                    if cols.len() >= 3 {
+                        let w = (std.num.parse_u64(cols[1]) ?? 0).to_u32()
+                        let h = (std.num.parse_u64(cols[2]) ?? 0).to_u32()
+                        // Charge the saved PNG now so a restart doesn't suddenly shrink history.
+                        let image_bytes = clip_stat_image_bytes(cols[0])
+                        if ClipboardHistory.record_image_sized(mut st.clipboard, cols[0], w, h, image_bytes, now_epoch_s()) {
+                            clip_set_top_source(mut st.clipboard, sb, sn)
+                            app_after_clip_recorded(mut st, keep)
+                            if st.clipboard.items.len() == 0 || !st.clipboard.items[0].ocr_done {
+                                let _ = host_ocr_image(host, cols[0])
+                            }
+                        }
+                    }
+                } else if cols.len() >= 1 && clip_should_unlink_skipped_image(st.clipboard.items, cols[0], host_data_path(st.home, "clip-images")) {
+                    host_unlink_file(cols[0])
+                }
+            }
+        }
+    }
+}

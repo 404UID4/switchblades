@@ -1,0 +1,71 @@
+/// Swappable config and private-state write service and its live `Fs` / `DesktopHost` implementation.
+/// Callers depend on `Store` so demo/headless runs and tests never mutate files on disk.
+namespace switchblade
+
+/// Config writes, atomic 0600 private-file writes, and file unlinks backing persistence helpers.
+pub service Store {
+    fn write_config(home: str, name: str, text: str) -> bool
+    fn read_private(path: str) -> str
+    fn write_private(path: str, text: str) -> bool
+    fn unlink(path: str)
+}
+
+/// `Store` backed by `std.sys.Fs` for config files and `DesktopHost` for atomic 0600 writes and unlinks.
+pub layer Store.Live: Store needs { std.sys.Fs, switchblade_host.DesktopHost } {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        if home.len() == 0 || (host_read_config(home, name) is ConfigRead.Failed) { return false }
+        try {
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            std.sys.Fs.write(host_config_path(home, name), std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn read_private(path: str) -> str {
+        if path.len() == 0 || path.len() >= 4096 { return "" }
+        let meta = (try std.sys.Fs.stat(path)).ok() ?? return ""
+        if !(meta.kind is std.sys.FileKind.File) || meta.len > 16_777_216 { return "" }
+        std.sys.Fs.read_text(path) ?? ""
+    }
+
+    fn write_private(path: str, text: str) -> bool {
+        if path.len() == 0 { return false }
+        let pb = std.bytes.of_str(path)
+        let db = std.bytes.of_str(text)
+        switchblade_host.DesktopHost.write_private_file(pb.view_of(), db.view_of()) != 0
+    }
+
+    fn unlink(path: str) {
+        if path.len() > 0 {
+            let pb = std.bytes.of_str(path)
+            let _ = switchblade_host.DesktopHost.unlink_file(pb.view_of())
+        }
+    }
+}
+
+/// No-op `Store` layer that reports writes as succeeding without touching disk.
+pub layer Store.None: Store {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        let _ = home
+        let _ = name
+        let _ = text
+        true
+    }
+
+    fn read_private(path: str) -> str {
+        let _ = path
+        ""
+    }
+
+    fn write_private(path: str, text: str) -> bool {
+        let _ = path
+        let _ = text
+        true
+    }
+
+    fn unlink(path: str) {
+        let _ = path
+    }
+}

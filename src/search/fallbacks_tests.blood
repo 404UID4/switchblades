@@ -1,0 +1,252 @@
+/// Tests for fallback commands (#181): the default (Google, GitHub), overrides.tsv round trips and older
+/// files, the items Settings offers with toggling and reordering, Root's fallback rows in the chosen
+/// order with Ask AI, running the Ask AI row, and Settings › General › Fallback Commands' keys, clicks,
+/// snapshot and render.
+namespace switchblade
+
+priv fn fb_launcher() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.platform = Platform.MacOS
+    st.catalog.cat = CatalogIndex.demo()
+    st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+    st.catalog.quicklinks = builtin_quicklinks()
+    st
+}
+
+priv fn fb_snapshot(mut vs: LauncherViewState, st: LauncherState) -> UiSnapshot {
+    LauncherViewState.settle_motion(mut vs)
+    provide { TextMeasure.Proportional } {
+        render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true }, 1764590400, 1_000_000_000)
+        build_ui_snapshot(st, vs)
+    }
+}
+
+priv fn fb_find(snap: UiSnapshot, want_ref: str) -> Option<UiElement> {
+    for el in snap.elements {
+        if el.ref_id == want_ref { return .Some(el.clone()) }
+    }
+    .None
+}
+
+priv fn fb_page(st: LauncherState) -> (Vec<FallbackItem>, u64) {
+    match st.panel.settings.page {
+        SettingsPage.Fallbacks { items, sel, .. } => (items.clone(), sel)
+        _ => ([], 999)
+    }
+}
+
+priv fn fb_titles(items: Vec<FallbackItem>) -> str {
+    let out: str = ""
+    for it in items {
+        if it.on { out = if out.len() == 0 { it.title.clone() } else { "$out,${it.title}" } }
+    }
+    out
+}
+
+test "fallbacks default to Google then GitHub and an older overrides file reads the same" {
+    let fresh = OverrideStore.new()
+    let keys = OverrideStore.fallback_keys(fresh)
+    assert keys.len() == 2 && keys[0] == "ql:g" && keys[1] == "ql:gh"
+    assert !std.text.contains(OverrideStore.encode_tsv(fresh), "FB\t")
+
+    let old = OverrideStore.decode_tsv("P\tapp:/Applications/Safari.app\nC\t2\n")
+    assert !old.fallbacks_set && OverrideStore.fallback_keys(old).len() == 2
+    assert fallback_ask_ai_key() == "cmd:chat"
+}
+
+test "chosen fallbacks round-trip through overrides in order, an empty choice included, and the default stores nothing" {
+    let o = OverrideStore.new()
+    OverrideStore.set_fallback_keys(mut o, ["cmd:chat", "ql:wiki", "ql:g"])
+    let raw = OverrideStore.encode_tsv(o)
+    assert std.text.contains(raw, "FB\tcmd:chat\nFB\tql:wiki\nFB\tql:g\n")
+    let back = OverrideStore.fallback_keys(OverrideStore.decode_tsv(raw))
+    assert back.len() == 3 && back[0] == "cmd:chat" && back[1] == "ql:wiki" && back[2] == "ql:g"
+
+    OverrideStore.set_fallback_keys(mut o, [])
+    let none_raw = OverrideStore.encode_tsv(o)
+    assert std.text.contains(none_raw, "FB\t\n")
+    let none = OverrideStore.decode_tsv(none_raw)
+    assert none.fallbacks_set && OverrideStore.fallback_keys(none).len() == 0
+
+    OverrideStore.set_fallback_keys(mut o, ["ql:g", "ql:gh"])
+    assert !o.fallbacks_set && !std.text.contains(OverrideStore.encode_tsv(o), "FB\t")
+
+    let dup = OverrideStore.decode_tsv("FB\tql:g\nFB\tql:g\nFB\tcmd:chat\n")
+    let dk = OverrideStore.fallback_keys(dup)
+    assert dk.len() == 2 && dk[0] == "ql:g" && dk[1] == "cmd:chat"
+}
+
+test "Settings offers the chosen fallbacks first in order, then Ask AI and every other quicklink, dropping removed ones" {
+    let links = demo_quicklinks()
+    let items = fallback_items(links, ["ql:wiki", "ql:gone", "cmd:chat"])
+    assert items.len() == links.len() + 1
+    assert items[0].key == "ql:wiki" && items[0].on && items[0].title == "Wikipedia" && items[0].detail == "en.wikipedia.org"
+    assert items[1].key == "cmd:chat" && items[1].on && items[1].title == "Ask AI"
+    assert items[2].key == "ql:g" && !items[2].on && items[3].key == "ql:gh" && !items[3].on
+    assert items[items.len() - 1].key == "ql:board" && !items[items.len() - 1].on
+    assert fallback_on_count(items) == 2 && fallback_summary(items) == "Wikipedia, Ask AI"
+
+    let def = fallback_items(links, fallback_default_keys())
+    assert def[0].key == "ql:g" && def[1].key == "ql:gh" && def[2].key == "cmd:chat" && !def[2].on
+    assert fallback_summary(def) == "Google, GitHub"
+    assert fallback_summary(fallback_items(links, [])) == "None"
+    assert fallback_summary(fallback_items(links, ["ql:g", "ql:gh", "cmd:chat", "ql:yt"])) == "Google, GitHub +2"
+}
+
+test "toggling adds a fallback last or removes it, and moving reorders only the chosen ones" {
+    let links = builtin_quicklinks()
+    let items = fallback_items(links, fallback_default_keys())
+    let on_ai = fallback_toggle(items, 2)
+    assert on_ai.len() == 3 && on_ai[2] == "cmd:chat"
+    let off_g = fallback_toggle(items, 0)
+    assert off_g.len() == 1 && off_g[0] == "ql:gh"
+    assert fallback_toggle(items, 99).len() == 2
+
+    let three = fallback_items(links, on_ai)
+    let up = fallback_move(three, 2, true)
+    assert up[0] == "ql:g" && up[1] == "cmd:chat" && up[2] == "ql:gh"
+    let down = fallback_move(three, 0, false)
+    assert down[0] == "ql:gh" && down[1] == "ql:g"
+    let top = fallback_move(three, 0, true)
+    assert top[0] == "ql:g" && top[1] == "ql:gh" && top[2] == "cmd:chat"
+    let off_row = fallback_move(three, 5, true)
+    assert off_row.len() == 3 && off_row[0] == "ql:g"
+    assert fallback_index_of(three, "cmd:chat") == 2
+}
+
+test "the --fallbacks proof list reads ai, bare keywords, full keys and none" {
+    let ks = fallback_parse_list(" ai , G,ql:wiki,ask, g")
+    assert ks.len() == 3 && ks[0] == "cmd:chat" && ks[1] == "ql:g" && ks[2] == "ql:wiki"
+    assert fallback_parse_list("none").len() == 0
+}
+
+test "Root ends a search with the chosen fallbacks in order, Ask AI asking the query, and none when every one is off" {
+    let links = demo_quicklinks()
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let rows = fallback_rows(links, cmds, ["cmd:chat", "ql:wiki", "ql:board"], " ownership rules ")
+    assert rows.len() == 3
+    assert rows[0].kind is DisplayRowKind.Command && rows[0].title == "Ask AI \"ownership rules\"" && rows[0].ask_prompt == "ownership rules"
+    assert rows[0].uri_key == "" && rows[0].kind_label == "Ask AI" && rows[0].sf_symbol == "bubble.left.and.text.bubble.right"
+    assert row_primary_label(rows[0]) == "Ask"
+    assert rows[1].kind is DisplayRowKind.Quicklink && rows[1].title == "Search Wikipedia for \"ownership rules\"" && rows[1].kind_label == "Search Web"
+    assert rows[2].title == "Team Board" && rows[2].url == "https://board.example.com/sprint" && rows[2].kind_label == "Quicklink"
+    assert fallback_rows(links, [], ["cmd:chat", "ql:g"], "x y").len() == 1
+
+    let ctx = RootQueryContext { now_s: 1764590400 }
+    let ov = OverrideStore.new()
+    let usage = UsageStore.new()
+    let base = build_root_rows(CatalogIndex.demo(), SearchIndex.from_entries([]), cmds, [], links, [], [], [], usage, ov, "zqxv blorp", SearchScope.Root, ctx)
+    assert base.len() >= 2 && base[base.len() - 2].title == "Search Google for \"zqxv blorp\"" && base[base.len() - 1].title == "Search GitHub for \"zqxv blorp\""
+
+    OverrideStore.set_fallback_keys(mut ov, ["cmd:chat", "ql:yt"])
+    let picked = build_root_rows(CatalogIndex.demo(), SearchIndex.from_entries([]), cmds, [], links, [], [], [], usage, ov, "zqxv blorp", SearchScope.Root, ctx)
+    let n = picked.len()
+    assert n >= 2 && picked[n - 2].ask_prompt == "zqxv blorp" && picked[n - 1].title == "Search YouTube for \"zqxv blorp\""
+    let acts = build_actions_for_row(picked[n - 2], SearchIndex.from_entries([]), usage, ov, "zqxv blorp", 0, Platform.MacOS)
+    assert acts.len() == 1 && acts[0].title == "Ask AI" && acts[0].kind is RowActionKind.RunCommand
+
+    OverrideStore.set_fallback_keys(mut ov, [])
+    let none = build_root_rows(CatalogIndex.demo(), SearchIndex.from_entries([]), cmds, [], links, [], [], [], usage, ov, "zqxv blorp", SearchScope.Root, ctx)
+    for row in none {
+        assert row.ask_prompt.len() == 0 && !std.text.starts_with(row.title, "Search ")
+    }
+}
+
+test "running Root's Ask AI fallback opens Ask AI with the query sent as its first turn" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = fb_launcher()
+            OverrideStore.set_fallback_keys(mut st.overrides, ["cmd:chat"])
+            app_set_query_plain(mut st, "zqxv blorp")
+            app_refresh_results(mut st, mut vs, host)
+            let at: u64 = for i: u64 in 0..st.rows.len() { if st.rows[i].ask_prompt.len() > 0 { break i } } else { 999 }
+            assert at < st.rows.len() && at == st.rows.len() - 1
+            app_activate_root_row(mut st, mut vs, host, at, false, 100)
+            assert st.mode is ViewMode.Chat
+            assert st.chat.turns.len() == 1 && st.chat.turns[0].user_prompt == "zqxv blorp"
+        }
+    }
+}
+
+test "Settings › General › Fallback Commands turns fallbacks on and off, reorders them by key and click, and saves them" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = fb_launcher()
+            app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+            app_settings_set_tab(mut st, mut vs, host, SettingsSection.General)
+            let rows = settings_state_rows(st)
+            let at: u64 = for i: u64 in 0..rows.len() { if rows[i] == SettingRow.FallbackCommands { break i } } else { 99 }
+            assert at < rows.len() && rows[at - 1] == SettingRow.Aliases && settings_enter_label(SettingRow.FallbackCommands) == "Edit"
+            let list = fb_snapshot(mut vs, st)
+            assert fb_find(list, "setting:fallback_commands") is .Some(UiElement { value: "Google, GitHub", .. })
+
+            st.selected = at
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            let (items, sel) = fb_page(st)
+            assert sel == 0 && items.len() == 11 && fb_titles(items) == "Google,GitHub"
+            let page = fb_snapshot(mut vs, st)
+            assert page.audit_warnings.len() == 0
+            assert fb_find(page, "settings:fallback:ql:g") is .Some(UiElement { checked: .Some(true), selected: true, value: "1 · google.com", .. })
+            assert fb_find(page, "settings:fallback:cmd:chat") is .Some(UiElement { label: "Ask AI", checked: .Some(false), .. })
+            assert fb_find(page, "settings:fallback:down:0") is Option.Some && fb_find(page, "settings:fallback:up:0") is .None
+
+            // ↓ ↓ ↵ turns Ask AI on; it joins the end and stays selected.
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 110)
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 111)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 120)
+            let (on_ai, s2) = fb_page(st)
+            assert fb_titles(on_ai) == "Google,GitHub,Ask AI" && s2 == 2 && st.overlay.toast == "Ask AI added to fallbacks"
+            let saved = OverrideStore.fallback_keys(OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides)))
+            assert saved.len() == 3 && saved[2] == "cmd:chat"
+
+            // ⌥↑ twice moves it to the top; ⌥↑ there changes nothing.
+            app_handle_key(mut st, mut vs, host, KEY_UP, MOD_ALT, 130)
+            app_handle_key(mut st, mut vs, host, KEY_UP, MOD_ALT, 131)
+            app_handle_key(mut st, mut vs, host, KEY_UP, MOD_ALT, 132)
+            let (top, s3) = fb_page(st)
+            assert fb_titles(top) == "Ask AI,Google,GitHub" && s3 == 0
+
+            // A row's down arrow moves it; a click elsewhere on a row turns it off.
+            let lv = fallbacks_page_viewport(top.len())
+            let dn = fallback_move_rect(lv.row_y(0.0, 1), false)
+            app_handle_mouse_down(mut st, mut vs, host, dn.x + dn.w * 0.5, dn.y + dn.h * 0.5, 0, 140)
+            let (moved, s4) = fb_page(st)
+            assert fb_titles(moved) == "Ask AI,GitHub,Google" && s4 == 2
+            let ry0 = lv.row_y(0.0, 1)
+            app_handle_mouse_down(mut st, mut vs, host, ROW_TEXT_X + 20.0, ry0 + ROW_H * 0.5, 0, 150)
+            let (clicked, _) = fb_page(st)
+            assert fb_titles(clicked) == "Ask AI,Google" && st.overlay.toast == "GitHub removed from fallbacks"
+
+            // ⌥↓ on a row that is off says to turn it on first.
+            let off_i = fallback_index_of(clicked, "ql:yt")
+            st.panel.settings.page = SettingsPage.Fallbacks { items: clicked, sel: off_i, scroll: 0.0 }
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, MOD_ALT, 160)
+            assert st.overlay.toast == "Turn YouTube on to order it"
+
+            // Esc returns to Settings and the row's summary follows.
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 170)
+            assert st.panel.settings.page is SettingsPage.None && st.mode is ViewMode.Settings
+            assert settings_snapshot(st).fallbacks_label == "Ask AI, Google"
+        }
+    }
+}
+
+test "Linux lists Fallback Commands under General and its page names Alt, not Option" {
+    let rows = settings_active_rows(SettingsSection.General, "", Platform.Linux)
+    assert rows.len() == 4 && rows[0] == SettingRow.LabsInlineGhost && rows[1] == SettingRow.WindowGaps && rows[2] == SettingRow.Aliases && rows[3] == SettingRow.FallbackCommands
+    assert settings_active_rows(SettingsSection.General, "fallback", Platform.Linux).len() == 1
+    provide { TextMeasure.Proportional } {
+        let vs = LauncherViewState.new()
+        vs.linux_keys = true
+        let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+        let items = fallback_items(builtin_quicklinks(), ["ql:g", "cmd:chat"])
+        render_settings_page_view(mut vs, SettingsPage.Fallbacks { items, sel: 0, scroll: 0.0 }, "", full, GlassConfig {})
+        let txt = bytes_into_str(vs.text)
+        assert std.text.contains(txt, "Fallback Commands") && std.text.contains(txt, "Ask AI") && !std.text.contains(txt, "⌥") && !std.text.contains(txt, "⌘")
+    }
+}

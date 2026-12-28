@@ -1,0 +1,240 @@
+/// Incremental filesystem walk, directory scanning, and live delta mutations for SearchIndex.
+namespace switchblade
+
+priv struct WalkNode {
+    dir: str
+    depth: u32
+}
+
+priv fn idx_trim_root(root: str, home: str) -> str {
+    let base = if root.len() > 0 { root.clone() } else { home.clone() }
+    if base.len() > 1 && base.byte(base.len() - 1) == '/' {
+        base[0..(base.len() - 1)].clone()
+    } else {
+        base
+    }
+}
+
+priv fn idx_rel_of(abs_path: str, root: str) -> Option<str> {
+    if root == "/" {
+        if abs_path.len() <= 1 || abs_path.byte(0) != '/' { return Option<str>.None }
+        Option<str>.Some(abs_path[1..abs_path.len()].clone())
+    } else if abs_path.len() > root.len() + 1 && abs_path.starts_with(root) && abs_path.byte(root.len()) == '/' {
+        Option<str>.Some(abs_path[(root.len() + 1)..abs_path.len()].clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+priv fn idx_path_allowed(comps: Vec<str>, is_dir: bool, depth: u32, max_depth: u32) -> bool {
+    if depth == 0 || depth > max_depth { return false }
+    let last = comps.len() - 1
+    for k: u64 in 0..comps.len() {
+        let c = comps[k]
+        if c.len() == 0 || c.byte(0) == '.' { return false }
+        let lower = idx_lower(c)
+        if k == last {
+            if lower.ends_with(".app") { return false }
+            if is_dir && (is_excluded_dir(c) || idx_is_bundle(lower)) { return false }
+        } else if idx_is_bundle(lower) || is_excluded_dir(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Cached parent-directory display string and ASCII masks reused across sibling watcher deltas.
+priv struct ParentDirCache {
+    parent: str = ""
+    home: str = ""
+    dir_disp: str = ""
+    dir_lower: str = ""
+    dir_mask: u64 = 0
+    dir_bi: u64 = 0
+    dir_last: u8 = 0
+}
+
+priv fn idx_resolve_parent_cache(mut cache: ParentDirCache, parent: str, home: str) {
+    if cache.parent != parent || cache.home != home {
+        let disp = format_dir_display(parent, home)
+        let low = std.text.lower(disp)
+        let (dm, dbi) = ascii_masks(low)
+        cache.parent = parent.clone()
+        cache.home = home.clone()
+        cache.dir_disp = disp
+        cache.dir_lower = low.clone()
+        cache.dir_mask = dm
+        cache.dir_bi = dbi
+        cache.dir_last = if low.len() > 0 { low.byte(low.len() - 1) } else { 0 }
+    }
+}
+
+/// Indexes the non-excluded children of a newly created directory, recursing through new subdirectories.
+priv fn idx_walk_new_dir(mut idx: SearchIndex, dir: str, home: str, root: str, max_depth: u32, mut cache: ParentDirCache) needs { std.sys.Fs } {
+    let items: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for item in items {
+        if idx.entries.len() >= INDEX_LIVE_CAP { break () }
+        if item.kind is std.sys.FileKind.Symlink { continue }
+        let is_dir = item.kind is std.sys.FileKind.Dir
+        if !idx_scan_entry_allowed(item.name, item.hidden, is_dir, false) { continue }
+        let lowered = idx_lower(item.name)
+        if is_dir && lowered.ends_with(".app") { continue }
+        let child = if dir == "/" { "/${item.name}" } else { "$dir/${item.name}" }
+        let _ = idx_upsert_cached(mut idx, child, home, root, max_depth, mut cache)
+    }
+}
+
+priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: str, max_depth: u32, mut cache: ParentDirCache) -> bool needs { std.sys.Fs } {
+    let base = idx_trim_root(root, home)
+    if base.len() == 0 { return false }
+    let rel = idx_rel_of(abs_path, base) ?? return false
+    if idx_profile_appdata_path(rel, base, home) { return false }
+    let comps: Vec<str> = [part.clone() for part in std.text.split(rel, "/")]
+    if comps.len() == 0 { return false }
+    let depth = comps.len().to_u32()
+    if depth == 0 || depth > max_depth { return false }
+    let st = std.sys.Fs.stat(abs_path) ?? return false
+    if st.kind is std.sys.FileKind.Symlink || st.kind is std.sys.FileKind.Other { return false }
+    let is_dir = st.kind is std.sys.FileKind.Dir
+    let name = comps[comps.len() - 1].clone()
+    let last_slash = abs_path.len() - name.len() - 1
+    if !idx_path_allowed(comps, is_dir, depth, max_depth) { return false }
+    let parent = if last_slash == 0 { "/" } else { abs_path[0..last_slash].clone() }
+    idx_resolve_parent_cache(mut cache, parent, home)
+    let lower = idx_lower(name)
+    let entry = new_entry_prelowered(name, lower, IndexDir { path: parent.clone(), lower: cache.dir_lower.clone(), disp: cache.dir_disp.clone() }, is_dir, depth)
+    let m = idx_masks_for(entry, lower, cache.dir_mask, cache.dir_bi, cache.dir_last)
+    let added = idx_put(mut idx, entry, m)
+    if added && is_dir && depth < max_depth {
+        idx_walk_new_dir(mut idx, abs_path, home, base, max_depth, mut cache)
+    }
+    added
+}
+
+/// Incrementally indexes one live path, matching the full walk's masks bit for bit.
+pub fn SearchIndex.upsert_path(mut idx: SearchIndex, abs_path: str, home: str, root: str, max_depth: u32) -> bool needs { std.sys.Fs } {
+    let cache = ParentDirCache {}
+    idx_upsert_cached(mut idx, abs_path, home, root, max_depth, mut cache)
+}
+
+/// Applies a C watcher delta: U path upserts, D path tombstones, F asks for a full rescan.
+pub fn SearchIndex.apply_delta_tsv(mut idx: SearchIndex, raw: str, home: str, custom_root: str, max_depth: u32) -> (bool, bool) needs { std.sys.Fs } {
+    let changed = false
+    let needs_full = false
+    let root = if custom_root.len() > 0 { custom_root.clone() } else { home.clone() }
+    let cache = ParentDirCache {}
+    let saw_upsert = false
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols[0] == "F" {
+            needs_full = true
+        } else if cols.len() >= 2 && cols[1].len() > 0 {
+            if cols[0] == "U" {
+                let ok = if !saw_upsert && (std.text.find_byte_from(raw, line.len() + 1, |b: u8| -> bool { b == 'U' }) is .None) {
+                    SearchIndex.upsert_path(mut idx, cols[1], home, root, max_depth)
+                } else {
+                    idx_upsert_cached(mut idx, cols[1], home, root, max_depth, mut cache)
+                }
+                saw_upsert = true
+                if ok { changed = true }
+            } else if cols[0] == "D" {
+                if SearchIndex.remove_path(mut idx, cols[1]) { changed = true }
+            }
+        }
+    }
+    (changed, needs_full)
+}
+
+priv fn idx_push(mut idx: SearchIndex, name: str, raw_lower: str, dir: IndexDir, dir_mask: u64, dir_bigrams: u64, dir_last_b: u8, is_dir: bool, depth: u32, cap: u64) {
+    let entry = new_entry_prelowered(name, raw_lower, dir, is_dir, depth)
+    let m = idx_masks_for(entry, raw_lower, dir_mask, dir_bigrams, dir_last_b)
+    let _ = idx_put_capped(mut idx, entry, m, cap)
+}
+
+priv fn idx_scan_dir_files_only(
+    cur_dir: str,
+    cur_depth: u32,
+    home: str,
+    max_depth: u32,
+    max_entries: u64,
+    skip_profile_appdata: bool,
+    mut idx: SearchIndex,
+    mut queue: Vec<WalkNode>,
+) needs { std.sys.Fs } {
+    let items: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur_dir) ?? []
+    if items.len() > 0 {
+        let dir_disp = format_dir_display(cur_dir, home)
+        let dir_lower = std.text.lower(dir_disp)
+        let (dir_mask, dir_bi) = ascii_masks(dir_lower)
+        let dir_last: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
+        let dir_info = IndexDir { path: cur_dir.clone(), lower: dir_lower, disp: dir_disp }
+        let scan_cap = std.num.min(max_entries, INDEX_LIVE_CAP)
+        for item in items {
+            if idx.entries.len() >= max_entries { break () }
+            let is_dir = item.kind is std.sys.FileKind.Dir
+            if !(item.kind is std.sys.FileKind.Symlink) && idx_scan_entry_allowed(item.name, item.hidden, is_dir, skip_profile_appdata) {
+                if is_dir {
+                    let lower = idx_lower(item.name)
+                    if !lower.ends_with(".app") {
+                        let bundle = idx_is_bundle(lower)
+                        idx_push(mut idx, item.name, lower, dir_info, dir_mask, dir_bi, dir_last, !bundle, cur_depth + 1, scan_cap)
+                        if !bundle && cur_depth + 1 < max_depth {
+                            let child = if cur_dir == "/" { "/${item.name}" } else { "$cur_dir/${item.name}" }
+                            queue.push(WalkNode { dir: child, depth: cur_depth + 1 })
+                        }
+                    }
+                } else {
+                    let lower = idx_lower(item.name)
+                    idx_push(mut idx, item.name, lower, dir_info, dir_mask, dir_bi, dir_last, false, cur_depth + 1, scan_cap)
+                }
+            }
+        }
+    }
+}
+
+priv fn idx_new_index(init_cap: u64) -> SearchIndex {
+    SearchIndex {
+        entries: Vec.with_capacity(init_cap),
+        name_masks: Vec.with_capacity(init_cap),
+        name_bigrams: Vec.with_capacity(init_cap),
+        path_masks: Vec.with_capacity(init_cap),
+        path_bigrams: Vec.with_capacity(init_cap),
+        word_starts: Vec.with_capacity(init_cap),
+        first_bytes: Vec.with_capacity(init_cap),
+    }
+}
+
+/// Drains a breadth-first walk queue, indexing each directory and enqueueing its children.
+priv fn idx_drain_walk(mut idx: SearchIndex, mut queue: Vec<WalkNode>, home: str, max_depth: u32, max_entries: u64) needs { std.sys.Fs } {
+    let q_head: u64 = 0
+    while q_head < queue.len() && idx.entries.len() < max_entries {
+        let cur_dir = queue[q_head].dir.clone()
+        let cur_depth = queue[q_head].depth
+        q_head = q_head + 1
+        idx_scan_dir_files_only(cur_dir, cur_depth, home, max_depth, max_entries, false, mut idx, mut queue)
+    }
+}
+
+/// Personal roots drained before the rest of home so a 40,000-entry cap never drops them.
+@budget(max_heap_allocs: 0)
+priv fn idx_priority_dir(dir: str) -> bool {
+    dir.ends_with("/Desktop") || dir.ends_with("/Downloads") || dir.ends_with("/Documents")
+}
+
+/// Files-only SoA indexer (skips .app bundles which live exclusively in CatalogIndex).
+priv fn index_files_soa(home: str, custom_root: str, max_depth: u32, max_entries: u64) -> SearchIndex needs { std.sys.Fs } {
+    let idx = idx_new_index(std.num.min(max_entries, 4096))
+    let queue: Vec<WalkNode> = Vec.with_capacity(512)
+    if custom_root.len() > 0 {
+        queue.push(WalkNode { dir: custom_root.clone(), depth: 0 })
+        idx_drain_walk(mut idx, mut queue, home, max_depth, max_entries)
+    } else if home.len() > 0 {
+        idx_scan_dir_files_only(home, 0, home, max_depth, max_entries, true, mut idx, mut queue)
+        let prio: Vec<WalkNode> = [node.clone() for node in queue if idx_priority_dir(node.dir)]
+        let rest: Vec<WalkNode> = [node.clone() for node in queue if !idx_priority_dir(node.dir)]
+        idx_drain_walk(mut idx, mut prio, home, max_depth, max_entries)
+        idx_drain_walk(mut idx, mut rest, home, max_depth, max_entries)
+    }
+    idx
+}

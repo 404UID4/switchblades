@@ -1,0 +1,124 @@
+/// Windows shortcut and privacy controls: the tray command, summon chord switch, opt-in Alt+Tab
+/// app switcher, screen-share hiding and Hyperkey's Windows labels/config bits. No test opens a
+/// desktop window, installs a hook or registers a real shortcut.
+namespace switchblade
+
+priv fn wk_has_row(rows: Vec<SettingRow>, want: SettingRow) -> bool {
+    for r in rows { if r == want { return true } }
+    false
+}
+
+priv fn wk_cmd(cmds: Vec<SystemCmd>, want: SystemAction) -> Option<SystemCmd> {
+    for c in cmds { if c.action == want { return .Some(c.clone()) } }
+    .None
+}
+
+test "Windows exposes the tray icon, summon chord, screen share, app switcher and Hyperkey controls" {
+    let p = Platform.Windows
+    assert SettingRow.MenuBarIcon.support() == PlatformSupport.MacAndWindows
+    assert SettingRow.SummonHotkey.support() == PlatformSupport.MacAndWindows
+    assert SettingRow.ScreenShare.support() == PlatformSupport.MacAndWindows
+    assert SettingRow.CmdTabSwitcher.support() == PlatformSupport.MacAndWindows
+    assert SettingRow.Hyperkey.support() == PlatformSupport.MacAndWindows
+    assert SettingRow.MenuBarIcon.title_for(p) == "Show Tray Icon"
+    assert SettingRow.CmdTabSwitcher.title_for(p) == "Replace Alt+Tab Switcher"
+    for row in [SettingRow.MenuBarIcon, SettingRow.SummonHotkey, SettingRow.ScreenShare, SettingRow.CmdTabSwitcher, SettingRow.Hyperkey] {
+        assert wk_has_row(settings_visible_rows_for("", p), row)
+        let kws = row.meta().keywords_on(p)
+        assert !std.text.contains(kws, "⌘")
+        assert !std.text.contains(kws, "⌥")
+    }
+    assert wk_has_row(settings_visible_rows_for("alt tab", p), SettingRow.CmdTabSwitcher)
+    assert wk_has_row(settings_visible_rows_for("tray", p), SettingRow.MenuBarIcon)
+    assert wk_has_row(settings_visible_rows_for("hyper", p), SettingRow.Hyperkey)
+
+    let cmds = builtin_commands_for(p)
+    if wk_cmd(cmds, SystemAction.ToggleMenuBarIcon) is .Some(tray) {
+        assert tray.title == "Toggle Tray Icon"
+        assert std.text.contains(tray.subtitle, "notification area")
+        assert std.text.contains(tray.keywords_lower, "tray")
+    } else {
+        assert false
+    }
+    if wk_cmd(cmds, SystemAction.ToggleSummonHotkey) is .Some(summon) {
+        assert std.text.contains(summon.subtitle, "Ctrl+Space") && std.text.contains(summon.subtitle, "Alt+Space")
+        assert std.text.contains(summon.keywords_lower, "ctrl")
+    } else {
+        assert false
+    }
+}
+
+test "Windows keeps Alt+Space as the normal summon default and Alt+T as the demo terminal shortcut" {
+    assert startup_summon_pref(Platform.Windows, SummonHotkey.Auto) == SummonHotkey.OptSpace
+    assert startup_summon_pref(Platform.Windows, SummonHotkey.CmdSpace) == SummonHotkey.CmdSpace
+    assert startup_summon_pref(Platform.Windows, SummonHotkey.OptSpace) == SummonHotkey.OptSpace
+    assert startup_summon_pref(Platform.MacOS, SummonHotkey.Auto) == SummonHotkey.Auto
+    if std.os.windows() {
+        let demo = OverrideStore.demo()
+        let terminal = for hk in demo.hotkeys {
+            if hk.key == "app:/Applications/Ghostty.app" { break Option<UserHotkey>.Some(hk.clone()) }
+        } else { Option<UserHotkey>.None }
+        if terminal is .Some(hk) {
+            assert hk.mac_keycode == 17 && hk.mods == MOD_ALT
+            assert shortcut_text(Platform.Windows, hk.label) == "Alt+T"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Windows Hyperkey spells the stored keys as Right Ctrl and Right Alt and encodes the key in its config bits" {
+    assert HyperkeyKey.CapsLock.label_for(Platform.Windows) == "Caps Lock"
+    assert HyperkeyKey.RightCmd.label_for(Platform.Windows) == "Right Ctrl"
+    assert HyperkeyKey.RightOpt.label_for(Platform.Windows) == "Right Alt"
+    assert HyperkeyKey.CapsLock.ix() == 0 && HyperkeyKey.RightCmd.ix() == 1 && HyperkeyKey.RightOpt.ix() == 2
+    let on = HyperkeyConfig { enabled: true }
+    assert on.summary_for(Platform.Windows) == "Caps Lock → Win+Alt+Ctrl"
+    assert HyperkeyConfig { enabled: true, shift: true, key: HyperkeyKey.RightOpt }.summary_for(Platform.Windows) == "Right Alt → Win+Alt+Ctrl+Shift"
+    assert on.header_for(Platform.Windows) == "Caps Lock acts as Win+Alt+Ctrl"
+    assert HyperkeyConfig { enabled: true, key: HyperkeyKey.RightCmd }.header_for(Platform.Windows) == "Right Ctrl acts as Win+Alt+Ctrl"
+    assert hyperkey_host_bits(on) == switchblade_host.HYPERKEY_ON
+    assert hyperkey_host_bits(HyperkeyConfig { enabled: true, key: HyperkeyKey.RightCmd }) == switchblade_host.HYPERKEY_ON | (1 << switchblade_host.HYPERKEY_KEY_OFFSET)
+    assert hyperkey_host_bits(HyperkeyConfig { enabled: true, shift: true, quick: HyperkeyQuick.CapsLock, key: HyperkeyKey.RightOpt }) == 1 | 2 | 8 | (2 << 4)
+    assert HyperkeyRow.Shift.title_for(Platform.Windows) == "Include Shift"
+    assert HyperkeyRow.Key.value_for(HyperkeyConfig { key: HyperkeyKey.RightCmd }, Platform.Windows) == "Right Ctrl"
+    assert std.text.contains(hyperkey_status_note_for(Platform.Windows, HyperkeyStatus.Failed), "keyboard hook")
+    assert !std.text.contains(hyperkey_status_note_for(Platform.Windows, HyperkeyStatus.Failed), "macOS")
+    assert !std.text.contains(hyperkey_tip_for(on, Platform.Windows), "⌘")
+    assert !std.text.contains(hyperkey_tip_for(on, Platform.Windows), "⌥")
+}
+
+test "Windows offscreen settings keep Hyperkey and the app switcher without touching a live host" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Settings, true)
+            st.platform = Platform.Windows
+            st.catalog.cmds = builtin_commands_for(Platform.Windows)
+            st.panel.ax_trusted = false
+            st.panel.active_hotkey_is_cmd = false
+            st.overrides.hyperkey = HyperkeyConfig { enabled: true, key: HyperkeyKey.RightCmd, quick: HyperkeyQuick.Escape }
+            app_hyperkey_boot(mut st, host)
+            assert st.panel.hyperkey_status == HyperkeyStatus.Active
+            assert settings_snapshot(st).hyperkey == "Right Ctrl → Win+Alt+Ctrl"
+            st.overrides.hyperkey = HyperkeyConfig {}
+            app_hyperkey_sync(mut st, host)
+            assert st.panel.hyperkey_status == HyperkeyStatus.Off
+
+            app_toggle_cmd_tab_switcher(mut st, host, 1000)
+            assert st.overrides.cmd_tab_switcher && st.overrides.cmd_tab_switcher_set
+            assert st.overlay.toast == "Alt+Tab window switcher on"
+            app_toggle_cmd_tab_switcher(mut st, host, 2000)
+            assert !st.overrides.cmd_tab_switcher
+            assert st.overlay.toast == "Alt+Tab window switcher off"
+
+            app_toggle_summon_hotkey(mut st, host, 3000)
+            assert st.overlay.toast == "Summon hotkey set to Ctrl+Space"
+            assert st.panel.active_hotkey_is_cmd
+            assert st.overrides.summon_hotkey == SummonHotkey.CmdSpace
+            app_toggle_summon_hotkey(mut st, host, 4000)
+            assert !st.panel.active_hotkey_is_cmd && st.overrides.summon_hotkey == SummonHotkey.OptSpace
+            assert st.overlay.toast == "Summon hotkey set to Alt+Space"
+        }
+    }
+}

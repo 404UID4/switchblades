@@ -1,0 +1,223 @@
+/// Settings › Hotkeys' controller: the custom hotkey rows listed after the Summon Hotkey row, opening the
+/// ⌘K popover's recorder to change one, removing one, its ⌘K actions, and the demo proofs.
+namespace switchblade
+
+/// How custom hotkey `key` reads and looks: its title, then its bundle path (apps, extensions) or SF Symbol.
+priv fn hotkey_row_label(st: LauncherState, key: str) -> (str, str, str) {
+    if key.starts_with("app:") {
+        if app_hotkey_missing(st, key) { return (hotkey_item_title(st.catalog.cmds, key), "", "app.dashed") }
+        for a in st.catalog.cat.apps {
+            if a.uri_key == key { return (a.title.clone(), a.path.clone(), "") }
+        }
+    }
+    if bluetooth_parse_cmd_slug(key) is .Some(target) {
+        let verb = if target.connect { "Connect" } else { "Disconnect" }
+        for d in st.live.bt.devices {
+            if d.addr48 == target.addr48 { return ("$verb ${d.name}", "", "headphones") }
+        }
+        return ("$verb Bluetooth Device", "", "headphones")
+    }
+    if audio_device_hotkey_label(st.live.audio, key) is .Some((title, symbol)) {
+        return (title, "", symbol)
+    }
+    alias_item_label(st, key)
+}
+
+/// Every custom hotkey as the overrides hold it now, with what else shares its chord, by title.
+priv fn hotkey_list_rows(st: LauncherState) -> Vec<HotkeyListRow> {
+    let titles: Vec<str> = []
+    let out: Vec<HotkeyListRow> = []
+    for hk in st.overrides.hotkeys {
+        let (title, icon_path, symbol) = hotkey_row_label(st, hk.key)
+        titles.push(title.clone())
+        out.push(HotkeyListRow {
+            key: hk.key.clone(),
+            title,
+            label: app_hotkey_label(st, hk.label),
+            kind: hotkey_kind_label(st.catalog.exts, hk.key),
+            icon_path,
+            symbol: if symbol.len() > 0 { symbol } else { "keyboard" },
+            missing: app_hotkey_missing(st, hk.key),
+            off: !app_hotkey_enabled(st, hk.key),
+        })
+    }
+    let summon = summon_user_hotkey(st.panel.active_hotkey_is_cmd)
+    for i: u64 in 0..out.len() {
+        out[i].conflict = hotkey_conflict_label(st.overrides.hotkeys, titles, i, summon)
+    }
+    hotkey_rows_sorted(out)
+}
+
+/// The custom hotkey that holds the Summon Hotkey's chord, for the Summon Hotkey row; "" when none does.
+priv fn settings_summon_conflict(st: LauncherState) -> str {
+    if st.platform.is_linux() { return "" }
+    let titles: Vec<str> = []
+    for hk in st.overrides.hotkeys {
+        let (title, _, _) = hotkey_row_label(st, hk.key)
+        titles.push(title)
+    }
+    summon_conflict_label(st.overrides.hotkeys, titles, summon_user_hotkey(st.panel.active_hotkey_is_cmd))
+}
+
+/// Filter across sections just like the fixed settings. Resolve conflicts before filtering
+/// so a hidden peer still owns its chord. Never include a bundle path in the search text.
+priv fn settings_hotkey_rows(st: LauncherState) -> Vec<HotkeyListRow> {
+    if st.platform.is_linux() { return [] }
+    if settings_query_is_blank(st.query) {
+        return if st.panel.settings.tab == SettingsSection.Hotkeys { hotkey_list_rows(st) } else { [] }
+    }
+    let terms = split_query_terms(std.text.lower(std.text.trim(st.query)))
+    let out: Vec<HotkeyListRow> = []
+    for r in hotkey_list_rows(st) {
+        let base = if r.key.starts_with("app:") { hotkey_item_title(st.catalog.cmds, r.key) } else { "" }
+        let owner = if r.key.starts_with("ext:") && st.catalog.exts.find_id(r.key) is .Some(id) {
+            st.catalog.exts.items[id.raw.to_u64()].pack_title.clone()
+        } else { "" }
+        let alias = OverrideStore.get_alias(st.overrides, r.key)
+        let hay = std.text.lower("${r.title} $base $owner $alias ${r.detail()} ${r.kind} ${shortcut_text(st.platform, r.label)} hotkeys shortcut keybind")
+        let keep = for t in terms {
+            if !hay.contains(t) { break false }
+        } else { true }
+        if keep { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn settings_hotkey_selection(st: LauncherState) -> str {
+    if !(st.mode is ViewMode.Settings) || settings_has_page(st) { return "" }
+    let row = settings_selected_hotkey(st) ?? return ""
+    row.key.clone()
+}
+
+/// Keep the target selected across sorting, transfer or refresh. If it left the filter,
+/// pick its successor (or the last row left) and bring it back inside the viewport.
+priv fn settings_restore_hotkey_selection(mut st: LauncherState, key: str) {
+    if key.len() == 0 { return () }
+    let rows = settings_hotkey_rows(st)
+    let fixed = settings_state_rows(st).len() + settings_ext_rows(st).len()
+    for i: u64 in 0..rows.len() {
+        if rows[i].key == key { st.selected = fixed + i; break }
+    }
+    let lv = settings_list_viewport(fixed + rows.len())
+    st.selected = if lv.count == 0 { 0 } else { std.num.min(st.selected, lv.count - 1) }
+    st.scroll_y = if lv.count == 0 { 0.0 } else { lv.reveal(lv.clamp(st.scroll_y), st.selected) }
+}
+
+/// The custom hotkey row that is selected, if one is.
+priv fn settings_selected_hotkey(st: LauncherState) -> Option<HotkeyListRow> {
+    let fixed = settings_state_rows(st).len() + settings_ext_rows(st).len()
+    if st.selected < fixed { return .None }
+    let rows = settings_hotkey_rows(st)
+    let i = st.selected - fixed
+    if i < rows.len() { .Some(rows[i].clone()) } else { .None }
+}
+
+/// ↵, Space or a click on a custom hotkey row opens the recorder for it in the ⌘K popover; false
+/// (untouched) when another row is selected.
+priv fn app_settings_hotkey_activate(mut st: LauncherState, host: HostHandle) -> bool needs { AppServices, std.sys.Clock } {
+    let row = settings_selected_hotkey(st) ?? return false
+    app_open_hotkey_recorder(mut st, host, row.key, row.title)
+    true
+}
+
+/// Remove the selected custom hotkey and keep the selection inside the rows that are left.
+priv fn app_settings_hotkey_remove(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let row = settings_selected_hotkey(st) ?? return ()
+    app_clear_hotkey(mut st, mut vs, host, row.key, row.title, now_ns)
+}
+
+/// ⌘⌫ on a custom hotkey row removes it; false (untouched) for any other key or row, or while a
+/// sub-view shows.
+priv fn app_settings_hotkeys_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.mode is ViewMode.Settings) || settings_has_page(st) { return false }
+    if !(key == KEY_BACKSPACE && m.only_cmd()) || settings_selected_hotkey(st) is .None { return false }
+    app_settings_hotkey_remove(mut st, mut vs, host, now_ns)
+    true
+}
+
+/// A click on a custom hotkey row's remove mark removes it; false for anywhere else.
+priv fn app_settings_hotkey_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ry: f32, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if settings_selected_hotkey(st) is .None || !hit_test_rect(hotkey_row_remove_rect(ry), 0.0, px, py) { return false }
+    app_settings_hotkey_remove(mut st, mut vs, host, now_ns)
+    true
+}
+
+priv fn build_settings_actions(st: LauncherState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    push_list_bindings(mut out, st, selected_bindings(st))
+    out
+}
+
+/// Select the custom hotkey row for `key` on the Hotkeys tab and scroll it into view.
+priv fn app_settings_select_hotkey(mut st: LauncherState, key: str) {
+    st.panel.settings.tab = SettingsSection.Hotkeys
+    let rows = settings_hotkey_rows(st)
+    for i: u64 in 0..rows.len() {
+        if rows[i].key == key { st.selected = settings_state_rows(st).len() + settings_ext_rows(st).len() + i }
+    }
+    st.scroll_y = settings_state_viewport(st).reveal(0.0, st.selected)
+    st.dirty = true
+}
+
+/// The Hotkeys tab a `--settings-page` proof names, with made-up bindings: `hotkeys` selects Clipboard's
+/// row, `hotkeys-conflict` binds Emoji to the Summon Hotkey's chord and Switch Window to Clipboard's, `hotkeys-empty` drops every custom hotkey, `hotkeys-actions` opens ⌘K on a
+/// row and `hotkeys-change` its recorder.
+priv fn app_settings_hotkeys_proof(mut st: LauncherState, host: HostHandle, name: str) needs { AppServices, std.sys.Clock } {
+    if !name.starts_with("hotkeys") { return () }
+    if name == "hotkeys-missing" || name == "hotkeys-replace" || name == "hotkeys-filter" || name == "hotkeys-held" {
+        let key = "app:/Applications/Orbit.app"
+        st.catalog.missing_hotkey_apps = [key.clone()]
+        st.overrides.hyperkey = HyperkeyConfig { enabled: true }
+        st.panel.hyperkey_status = HyperkeyStatus.Active
+        OverrideStore.set_hotkey(mut st.overrides, key, 31, MOD_HYPER, format_hotkey_label(MOD_HYPER, 'o'))
+        if name == "hotkeys-filter" { app_set_query_plain(mut st, "orbit"); app_sync_query_metrics(mut st, host) }
+        let edit = name == "hotkeys-replace" || name == "hotkeys-held"
+        app_settings_select_hotkey(mut st, if edit { "cmd:clipboard" } else { key })
+        if edit {
+            let _ = app_settings_hotkey_activate(mut st, host)
+            app_recorder_mods(mut st, MOD_HYPER)
+            if name == "hotkeys-replace" { app_recorder_offer(mut st, UserHotkey { key, mac_keycode: 31, mods: MOD_HYPER, label: format_hotkey_label(MOD_HYPER, 'o') }) }
+        }
+    } else if name == "hotkeys-empty" {
+        st.overrides.hotkeys = []
+        app_settings_select_hotkey(mut st, "")
+    } else if name == "hotkeys-conflict" {
+        let summon = summon_user_hotkey(st.panel.active_hotkey_is_cmd)
+        st.overrides.hotkeys.push(UserHotkey { key: "cmd:emoji", mac_keycode: summon.mac_keycode, mods: summon.mods, label: summon.label.clone() })
+        st.overrides.hotkeys.push(UserHotkey { key: "cmd:windows", mac_keycode: 9, mods: MOD_CMD | MOD_SHIFT, label: "⌘⇧V" })
+        app_settings_select_hotkey(mut st, "cmd:emoji")
+    } else {
+        app_settings_select_hotkey(mut st, "cmd:clipboard")
+    }
+    if name == "hotkeys-actions" {
+        app_open_actions(mut st, host)
+    } else if name == "hotkeys-change" {
+        let _ = app_settings_hotkey_activate(mut st, host)
+    }
+}
+
+priv fn windows_summon_label(ctrl: bool) -> str {
+    if ctrl { "Ctrl+Space" } else { "Alt+Space" }
+}
+
+/// The native window replaces a registration by id; restore the old chord on failure.
+priv fn app_toggle_windows_summon(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let ctrl = !st.panel.active_hotkey_is_cmd
+    let next = if ctrl { MOD_CMD } else { MOD_ALT }
+    let chord = windows_summon_label(ctrl)
+    if OverrideStore.find_hotkey_key(st.overrides, KEYCODE_SPACE.to_u32(), next) is .Some(key) {
+        let (title, _, _) = hotkey_row_label(st, key)
+        app_set_toast(mut st, "$chord is already assigned to $title", now_ns)
+        return ()
+    }
+    if !host_register_summon_hotkey(host, KEYCODE_SPACE, next) {
+        let prev = if ctrl { MOD_ALT } else { MOD_CMD }
+        let restored = host_register_summon_hotkey(host, KEYCODE_SPACE, prev)
+        app_set_toast(mut st, if restored { "$chord is already in use" } else { "No summon shortcut available" }, now_ns)
+        return ()
+    }
+    st.panel.active_hotkey_is_cmd = ctrl
+    st.overrides.summon_hotkey = if ctrl { SummonHotkey.CmdSpace } else { SummonHotkey.OptSpace }
+    save_override_store(st.home, st.overrides)
+    app_set_toast(mut st, "Summon hotkey set to $chord", now_ns)
+}

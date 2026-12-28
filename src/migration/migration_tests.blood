@@ -1,0 +1,424 @@
+/// Pure unit tests for Raycast Snippets & Quicklinks and Alfred snippet JSON migration parsing.
+namespace switchblade
+
+priv fn migration_parse(raw: str) -> Vec<MigrationItem> {
+    migration_decode(raw).items
+}
+
+priv fn mig_t_warn_has(item: MigrationItem, needle: str) -> bool {
+    item.warning.len() > 0 && std.text.contains(item.warning, needle)
+}
+
+priv fn mig_t_snip_json(name: str, text: str) -> str {
+    let jn: str = jstr(name)
+    let jt: str = jstr(text)
+    "{\"name\":$jn,\"text\":$jt}"
+}
+
+priv fn mig_t_link_json(name: str, link: str) -> str {
+    let jn: str = jstr(name)
+    let jl: str = jstr(link)
+    "{\"name\":$jn,\"link\":$jl}"
+}
+
+priv fn mig_t_dollar() -> str {
+    let b = std.bytes.Bytes.with_capacity(1)
+    b.push_byte('$')
+    bytes_into_str(b)
+}
+
+test "migration_parse reads Raycast snippets array, single object, wrapper, quotes, and BOM" {
+    let first: str = "{\"name\":\"Email Sign-off\",\"text\":\"Thanks,\\n\\t\\\"Alex\\\"\\\\Team\",\"keyword\":\" ;sig \",\"id\":\"ignored-1\"}"
+    let second: str = "{\"name\":\"No Keyword\",\"text\":\"  keep outer spaces  \"}"
+    let third: str = "{\"title\":\"Null Keyword\",\"content\":\"Plain body\",\"keyword\":null}"
+    let items = migration_parse("[$first,$second,$third]")
+    assert items.len() == 3
+    assert items[0].kind == MigrationKind.Snippet
+    assert items[0].name == "Email Sign-off"
+    assert items[0].keyword == ";sig"
+    assert items[0].value == "Thanks,\n\t\"Alex\"\\Team"
+    assert items[0].warning.contains("whitespace")
+
+    assert items[1].kind == MigrationKind.Snippet
+    assert items[1].name == "No Keyword"
+    assert items[1].keyword == ""
+    assert items[1].value == "  keep outer spaces  "
+    assert items[1].warning == ""
+
+    assert items[2].kind == MigrationKind.Snippet
+    assert items[2].name == "Null Keyword"
+    assert items[2].keyword == ""
+    assert items[2].value == "Plain body"
+    assert items[2].warning == ""
+
+    let single = migration_parse("\u{feff} {\"name\": \"Solo\", \"text\": \"Hello\"}\n")
+    assert single.len() == 1
+    assert single[0].name == "Solo" && single[0].value == "Hello"
+
+    let wrapped = migration_parse("{\"snippets\": [{\"name\": \"Wrapped\", \"text\": \"Body\", \"keyword\": \";w\"}]}")
+    assert wrapped.len() == 1
+    assert wrapped[0].keyword == ";w" && wrapped[0].value == "Body"
+}
+
+test "migration_parse reads Raycast quicklinks, field variants, and combined wrappers" {
+    let a: str = "{\"name\":\"Linear\",\"link\":\"https://linear.app/acme/search?q={Query}\",\"icon\":\"linear\"}"
+    let b: str = "{\"name\":\"Docs\",\"url\":\"HTTPS://docs.example.com/search?q={argument name=\\\"term\\\"}\",\"alias\":\"doc\",\"openWith\":\"Safari\"}"
+    let c: str = "{\"title\":\"Explicit Key\",\"link\":\"http://localhost:8080/items/{query}\",\"keyword\":\"loc\",\"alias\":\"ignored\"}"
+    let d: str = "{\"name\":\"Empty Key Fallback\",\"link\":\"https://example.com/\",\"keyword\":\"   \",\"alias\":\"ex\"}"
+    let e: str = mig_t_link_json("Subdomain", "https://{argument name=\"org\"}.example.com/issues")
+    let f: str = "{\"name\":\"IPv6 Local\",\"link\":\"http://[::1]:3000/status#ok\"}"
+    let items = migration_parse("[$a,$b,$c,$d,$e,$f]")
+    assert items.len() == 6
+
+    assert items[0].kind == MigrationKind.Quicklink
+    assert items[0].name == "Linear"
+    assert items[0].keyword == ""
+    assert items[0].value == "https://linear.app/acme/search?q={query}"
+    assert items[0].warning == ""
+
+    assert items[1].keyword == "doc" && items[1].app == "Safari"
+    assert items[1].value == "https://docs.example.com/search?q={argument name=\"term\"}"
+    assert items[1].warning == ""
+
+    assert items[2].name == "Explicit Key"
+    assert items[2].keyword == "loc"
+    assert items[2].value == "http://localhost:8080/items/{query}"
+
+    assert items[3].keyword == "ex"
+    assert items[3].value == "https://example.com/"
+
+    assert items[4].value == "https://{query}.example.com/issues"
+    assert items[4].warning == ""
+
+    assert items[5].value == "http://[::1]:3000/status#ok"
+    assert items[5].warning == ""
+
+    let single = migration_parse("{\"name\": \"One\", \"link\": \"https://example.com/p\"}")
+    assert single.len() == 1 && single[0].kind == MigrationKind.Quicklink
+
+    let both = migration_parse("""
+    {
+      "snippets": [{"name": "S", "text": "hi"}],
+      "quicklinks": [{"name": "Q", "link": "https://example.com"}]
+    }
+    """)
+    assert both.len() == 2
+    assert both[0].kind == MigrationKind.Snippet && both[1].kind == MigrationKind.Quicklink
+}
+
+test "migration_parse reads Alfred snippet JSON entries and arrays" {
+    let raw: str = "{\"alfredsnippet\":{\"snippet\":\"Hello \\\"friend\\\",\\nMeet at {cursor} ({datetime})\",\"dontautoexpand\":true,\"uid\":\"12345678-1234-1234-1234-1234567890AB\",\"name\":\"Greeting\",\"keyword\":\"!hi\"}}"
+    let items = migration_parse(raw)
+    assert items.len() == 1
+    assert items[0].kind == MigrationKind.Snippet
+    assert items[0].name == "Greeting"
+    assert items[0].keyword == ""
+    assert items[0].value == "Hello \"friend\",\nMeet at {cursor} ({date} {time})"
+    assert items[0].warning == ""
+
+    let minimal = migration_parse("{\"alfredsnippet\":{\"name\":\"Bare\",\"snippet\":\"{clipboard}\"}}")
+    assert minimal.len() == 1
+    assert minimal[0].keyword == "" && minimal[0].value == "{clipboard}" && minimal[0].warning == ""
+
+    let arr = migration_parse("[{\"alfredsnippet\":{\"name\":\"A\",\"snippet\":\"one\",\"dontautoexpand\":false}},{\"alfredsnippet\":{\"name\":\"B\",\"snippet\":\"two\",\"uid\":null}}]")
+    assert arr.len() == 2 && arr[0].value == "one" && arr[1].value == "two"
+}
+
+test "migration_parse preserves literal and JSON-escaped Unicode" {
+    let s: str = "{\"name\":\"Caf\\u00e9\",\"text\":\"naïve \\u65e5\\u672c語 🚀\",\"keyword\":\";café\"}"
+    let l: str = mig_t_link_json("Wiki", "https://example.com/wiki/Café?q={argument name=\"café\"}")
+    let items = migration_parse("[$s,$l]")
+    assert items.len() == 2
+    assert items[0].name == "Café"
+    assert items[0].keyword == ";café"
+    assert items[0].value == "naïve 日本語 🚀"
+    assert items[1].value == "https://example.com/wiki/Café?q={argument name=\"café\"}"
+    assert items[1].warning == ""
+}
+
+test "migration_parse preserves named Quicklink fields and flags unsupported options" {
+    let clean_entries: Vec<str> = [
+        mig_t_link_json("Upper", "https://example.com/?q={QUERY}"),
+        mig_t_link_json("Anon", "https://example.com/?a={argument}&b={Query}&c={query}"),
+        mig_t_link_json("NamedRepeat", "https://example.com/?a={argument name=\"Term\"}&b={argument name=\"term\"}"),
+        mig_t_link_json("QuotedName", "https://example.com/?q={argument name=\"say \\\"hi\\\"\"}"),
+        mig_t_link_json("BraceInName", "https://example.com/?q={argument name=\"a}b\"}"),
+        mig_t_link_json("EncodedTrue", "https://example.com/?q={argument name=\"q\" percent-encoded=\"true\"}"),
+    ]
+    let clean_body: str = std.text.join(clean_entries, ",")
+    let ok = migration_parse("[$clean_body]")
+    assert ok.len() == 6
+    assert ok[0].value == "https://example.com/?q={query}" && ok[0].warning == ""
+    assert ok[1].value == "https://example.com/?a={query}&b={query}&c={query}" && ok[1].warning == ""
+    assert tpl_has_args(ok[2].value) && ok[2].warning == ""
+    assert tpl_has_args(ok[3].value) && ok[3].warning == ""
+    assert tpl_has_args(ok[4].value) && ok[4].warning == ""
+    assert ok[5].value == "https://example.com/?q={argument name=\"q\"}" && ok[5].warning == ""
+    let both = mig_t_link_json("Issues", "https://github.com/{argument name=\"Owner\" percent-encoded=\"true\"}/{argument percentEncoded=true name=\"Repo\" default=\"src\"}?q={query}")
+    let pair = migration_parse(both)
+    assert pair.len() == 1 && pair[0].warning == ""
+    assert pair[0].value == "https://github.com/{argument name=\"Owner\"}/{argument name=\"Repo\" default=\"src\"}?q={query}"
+
+    let dup = mig_t_link_json("Duplicate encoding", "https://example.com/{argument name=\"x\" percent-encoded=true percentEncoded=true}")
+    assert migration_parse(dup)[0].warning.len() > 0
+
+    let warn_entries: Vec<str> = [
+        mig_t_link_json("TwoArgs", "https://example.com/{argument name=\"org\"}/{argument name=\"repo\"}"),
+        mig_t_link_json("QueryAndNamed", "https://example.com/{Query}/{argument name=\"file\"}"),
+        mig_t_link_json("DefaultOpt", "https://example.com/?q={argument name=\"q\" default=\"abc\"}"),
+        mig_t_link_json("RawOpt", "https://example.com/?q={argument name=\"q\" percent-encoded=\"false\"}"),
+        mig_t_link_json("PipeMod", "https://example.com/?q={argument name=\"q\" | raw}"),
+        mig_t_link_json("EmptyName", "https://example.com/?q={argument name=\"\"}"),
+        mig_t_link_json("ClipToken", "https://example.com/?q={clipboard}&d={clipboard}"),
+        mig_t_link_json("ClipPipe", "https://example.com/?q={clipboard | uppercase}"),
+        mig_t_link_json("NestedSnip", "https://example.com/?q={snippet name=\"sig\"}"),
+    ]
+    let warn_body: str = std.text.join(warn_entries, ",")
+    let w = migration_parse("[$warn_body]")
+    assert w.len() == 9
+    assert w[0].value == "https://example.com/{argument name=\"org\"}/{argument name=\"repo\"}" && w[0].warning == ""
+    assert w[1].value == "https://example.com/{query}/{argument name=\"file\"}" && w[1].warning == ""
+    assert w[2].value == "https://example.com/?q={argument name=\"q\" default=\"abc\"}" && w[2].warning == ""
+    assert w[3].value == "https://example.com/?q={query}" && mig_t_warn_has(w[3], "unsupported placeholder option")
+    assert w[4].value == "https://example.com/?q={query}" && mig_t_warn_has(w[4], "unsupported placeholder option")
+    assert w[5].value == "https://example.com/?q={argument name=\"\"}" && mig_t_warn_has(w[5], "unsupported placeholder")
+    assert w[6].value == "https://example.com/?q={clipboard}&d={clipboard}"
+    assert w[6].warning == "unsupported placeholder {clipboard}"
+    assert w[7].value == "https://example.com/?q={clipboard | uppercase}" && mig_t_warn_has(w[7], "{clipboard | uppercase}")
+    assert w[8].value == "https://example.com/?q={snippet name=\"sig\"}" && mig_t_warn_has(w[8], "unsupported placeholder")
+}
+
+test "migration_parse keeps supported snippet placeholders, ignores code braces, and flags unsupported ones" {
+    let dl: str = mig_t_dollar()
+    let shell_snip: str = "echo ${dl}{HOME}"
+    let ok_entries: Vec<str> = [
+        mig_t_snip_json("Supported", "{day} {date format=\"EEE, MMM d\" offset=\"+1w\"} {time offset=-30m} {clipboard} {selection} {cursor}"),
+        mig_t_snip_json("Datetime", "At {datetime} and {date}"),
+        mig_t_snip_json("Code", "fn f() { return 1; } const {a, b} = x; {\"k\": 1}; foo({bar: 1}); {} {1, 2} {if cond} unclosed {date"),
+        mig_t_snip_json("Shell", shell_snip),
+    ]
+    let ok_body: str = std.text.join(ok_entries, ",")
+    let ok = migration_parse("[$ok_body]")
+    assert ok.len() == 4
+    assert ok[0].warning == ""
+    assert ok[1].value == "At {date} {time} and {date}" && ok[1].warning == ""
+    assert ok[2].warning == ""
+    assert ok[3].value == shell_snip && ok[3].warning == ""
+
+    let bad_toks: Vec<str> = [
+        "{uuid}",
+        "{uid}",
+        "{argument}",
+        "{argument name=\"who\" unknown=\"option\"}",
+        "{snippet name=\"sig\"}",
+        "{snippet:sig}",
+        "{clipboard offset=1}",
+        "{clipboard:1}",
+        "{clipboard | uppercase}",
+        "{date:short}",
+        "{date +1d}",
+        "{date style=\"short\"}",
+        "{time:long}",
+        "{datetime:short}",
+        "{isodate}",
+        "{random:a,b}",
+        "{browser-tab}",
+        "{Query}",
+        "{unknown}",
+    ]
+    for i: u64 in 0..bad_toks.len() {
+        let tok: str = bad_toks[i]
+        let got = migration_parse(mig_t_snip_json("T", "hi $tok"))
+        assert got.len() == 1
+        assert mig_t_warn_has(got[0], "unsupported placeholder")
+    }
+
+    let dup = migration_parse("{\"name\":\"Dup\",\"text\":\"{uuid} and {uuid}\"}")
+    assert dup.len() == 1 && dup[0].warning == "unsupported placeholder {uuid}"
+
+    let many = migration_parse("{\"name\":\"Many\",\"text\":\"{a} {b} {c} {d} {e} {f} {g} {h} {i} {j}\"}")
+    assert many.len() == 1 && mig_t_warn_has(many[0], "more warnings omitted")
+}
+
+test "migration_parse flags keywords that Switchblade TSV stores refuse" {
+    let items = migration_parse("""
+    [
+      {"name": "HashSnip", "text": "ok", "keyword": "#todo"},
+      {"name": "SpaceSnip", "text": "ok", "keyword": "my snip"},
+      {"name": "DashLink", "link": "https://example.com", "alias": "-g"},
+      {"name": "HashLink", "link": "https://example.com", "alias": "#g"},
+      {"name": "SpaceLink", "link": "https://example.com", "alias": "my link"}
+    ]
+    """)
+    assert items.len() == 5
+    assert items[0].keyword == "#todo" && mig_t_warn_has(items[0], "#")
+    assert items[1].keyword == "my snip" && mig_t_warn_has(items[1], "spaces")
+    assert items[2].keyword == "-g" && mig_t_warn_has(items[2], "-")
+    assert items[3].keyword == "#g" && mig_t_warn_has(items[3], "#")
+    assert items[4].keyword == "my link" && mig_t_warn_has(items[4], "spaces")
+}
+
+test "migration_parse rejects unsafe quicklink URLs while keeping valid siblings" {
+    let unsafe_urls: Vec<str> = [
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "vbscript:msgbox(1)",
+        "ftp://files.example.com/",
+        "raycast://extensions/acme/tool",
+        "shortcuts://run-shortcut?name=test",
+        "mailto:user@example.com",
+        "~/Downloads",
+        "/Applications/Safari.app",
+        "//evil.example.com/path",
+        "https://",
+        "https:///path",
+        "https://:8080",
+        "https://user:pass@example.com/",
+        "https://.example.com/",
+        "https://-bad.example.com/",
+        "https://example.com/a b",
+        "https://example.com/a\\b",
+        "https://example.com/<tag>",
+        "https://example.com/\"q\"",
+        "https://example.com/'q'",
+        "https://example.com/{a} {b}",
+        "https://example.com/{a<tag>}",
+        "https://example.com/{1 2}",
+        "https://{Query}",
+        "https://{Query}:8080/p",
+        "{Query}://example.com",
+        "https://{clipboard | uppercase}/",
+    ]
+    for i: u64 in 0..unsafe_urls.len() {
+        assert migration_parse(mig_t_link_json("Bad", unsafe_urls[i])).len() == 0
+    }
+
+    let mixed = migration_parse("""
+    [
+      {"name": "Bad", "link": "javascript:alert(1)"},
+      {"name": "Good", "link": "https://example.com/ok?q={Query}"},
+      {"name": "Local", "link": "file:///etc/hosts"}
+    ]
+    """)
+    assert mixed.len() == 1 && mixed[0].name == "Good"
+}
+
+test "migration_parse returns empty or skips malformed, typed, control, and unrecognized inputs" {
+    let invalid: Vec<str> = [
+        "",
+        "   ",
+        "not json",
+        "123",
+        "\"hello\"",
+        "true",
+        "null",
+        "{}",
+        "[]",
+        "{}{}",
+        "[][]",
+        "{]",
+        "[}",
+        "{\"unclosed\":",
+        "{\"foo\":\"bar\"}",
+        "{\"name\":\"Bare\",\"snippet\":\"missing wrapper\"}",
+        "{\"alfredsnippet\":\"nope\"}",
+        "{\"alfredsnippet\":null}",
+        "{\"alfredsnippet\":{\"name\":\"A\"}}",
+        "{\"alfredsnippet\":{\"name\":\"A\",\"snippet\":123}}",
+        "{\"alfredsnippet\":{\"name\":\"A\",\"snippet\":\"ok\",\"keyword\":42}}",
+        "{\"alfredsnippet\":{\"name\":\"A\",\"snippet\":\"ok\",\"uid\":99}}",
+        "{\"alfredsnippet\":{\"name\":\"A\",\"snippet\":\"ok\",\"dontautoexpand\":\"yes\"}}",
+        "{\"name\":\"Hi\",\"text\":123}",
+        "{\"name\":123,\"text\":\"Hi\"}",
+        "{\"name\":\"   \",\"text\":\"Hi\"}",
+        "{\"name\":\"Hi\",\"text\":\"\"}",
+        "{\"name\":\"Hi\",\"text\":\"   \"}",
+        "{\"name\":\"Hi\",\"text\":\"ok\",\"keyword\":true}",
+        "{\"name\":\"Hi\",\"text\":\"ok\",\"link\":\"https://example.com\"}",
+        "{\"name\":\"Hi\",\"link\":42}",
+        "{\"name\":\"Hi\",\"link\":\"https://example.com\",\"alias\":false}",
+        "{\"name\":\"Hi\",\"link\":\"https://example.com\",\"keyword\":\"ok\",\"alias\":99}",
+        "{\"snippets\":\"bad\"}",
+        "{\"quicklinks\":123}",
+        "{\"snippets\":[{\"name\":\"A\",\"text\":\"ok\"}],\"quicklinks\":\"bad\"}",
+        "{\"snippets\":[{\"name\":\"L\",\"link\":\"https://example.com\"}]}",
+        "{\"quicklinks\":[{\"name\":\"S\",\"text\":\"hi\"}]}",
+        "{\"quicklinks\":[{\"alfredsnippet\":{\"name\":\"S\",\"snippet\":\"hi\"}}]}",
+        "{\"name\":\"Bad\\nName\",\"text\":\"ok\"}",
+        "{\"name\":\"Ok\",\"text\":\"ok\",\"keyword\":\"a\\tb\"}",
+        "{\"name\":\"Nul\\u0000\",\"text\":\"ok\"}",
+        "{\"name\":\"Ok\",\"text\":\"esc\\u001bseq\"}",
+        "{\"name\":\"Ok\",\"link\":\"https://example.com/a\\nb\"}",
+    ]
+    for i: u64 in 0..invalid.len() {
+        assert migration_parse(invalid[i]).len() == 0
+    }
+
+    let mixed = migration_parse("[null, 42, {\"name\":\"Bad\",\"text\":1}, {\"name\":\"Good\",\"text\":\"ok\"}]")
+    assert mixed.len() == 1 && mixed[0].name == "Good"
+}
+
+test "migration_parse rejects oversized payloads, deep nesting, excess items, keys, and fields" {
+    let huge: str = std.text.repeat(" ", 1_048_577)
+    assert migration_parse(huge).len() == 0
+
+    let open_b: str = std.text.repeat("[", 20)
+    let close_b: str = std.text.repeat("]", 20)
+    assert migration_parse("$open_b$close_b").len() == 0
+
+    let long_name: str = std.text.repeat("a", 257)
+    assert migration_parse("{\"name\":\"$long_name\",\"text\":\"ok\"}").len() == 0
+
+    let long_kw: str = std.text.repeat("k", 129)
+    assert migration_parse("{\"name\":\"Ok\",\"text\":\"ok\",\"keyword\":\"$long_kw\"}").len() == 0
+
+    let long_text: str = std.text.repeat("x", 65_537)
+    assert migration_parse("{\"name\":\"Ok\",\"text\":\"$long_text\"}").len() == 0
+
+    let long_url: str = std.text.repeat("u", 4090)
+    assert migration_parse("{\"name\":\"Ok\",\"link\":\"https://example.com/$long_url\"}").len() == 0
+
+    let many_items: Vec<str> = []
+    for _: u64 in 0..2001 { many_items.push("{\"name\":\"A\",\"text\":\"b\"}") }
+    let items_joined: str = std.text.join(many_items, ",")
+    assert migration_parse("[$items_joined]").len() == 0
+
+    let many_keys: Vec<str> = ["\"name\":\"A\"", "\"text\":\"b\""]
+    for k: u64 in 0..64 { many_keys.push("\"k$k\":1") }
+    let keys_joined: str = std.text.join(many_keys, ",")
+    assert migration_parse("{$keys_joined}").len() == 0
+}
+
+test "import_plan caps auto-expand snippet keywords at 32 UTF-16 units" {
+    assert SNIPPET_MAX_KEYWORD_UTF16 == 32
+    let kw32: str = std.text.repeat("a", 32)
+    let kw33: str = std.text.repeat("b", 33)
+    let emoji32: str = std.text.repeat("🚀", 16)
+    let emoji33: str = "${emoji32}x"
+
+    let exact_items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Exact32", keyword: kw32, value: "ok" },
+    ]
+    let exact_plan = import_plan(exact_items, true, "")
+    assert exact_plan.ready == 1 && exact_plan.skipped == 0 && exact_plan.triggers == 1
+
+    let over_items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Over33", keyword: kw33, value: "ok" },
+    ]
+    let over_plan = import_plan(over_items, true, "")
+    assert over_plan.ready == 1 && over_plan.skipped == 0 && over_plan.triggers == 0
+
+    let emoji_ok_items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Emoji32", keyword: emoji32, value: "ok" },
+    ]
+    let emoji_ok_plan = import_plan(emoji_ok_items, true, "")
+    assert emoji_ok_plan.ready == 1 && emoji_ok_plan.skipped == 0 && emoji_ok_plan.triggers == 1
+
+    let emoji_over_items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Emoji33", keyword: emoji33, value: "ok" },
+    ]
+    let emoji_over_plan = import_plan(emoji_over_items, true, "")
+    assert emoji_over_plan.ready == 1 && emoji_over_plan.skipped == 0 && emoji_over_plan.triggers == 0
+}

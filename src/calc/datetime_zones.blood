@@ -1,0 +1,420 @@
+/// Time zones for date answers: the city and abbreviation table, the US, EU, Egypt, AU and NZ
+/// daylight-saving rules, "time in <place>" world clocks and "<time> <zone> in <zone>" conversion.
+namespace switchblade
+
+/// How a zone moves its clock: fixed all year, or one of the common daylight-saving rules.
+@derive(Copy)
+pub enum DtRule {
+    Fixed,
+    Us,
+    Eu,
+    Egypt,
+    Au,
+    Nz,
+}
+
+pub struct DtZone {
+    pub name: str,
+    pub std_offset_s: i64,
+    pub rule: DtRule,
+}
+
+pub struct DtZonePair {
+    pub from: DtZone,
+    pub to: DtZone,
+}
+
+@derive(Copy)
+pub struct DtClock {
+    pub minutes: i64,
+    pub end: u64,
+}
+
+priv fn dt_zone_of(name: str, std_offset_s: i64, rule: DtRule) -> Option<DtZone> {
+    Option<DtZone>.Some(DtZone { name: name.clone(), std_offset_s, rule })
+}
+
+/// Every supported zone abbreviation, city, country and region, with its standard offset and DST rule.
+priv fn dt_zone(word: str) -> Option<DtZone> {
+    match word {
+        "utc" | "z" | "zulu" => dt_zone_of("UTC", 0, DtRule.Fixed)
+        "gmt" => dt_zone_of("GMT", 0, DtRule.Fixed)
+        "hawaii" | "honolulu" => dt_zone_of("Hawaii", -36000, DtRule.Fixed)
+        "hst" => dt_zone_of("HST", -36000, DtRule.Fixed)
+        "alaska" | "anchorage" => dt_zone_of("Alaska", -32400, DtRule.Us)
+        "akst" => dt_zone_of("AKST", -32400, DtRule.Fixed)
+        "akdt" => dt_zone_of("AKDT", -28800, DtRule.Fixed)
+        "pst" => dt_zone_of("PST", -28800, DtRule.Fixed)
+        "pdt" => dt_zone_of("PDT", -25200, DtRule.Fixed)
+        "pt" | "pacific" => dt_zone_of("Pacific Time", -28800, DtRule.Us)
+        "sf" | "san francisco" => dt_zone_of("San Francisco", -28800, DtRule.Us)
+        "la" | "los angeles" => dt_zone_of("Los Angeles", -28800, DtRule.Us)
+        "california" | "ca" => dt_zone_of("California", -28800, DtRule.Us)
+        "san diego" => dt_zone_of("San Diego", -28800, DtRule.Us)
+        "portland" | "oregon" => dt_zone_of("Portland", -28800, DtRule.Us)
+        "seattle" | "washington" => dt_zone_of("Seattle", -28800, DtRule.Us)
+        "las vegas" | "vegas" => dt_zone_of("Las Vegas", -28800, DtRule.Us)
+        "vancouver" => dt_zone_of("Vancouver", -28800, DtRule.Us)
+        "mst" => dt_zone_of("MST", -25200, DtRule.Fixed)
+        "mdt" => dt_zone_of("MDT", -21600, DtRule.Fixed)
+        "mt" | "mountain" => dt_zone_of("Mountain Time", -25200, DtRule.Us)
+        "denver" | "colorado" => dt_zone_of("Denver", -25200, DtRule.Us)
+        "salt lake city" | "utah" => dt_zone_of("Salt Lake City", -25200, DtRule.Us)
+        "calgary" => dt_zone_of("Calgary", -25200, DtRule.Us)
+        "phoenix" | "arizona" => dt_zone_of("Phoenix", -25200, DtRule.Fixed)
+        "cst" => dt_zone_of("CST", -21600, DtRule.Fixed)
+        "cdt" => dt_zone_of("CDT", -18000, DtRule.Fixed)
+        "ct" | "central" => dt_zone_of("Central Time", -21600, DtRule.Us)
+        "chicago" => dt_zone_of("Chicago", -21600, DtRule.Us)
+        "austin" | "texas" => dt_zone_of("Austin", -21600, DtRule.Us)
+        "dallas" => dt_zone_of("Dallas", -21600, DtRule.Us)
+        "houston" => dt_zone_of("Houston", -21600, DtRule.Us)
+        "mexico" | "mexico city" => dt_zone_of("Mexico City", -21600, DtRule.Fixed)
+        "costa rica" => dt_zone_of("Costa Rica", -21600, DtRule.Fixed)
+        "est" => dt_zone_of("EST", -18000, DtRule.Fixed)
+        "edt" => dt_zone_of("EDT", -14400, DtRule.Fixed)
+        "et" | "eastern" => dt_zone_of("Eastern Time", -18000, DtRule.Us)
+        "nyc" | "ny" | "new york" => dt_zone_of("New York", -18000, DtRule.Us)
+        "boston" => dt_zone_of("Boston", -18000, DtRule.Us)
+        "miami" | "florida" => dt_zone_of("Miami", -18000, DtRule.Us)
+        "atlanta" | "georgia" => dt_zone_of("Atlanta", -18000, DtRule.Us)
+        "dc" | "washington dc" => dt_zone_of("Washington, DC", -18000, DtRule.Us)
+        "philadelphia" | "philly" => dt_zone_of("Philadelphia", -18000, DtRule.Us)
+        "detroit" => dt_zone_of("Detroit", -18000, DtRule.Us)
+        "toronto" => dt_zone_of("Toronto", -18000, DtRule.Us)
+        "montreal" => dt_zone_of("Montreal", -18000, DtRule.Us)
+        "ottawa" => dt_zone_of("Ottawa", -18000, DtRule.Us)
+        "colombia" | "bogota" => dt_zone_of("Colombia", -18000, DtRule.Fixed)
+        "peru" | "lima" => dt_zone_of("Peru", -18000, DtRule.Fixed)
+        "puerto rico" => dt_zone_of("Puerto Rico", -14400, DtRule.Fixed)
+        "brazil" | "sao paulo" | "rio" => dt_zone_of("Brazil", -10800, DtRule.Fixed)
+        "argentina" | "buenos aires" => dt_zone_of("Argentina", -10800, DtRule.Fixed)
+        "iceland" | "reykjavik" => dt_zone_of("Iceland", 0, DtRule.Fixed)
+        "london" | "uk" | "united kingdom" | "britain" | "england" | "scotland" => dt_zone_of("London", 0, DtRule.Eu)
+        "dublin" | "ireland" => dt_zone_of("Dublin", 0, DtRule.Eu)
+        "portugal" | "lisbon" => dt_zone_of("Portugal", 0, DtRule.Eu)
+        "bst" => dt_zone_of("BST", 3600, DtRule.Fixed)
+        "wet" => dt_zone_of("WET", 0, DtRule.Fixed)
+        "west" => dt_zone_of("WEST", 3600, DtRule.Fixed)
+        "cet" => dt_zone_of("CET", 3600, DtRule.Fixed)
+        "cest" => dt_zone_of("CEST", 7200, DtRule.Fixed)
+        "italy" => dt_zone_of("Italy", 3600, DtRule.Eu)
+        "rome" => dt_zone_of("Rome", 3600, DtRule.Eu)
+        "milan" => dt_zone_of("Milan", 3600, DtRule.Eu)
+        "venice" => dt_zone_of("Venice", 3600, DtRule.Eu)
+        "florence" => dt_zone_of("Florence", 3600, DtRule.Eu)
+        "naples" => dt_zone_of("Naples", 3600, DtRule.Eu)
+        "france" => dt_zone_of("France", 3600, DtRule.Eu)
+        "paris" => dt_zone_of("Paris", 3600, DtRule.Eu)
+        "germany" => dt_zone_of("Germany", 3600, DtRule.Eu)
+        "berlin" => dt_zone_of("Berlin", 3600, DtRule.Eu)
+        "munich" => dt_zone_of("Munich", 3600, DtRule.Eu)
+        "frankfurt" => dt_zone_of("Frankfurt", 3600, DtRule.Eu)
+        "spain" => dt_zone_of("Spain", 3600, DtRule.Eu)
+        "madrid" => dt_zone_of("Madrid", 3600, DtRule.Eu)
+        "barcelona" => dt_zone_of("Barcelona", 3600, DtRule.Eu)
+        "netherlands" | "holland" => dt_zone_of("Netherlands", 3600, DtRule.Eu)
+        "amsterdam" => dt_zone_of("Amsterdam", 3600, DtRule.Eu)
+        "switzerland" => dt_zone_of("Switzerland", 3600, DtRule.Eu)
+        "zurich" => dt_zone_of("Zurich", 3600, DtRule.Eu)
+        "geneva" => dt_zone_of("Geneva", 3600, DtRule.Eu)
+        "austria" | "vienna" => dt_zone_of("Austria", 3600, DtRule.Eu)
+        "belgium" | "brussels" => dt_zone_of("Belgium", 3600, DtRule.Eu)
+        "sweden" => dt_zone_of("Sweden", 3600, DtRule.Eu)
+        "stockholm" => dt_zone_of("Stockholm", 3600, DtRule.Eu)
+        "norway" | "oslo" => dt_zone_of("Norway", 3600, DtRule.Eu)
+        "denmark" | "copenhagen" => dt_zone_of("Denmark", 3600, DtRule.Eu)
+        "poland" | "warsaw" => dt_zone_of("Poland", 3600, DtRule.Eu)
+        "czechia" | "czech republic" | "prague" => dt_zone_of("Prague", 3600, DtRule.Eu)
+        "hungary" | "budapest" => dt_zone_of("Hungary", 3600, DtRule.Eu)
+        "croatia" | "zagreb" => dt_zone_of("Croatia", 3600, DtRule.Eu)
+        "nigeria" | "lagos" => dt_zone_of("Nigeria", 3600, DtRule.Fixed)
+        "morocco" | "casablanca" => dt_zone_of("Morocco", 3600, DtRule.Fixed)
+        "eet" => dt_zone_of("EET", 7200, DtRule.Fixed)
+        "eest" => dt_zone_of("EEST", 10800, DtRule.Fixed)
+        "finland" | "helsinki" => dt_zone_of("Finland", 7200, DtRule.Eu)
+        "greece" | "athens" => dt_zone_of("Greece", 7200, DtRule.Eu)
+        "romania" | "bucharest" => dt_zone_of("Romania", 7200, DtRule.Eu)
+        "bulgaria" | "sofia" => dt_zone_of("Bulgaria", 7200, DtRule.Eu)
+        "ukraine" | "kyiv" => dt_zone_of("Ukraine", 7200, DtRule.Eu)
+        "israel" | "tel aviv" | "jerusalem" => dt_zone_of("Israel", 7200, DtRule.Eu)
+        "south africa" | "johannesburg" | "cape town" => dt_zone_of("South Africa", 7200, DtRule.Fixed)
+        "egypt" | "cairo" | "africa/cairo" => dt_zone_of("Egypt", 7200, DtRule.Egypt)
+        "turkey" | "istanbul" => dt_zone_of("Turkey", 10800, DtRule.Fixed)
+        "saudi" | "saudi arabia" | "riyadh" => dt_zone_of("Saudi Arabia", 10800, DtRule.Fixed)
+        "qatar" | "doha" => dt_zone_of("Qatar", 10800, DtRule.Fixed)
+        "kenya" | "nairobi" => dt_zone_of("Kenya", 10800, DtRule.Fixed)
+        "moscow" => dt_zone_of("Moscow", 10800, DtRule.Fixed)
+        "dubai" | "uae" | "abu dhabi" => dt_zone_of("Dubai", 14400, DtRule.Fixed)
+        "gst" => dt_zone_of("GST", 14400, DtRule.Fixed)
+        "pakistan" | "karachi" => dt_zone_of("Pakistan", 18000, DtRule.Fixed)
+        "india" => dt_zone_of("India", 19800, DtRule.Fixed)
+        "ist" => dt_zone_of("IST", 19800, DtRule.Fixed)
+        "mumbai" => dt_zone_of("Mumbai", 19800, DtRule.Fixed)
+        "bangalore" | "bengaluru" => dt_zone_of("Bangalore", 19800, DtRule.Fixed)
+        "delhi" | "new delhi" => dt_zone_of("Delhi", 19800, DtRule.Fixed)
+        "sri lanka" | "colombo" => dt_zone_of("Sri Lanka", 19800, DtRule.Fixed)
+        "nepal" | "kathmandu" => dt_zone_of("Nepal", 20700, DtRule.Fixed)
+        "bangladesh" | "dhaka" => dt_zone_of("Bangladesh", 21600, DtRule.Fixed)
+        "thailand" | "bangkok" => dt_zone_of("Thailand", 25200, DtRule.Fixed)
+        "vietnam" | "hanoi" | "ho chi minh" => dt_zone_of("Vietnam", 25200, DtRule.Fixed)
+        "indonesia" | "jakarta" => dt_zone_of("Jakarta", 25200, DtRule.Fixed)
+        "bali" => dt_zone_of("Bali", 28800, DtRule.Fixed)
+        "singapore" => dt_zone_of("Singapore", 28800, DtRule.Fixed)
+        "sgt" => dt_zone_of("SGT", 28800, DtRule.Fixed)
+        "malaysia" | "kuala lumpur" => dt_zone_of("Malaysia", 28800, DtRule.Fixed)
+        "philippines" | "manila" => dt_zone_of("Philippines", 28800, DtRule.Fixed)
+        "taiwan" | "taipei" => dt_zone_of("Taiwan", 28800, DtRule.Fixed)
+        "hk" | "hong kong" => dt_zone_of("Hong Kong", 28800, DtRule.Fixed)
+        "china" => dt_zone_of("China", 28800, DtRule.Fixed)
+        "beijing" => dt_zone_of("Beijing", 28800, DtRule.Fixed)
+        "shanghai" => dt_zone_of("Shanghai", 28800, DtRule.Fixed)
+        "shenzhen" => dt_zone_of("Shenzhen", 28800, DtRule.Fixed)
+        "perth" => dt_zone_of("Perth", 28800, DtRule.Fixed)
+        "japan" => dt_zone_of("Japan", 32400, DtRule.Fixed)
+        "tokyo" => dt_zone_of("Tokyo", 32400, DtRule.Fixed)
+        "osaka" => dt_zone_of("Osaka", 32400, DtRule.Fixed)
+        "kyoto" => dt_zone_of("Kyoto", 32400, DtRule.Fixed)
+        "jst" => dt_zone_of("JST", 32400, DtRule.Fixed)
+        "korea" | "south korea" => dt_zone_of("South Korea", 32400, DtRule.Fixed)
+        "seoul" => dt_zone_of("Seoul", 32400, DtRule.Fixed)
+        "kst" => dt_zone_of("KST", 32400, DtRule.Fixed)
+        "adelaide" => dt_zone_of("Adelaide", 34200, DtRule.Au)
+        "brisbane" => dt_zone_of("Brisbane", 36000, DtRule.Fixed)
+        "australia" | "sydney" => dt_zone_of("Sydney", 36000, DtRule.Au)
+        "melbourne" => dt_zone_of("Melbourne", 36000, DtRule.Au)
+        "aest" => dt_zone_of("AEST", 36000, DtRule.Fixed)
+        "aedt" => dt_zone_of("AEDT", 39600, DtRule.Fixed)
+        "new zealand" | "nz" | "auckland" | "wellington" => dt_zone_of("New Zealand", 43200, DtRule.Nz)
+        "nzst" => dt_zone_of("NZST", 43200, DtRule.Fixed)
+        "nzdt" => dt_zone_of("NZDT", 46800, DtRule.Fixed)
+        _ => Option<DtZone>.None
+    }
+}
+
+/// The nth Sunday (1-based) of a month, as days since 1970-01-01.
+priv fn dt_nth_sunday(y: i64, m: u64, n: i64) -> i64 {
+    let first: i64 = days_from_civil(y, m, 1)
+    let wd: i64 = weekday_index(first).to_i64()
+    first + dt_floor_mod(7 - wd, 7) + 7 * (n - 1)
+}
+
+/// The last occurrence of `target_wd` (0 = Sunday .. 6 = Saturday) in month `m` (1..11), as days since 1970-01-01.
+priv fn dt_last_weekday(y: i64, m: u64, target_wd: i64) -> i64 {
+    let last: i64 = days_from_civil(y, m + 1, 1) - 1
+    last - dt_floor_mod(weekday_index(last).to_i64() - target_wd, 7)
+}
+
+/// The last Sunday of a month (January to November), as days since 1970-01-01.
+priv fn dt_last_sunday(y: i64, m: u64) -> i64 {
+    dt_last_weekday(y, m, 0)
+}
+
+priv fn dt_year_at(t: i64) -> i64 {
+    let (y, _, _) = civil_from_days(dt_floor_div(t, DT_DAY_S))
+    y
+}
+
+/// US and Canada: second Sunday of March 02:00 standard to first Sunday of November 02:00 daylight.
+priv fn dt_us_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    let start: i64 = dt_nth_sunday(y, 3, 2) * DT_DAY_S + 7200 - std_s
+    let end: i64 = dt_nth_sunday(y, 11, 1) * DT_DAY_S + 7200 - (std_s + 3600)
+    t >= start && t < end
+}
+
+/// EU and UK: last Sunday of March 01:00 UTC to last Sunday of October 01:00 UTC.
+priv fn dt_eu_dst(t: i64) -> bool {
+    let y: i64 = dt_year_at(t)
+    let start: i64 = dt_last_sunday(y, 3) * DT_DAY_S + 3600
+    let end: i64 = dt_last_sunday(y, 10) * DT_DAY_S + 3600
+    t >= start && t < end
+}
+
+/// Egypt (since April 2023): last Friday of April 00:00 standard to last Thursday of October 24:00 daylight.
+priv fn dt_egypt_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    if y < 2023 { return false }
+    let start: i64 = dt_last_weekday(y, 4, 5) * DT_DAY_S - std_s
+    let end: i64 = (dt_last_weekday(y, 10, 4) + 1) * DT_DAY_S - (std_s + 3600)
+    t >= start && t < end
+}
+
+/// South-east Australia: daylight until first Sunday of April 03:00, again from first Sunday of October 02:00.
+priv fn dt_au_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    let end: i64 = dt_nth_sunday(y, 4, 1) * DT_DAY_S + 10800 - (std_s + 3600)
+    let start: i64 = dt_nth_sunday(y, 10, 1) * DT_DAY_S + 7200 - std_s
+    t < end || t >= start
+}
+
+/// New Zealand: daylight until first Sunday of April 03:00, again from last Sunday of September 02:00.
+priv fn dt_nz_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    let end: i64 = dt_nth_sunday(y, 4, 1) * DT_DAY_S + 10800 - (std_s + 3600)
+    let start: i64 = dt_last_sunday(y, 9) * DT_DAY_S + 7200 - std_s
+    t < end || t >= start
+}
+
+/// The zone's UTC offset at a Unix second, daylight saving included.
+priv fn dt_offset_at(zone: DtZone, t: i64) -> i64 {
+    let base: i64 = zone.std_offset_s
+    let summer: bool = match zone.rule {
+        DtRule.Fixed => false,
+        DtRule.Us => dt_us_dst(base, t),
+        DtRule.Eu => dt_eu_dst(t),
+        DtRule.Egypt => dt_egypt_dst(base, t),
+        DtRule.Au => dt_au_dst(base, t),
+        DtRule.Nz => dt_nz_dst(base, t),
+    }
+    if summer { base + 3600 } else { base }
+}
+
+/// Extract the place name from natural world-clock phrasing ("time in <p>", "now in <p>",
+/// "what time [is it] in <p>", "current time in <p>", or "<p> time").
+priv fn dt_world_clock_place(q: str) -> Option<str> {
+    let clean = if q.len() > 0 && q.byte(q.len() - 1) == '?' { std.text.trim(q[0..q.len() - 1]) } else { q.clone() }
+    if dt_suffix(clean, "time in ") is .Some(p) { return Option<str>.Some(p) }
+    if dt_suffix(clean, "now in ") is .Some(p) { return Option<str>.Some(p) }
+    if dt_suffix(clean, "current time in ") is .Some(p) { return Option<str>.Some(p) }
+    if dt_suffix(clean, "what time is it in ") is .Some(p) { return Option<str>.Some(p) }
+    if dt_suffix(clean, "what time in ") is .Some(p) { return Option<str>.Some(p) }
+    if clean.len() > 5 && std.text.ends_with(clean, " time") {
+        let p = std.text.trim(clean[0..clean.len() - 5])
+        if p.len() > 0 { return Option<str>.Some(p) }
+    }
+    Option<str>.None
+}
+
+/// "time in <place>", "now in <place>", "<place> time": current time there, offset, and distance from local.
+priv fn dt_eval_world_clock(q: str, now_s: i64, local_offset_s: i64) -> Option<DateTimeAnswer> {
+    let name = dt_world_clock_place(q) ?? return Option<DateTimeAnswer>.None
+    let z = dt_zone(name) ?? return Option<DateTimeAnswer>.None
+    let offset: i64 = dt_offset_at(z, now_s)
+    let local: i64 = now_s + offset
+    let day: i64 = dt_floor_div(local, DT_DAY_S)
+    let clock: str = dt_clock12(dt_floor_mod(local, DT_DAY_S) / 60)
+    let (y, _, _) = civil_from_days(day)
+    let gap: i64 = offset - local_offset_s
+    let relation: str = if gap == 0 {
+        "same as local"
+    } else if gap > 0 {
+        "${dt_duration_hm(gap)} ahead"
+    } else {
+        "${dt_duration_hm(gap)} behind"
+    }
+    let title: str = "$clock  ·  ${dt_short_date(day)}"
+    let subtitle: str = "${z.name} (${dt_utc_label(offset)})  ·  $relation"
+    let copy_text: str = "$clock, ${dt_short_date(day)}, $y"
+    .Some(DateTimeAnswer { title: title.clone(), subtitle: subtitle.clone(), copy_text: copy_text.clone(), category: "World Clock" })
+}
+
+priv fn dt_two_digits(s: str, at: u64) -> Option<i64> {
+    if at + 1 < s.len() && dt_digit(s.byte(at)) && dt_digit(s.byte(at + 1)) {
+        return Option<i64>.Some((s.byte(at) - '0').to_i64() * 10 + (s.byte(at + 1) - '0').to_i64())
+    }
+    Option<i64>.None
+}
+
+/// "3pm", "3:30 pm", "11am", "14:30" or "09:00" at the start of the text, as a minute of the day.
+priv fn dt_parse_clock(s: str) -> Option<DtClock> {
+    let num = dt_parse_digits(s, 0) ?? return Option<DtClock>.None
+    if num.digits > 2 {
+        return Option<DtClock>.None
+    }
+    let h: i64 = num.value
+    let i: u64 = num.end
+    let minute: i64 = 0
+    let colon: bool = false
+    if i < s.len() && s.byte(i) == ':' {
+        minute = dt_two_digits(s, i + 1) ?? return Option<DtClock>.None
+        colon = true
+        i = i + 3
+        if i < s.len() && dt_digit(s.byte(i)) {
+            return Option<DtClock>.None
+        }
+    }
+    if minute > 59 {
+        return Option<DtClock>.None
+    }
+    let j: u64 = if i < s.len() && s.byte(i) == ' ' { i + 1 } else { i }
+    if j + 1 < s.len() && s.byte(j + 1) == 'm' && (s.byte(j) == 'a' || s.byte(j) == 'p')
+        && (j + 2 == s.len() || s.byte(j + 2) == ' ') {
+        if h < 1 || h > 12 {
+            return Option<DtClock>.None
+        }
+        let h24: i64 = (h % 12) + (if s.byte(j) == 'p' { 12 } else { 0 })
+        return Option<DtClock>.Some(DtClock { minutes: h24 * 60 + minute, end: j + 2 })
+    }
+    if !colon || h > 23 {
+        return Option<DtClock>.None
+    }
+    if i < s.len() && s.byte(i) != ' ' {
+        return Option<DtClock>.None
+    }
+    Option<DtClock>.Some(DtClock { minutes: h * 60 + minute, end: i })
+}
+
+/// Length of a " in ", " to ", " as " or "->" separator starting at the offset, or 0.
+priv fn dt_sep_len(s: str, at: u64) -> u64 {
+    if at + 2 <= s.len() && s.byte(at) == '-' && s.byte(at + 1) == '>' {
+        return 2
+    }
+    if at + 4 <= s.len() && s.byte(at) == ' ' && s.byte(at + 3) == ' ' {
+        let a = s.byte(at + 1)
+        let b = s.byte(at + 2)
+        if (a == 'i' && b == 'n') || (a == 't' && b == 'o') || (a == 'a' && b == 's') {
+            return 4
+        }
+    }
+    0
+}
+
+/// Split "<zone> <separator> <zone>" at the first separator where both sides name a zone.
+priv fn dt_split_zones(rest: str) -> Option<DtZonePair> {
+    let found: Option<DtZonePair> = Option<DtZonePair>.None
+    let p: u64 = 0
+    while p < rest.len() {
+        let sep: u64 = dt_sep_len(rest, p)
+        if sep > 0 {
+            let a_raw: str = rest[0..p].clone()
+            let b_raw: str = rest[p + sep..rest.len()].clone()
+            let a: Option<DtZone> = dt_zone(std.text.trim(a_raw))
+            let b: Option<DtZone> = dt_zone(std.text.trim(b_raw))
+            if a is .Some(from) {
+                if b is .Some(to) {
+                    found = Option<DtZonePair>.Some(DtZonePair { from, to })
+                    break ()
+                }
+            }
+        }
+        p = p + 1
+    }
+    found
+}
+
+/// "<time> [<zone>] (in|to|as|->) <zone>": wall-clock moment in another zone (defaults source to Local).
+priv fn dt_eval_convert_zone(q: str, now_s: i64, local_offset_s: i64) -> Option<DateTimeAnswer> {
+    let c = dt_parse_clock(q) ?? return Option<DateTimeAnswer>.None
+    let tail_q: str = std.text.trim(q[c.end..q.len()])
+    let zones = match dt_split_zones(tail_q) {
+        .Some(zp) => zp
+        .None => {
+            let target = dt_suffix(tail_q, "in ") ?? dt_suffix(tail_q, "to ") ?? dt_suffix(tail_q, "->") ?? return Option<DateTimeAnswer>.None
+            let to = dt_zone(std.text.trim(target)) ?? return Option<DateTimeAnswer>.None
+            DtZonePair { from: DtZone { name: "Local", std_offset_s: local_offset_s, rule: DtRule.Fixed }, to }
+        }
+    }
+    let guess: i64 = dt_offset_at(zones.from, now_s)
+    let day: i64 = dt_floor_div(now_s + guess, DT_DAY_S)
+    let wall: i64 = day * DT_DAY_S + c.minutes * 60
+    let from_off: i64 = dt_offset_at(zones.from, wall - guess)
+    let at: i64 = wall - from_off
+    let to_off: i64 = dt_offset_at(zones.to, at)
+    let to_local: i64 = at + to_off
+    let shift: i64 = dt_floor_div(to_local, DT_DAY_S) - day
+    let mark: str = if shift > 0 { " +${shift}d" } else if shift < 0 { " ${shift}d" } else { "" }
+    let answer: str = "${dt_clock12(dt_floor_mod(to_local, DT_DAY_S) / 60)} ${zones.to.name}$mark"
+    let subtitle: str = "${dt_clock12(c.minutes)} ${zones.from.name}  →  ${zones.to.name} (${dt_signed_hm(to_off - from_off)})"
+    .Some(DateTimeAnswer { title: answer.clone(), subtitle: subtitle.clone(), copy_text: answer.clone(), category: "Time Zone" })
+}

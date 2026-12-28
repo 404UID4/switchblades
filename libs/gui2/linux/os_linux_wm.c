@@ -1,0 +1,552 @@
+// Window management for Linux (libs/gui2/linux/os_linux_wm.c). window_metrics_read streams the raw
+// facts the commands plan against as WINFRAME_LINUX_V1: X11 EWMH/RandR facts as TSV, and the
+// Hyprland or sway IPC replies as length-prefixed JSON; src/window_frames_linux.blood parses them and
+// the shared frame math in src/window_frames.blood picks the rect. window_set_frame then applies it
+// with _NET_MOVERESIZE_WINDOW on X11, or a Hyprland/sway IPC command. Other Wayland sessions report
+// an unsupported backend so Switchblade can say so instead of failing silently.
+#define _GNU_SOURCE
+#include "os_linux_internal.h"
+#include <inttypes.h>
+#include <stdarg.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <xcb/xcb.h>
+#include <xcb/xcbext.h>
+
+#define WM_OP_SET_FRAME  0u
+#define WM_OP_EXIT_FS    1u
+#define WM_OP_ENTER_FS   2u
+#define WM_MAX_MONITORS  16u
+#define WM_MAX_WINDOWS   64u
+#define WM_MAX_CLIENTS   1024u
+#define WM_COORD_MAX     32767.0f
+
+typedef enum { WM_NONE, WM_X11, WM_HYPRLAND, WM_SWAY } WmBackend;
+
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t len;
+    bool   full;
+} WmOut;
+
+static void wm_put(WmOut *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void wm_put(WmOut *o, const char *fmt, ...) {
+    if (o->full) return;
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0 || (size_t)n >= sizeof(line) || o->len + (size_t)n > o->cap) {
+        o->full = true;
+        return;
+    }
+    memcpy(o->buf + o->len, line, (size_t)n);
+    o->len += (size_t)n;
+}
+
+static void wm_put_bytes(WmOut *o, const char *p, size_t n) {
+    if (o->full) return;
+    if (o->len + n > o->cap) {
+        o->full = true;
+        return;
+    }
+    memcpy(o->buf + o->len, p, n);
+    o->len += n;
+}
+
+static bool wm_env_set(const char *k) {
+    const char *v = getenv(k);
+    return v && v[0];
+}
+
+// Hyprland and sway each export their IPC socket; any other Wayland session can't move another
+// client's window, and XWayland's DISPLAY there only sees X clients, so it counts as unsupported.
+static WmBackend wm_backend(void) {
+    if (wm_env_set("HYPRLAND_INSTANCE_SIGNATURE")) return WM_HYPRLAND;
+    if (wm_env_set("SWAYSOCK")) return WM_SWAY;
+    if (wm_env_set("WAYLAND_DISPLAY")) return WM_NONE;
+    const char *st = getenv("XDG_SESSION_TYPE");
+    if (st && strcmp(st, "wayland") == 0) return WM_NONE;
+    return wm_env_set("DISPLAY") ? WM_X11 : WM_NONE;
+}
+
+static int32_t wm_round(float v) {
+    return (int32_t)(v < 0.0f ? v - 0.5f : v + 0.5f);
+}
+
+static bool wm_rect_ok(float x, float y, float w, float h) {
+    return x >= -WM_COORD_MAX && x <= WM_COORD_MAX && y >= -WM_COORD_MAX && y <= WM_COORD_MAX &&
+           w >= 1.0f && w <= WM_COORD_MAX && h >= 1.0f && h <= WM_COORD_MAX;
+}
+
+// ---- Unix-socket IPC (Hyprland, sway) ----
+
+static int wm_unix_connect(const char *path) {
+    if (!path || !path[0]) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    size_t n = strlen(path);
+    if (n >= sizeof(sa.sun_path)) return -1;
+    memcpy(sa.sun_path, path, n + 1u);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool wm_write_all(int fd, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    while (n > 0) {
+        ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        b += (size_t)w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+static bool wm_read_exact(int fd, void *p, size_t n) {
+    uint8_t *b = (uint8_t *)p;
+    while (n > 0) {
+        ssize_t r = read(fd, b, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        b += (size_t)r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+// Read until EOF; 0 when nothing came back or the reply would not fit.
+static size_t wm_read_all(int fd, char *out, size_t cap) {
+    size_t len = 0;
+    for (;;) {
+        if (len == cap) {
+            char probe;
+            ssize_t r = read(fd, &probe, 1);
+            return r == 0 ? len : 0;
+        }
+        ssize_t r = read(fd, out + len, cap - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return 0;
+        if (r == 0) return len;
+        len += (size_t)r;
+    }
+}
+
+static int wm_hypr_connect(void) {
+    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!sig || !sig[0] || strchr(sig, '/')) return -1;
+    char path[512];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) {
+        int n = snprintf(path, sizeof(path), "%s/hypr/%s/.socket.sock", rt, sig);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            int fd = wm_unix_connect(path);
+            if (fd >= 0) return fd;
+        }
+    }
+    int n = snprintf(path, sizeof(path), "/tmp/hypr/%s/.socket.sock", sig);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
+    return wm_unix_connect(path);
+}
+
+static size_t wm_hypr_request(const char *req, char *out, size_t cap) {
+    int fd = wm_hypr_connect();
+    if (fd < 0) return 0;
+    size_t n = wm_write_all(fd, req, strlen(req)) ? wm_read_all(fd, out, cap) : 0;
+    close(fd);
+    return n;
+}
+
+#define WM_SWAY_RUN_COMMAND 0u
+#define WM_SWAY_GET_TREE    4u
+
+// One i3-ipc round trip over $SWAYSOCK: "i3-ipc", payload length, type, payload; same framing back.
+static size_t wm_sway_request(uint32_t type, const char *payload, char *out, size_t cap) {
+    int fd = wm_unix_connect(getenv("SWAYSOCK"));
+    if (fd < 0) return 0;
+    uint32_t plen = (uint32_t)strlen(payload);
+    uint8_t hdr[14];
+    memcpy(hdr, "i3-ipc", 6);
+    memcpy(hdr + 6, &plen, 4);
+    memcpy(hdr + 10, &type, 4);
+    size_t got = 0;
+    uint8_t rhdr[14];
+    if (wm_write_all(fd, hdr, sizeof(hdr)) && wm_write_all(fd, payload, plen) &&
+        wm_read_exact(fd, rhdr, sizeof(rhdr)) && memcmp(rhdr, "i3-ipc", 6) == 0) {
+        uint32_t rlen = 0;
+        memcpy(&rlen, rhdr + 6, 4);
+        if ((size_t)rlen <= cap && wm_read_exact(fd, out, rlen)) got = rlen;
+    }
+    close(fd);
+    return got;
+}
+
+static void wm_put_json(WmOut *o, const char *name, const char *body, size_t n) {
+    if (n == 0) return;
+    wm_put(o, "JSON\t%s\t%zu\n", name, n);
+    wm_put_bytes(o, body, n);
+    wm_put(o, "\n");
+}
+
+// ---- X11 (EWMH + RandR) ----
+
+static xcb_extension_t wm_randr_ext = { "RANDR", 0 };
+
+static xcb_atom_t wm_atom(xcb_connection_t *c, const char *name) {
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c, xcb_intern_atom(c, 0, (uint16_t)strlen(name), name), NULL);
+    xcb_atom_t a = r ? r->atom : XCB_ATOM_NONE;
+    free(r);
+    return a;
+}
+
+// Up to max 32-bit items of a property; returns how many were read.
+static uint32_t wm_prop32(xcb_connection_t *c, xcb_window_t w, xcb_atom_t prop, uint32_t *out, uint32_t max) {
+    if (prop == XCB_ATOM_NONE || max == 0) return 0;
+    xcb_get_property_reply_t *r = xcb_get_property_reply(c, xcb_get_property(c, 0, w, prop, XCB_GET_PROPERTY_TYPE_ANY, 0, max), NULL);
+    uint32_t n = 0;
+    if (r && r->format == 32) {
+        n = (uint32_t)xcb_get_property_value_length(r) / 4u;
+        if (n > max) n = max;
+        memcpy(out, xcb_get_property_value(r), (size_t)n * 4u);
+    }
+    free(r);
+    return n;
+}
+
+// WM_CLASS's class name (falling back to its instance), folded to printable ASCII so it stays one
+// valid UTF-8 TSV field.
+static void wm_x11_class(xcb_connection_t *c, xcb_window_t w, char *out, size_t cap) {
+    out[0] = '\0';
+    xcb_get_property_reply_t *r = xcb_get_property_reply(c, xcb_get_property(c, 0, w, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 0, 64), NULL);
+    if (r && r->format == 8) {
+        const char *v = (const char *)xcb_get_property_value(r);
+        size_t len = (size_t)xcb_get_property_value_length(r);
+        size_t first = strnlen(v, len);
+        const char *name = v;
+        size_t nlen = first;
+        if (first + 1u < len && v[first + 1u]) {
+            name = v + first + 1u;
+            nlen = strnlen(name, len - first - 1u);
+        }
+        size_t k = 0;
+        for (size_t i = 0; i < nlen && k + 1u < cap; i++) {
+            unsigned char ch = (unsigned char)name[i];
+            out[k++] = (ch >= 0x20u && ch < 0x7Fu) ? (char)ch : '?';
+        }
+        out[k] = '\0';
+    }
+    free(r);
+}
+
+static void wm_randr_query_version(xcb_connection_t *c) {
+    struct { uint8_t major; uint8_t minor; uint16_t length; uint32_t want_major; uint32_t want_minor; } req;
+    memset(&req, 0, sizeof(req));
+    req.want_major = 1u;
+    req.want_minor = 6u;
+    struct iovec parts[4];
+    parts[2].iov_base = &req;
+    parts[2].iov_len = sizeof(req);
+    parts[3].iov_base = NULL;
+    parts[3].iov_len = 0;
+    xcb_protocol_request_t pr = { .count = 2, .ext = &wm_randr_ext, .opcode = 0, .isvoid = 0 };
+    unsigned int seq = xcb_send_request(c, XCB_REQUEST_CHECKED, parts + 2, &pr);
+    xcb_generic_error_t *err = NULL;
+    free(xcb_wait_for_reply(c, seq, &err));
+    free(err);
+}
+
+// RandR 1.5 GetMonitors, spoken through xcbext so only libxcb is needed. Fills x, y, w, h quads.
+static uint32_t wm_x11_monitors(xcb_connection_t *c, xcb_window_t root, int32_t *rects, uint32_t max) {
+    const xcb_query_extension_reply_t *ext = xcb_get_extension_data(c, &wm_randr_ext);
+    if (!ext || !ext->present) return 0;
+    wm_randr_query_version(c);
+    struct { uint8_t major; uint8_t minor; uint16_t length; uint32_t window; uint8_t get_active; uint8_t pad[3]; } req;
+    memset(&req, 0, sizeof(req));
+    req.window = root;
+    req.get_active = 1u;
+    struct iovec parts[4];
+    parts[2].iov_base = &req;
+    parts[2].iov_len = sizeof(req);
+    parts[3].iov_base = NULL;
+    parts[3].iov_len = 0;
+    xcb_protocol_request_t pr = { .count = 2, .ext = &wm_randr_ext, .opcode = 42, .isvoid = 0 };
+    unsigned int seq = xcb_send_request(c, XCB_REQUEST_CHECKED, parts + 2, &pr);
+    xcb_generic_error_t *err = NULL;
+    uint8_t *rep = (uint8_t *)xcb_wait_for_reply(c, seq, &err);
+    free(err);
+    if (!rep) return 0;
+    uint32_t words = 0, nmon = 0;
+    memcpy(&words, rep + 4, 4);
+    memcpy(&nmon, rep + 12, 4);
+    size_t total = 32u + (size_t)words * 4u;
+    size_t off = 32u;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < nmon && n < max; i++) {
+        if (off + 24u > total) break;
+        uint16_t nout = 0, w = 0, h = 0;
+        int16_t x = 0, y = 0;
+        memcpy(&nout, rep + off + 6, 2);
+        memcpy(&x, rep + off + 8, 2);
+        memcpy(&y, rep + off + 10, 2);
+        memcpy(&w, rep + off + 12, 2);
+        memcpy(&h, rep + off + 14, 2);
+        if (w > 0 && h > 0) {
+            rects[n * 4u] = x;
+            rects[n * 4u + 1u] = y;
+            rects[n * 4u + 2u] = w;
+            rects[n * 4u + 3u] = h;
+            n++;
+        }
+        off += 24u + (size_t)nout * 4u;
+    }
+    free(rep);
+    return n;
+}
+
+static bool wm_has_atom(const uint32_t *list, uint32_t n, xcb_atom_t a) {
+    if (a == XCB_ATOM_NONE) return false;
+    for (uint32_t i = 0; i < n; i++) if (list[i] == a) return true;
+    return false;
+}
+
+static void wm_x11_metrics(WmOut *o) {
+    int scr_num = 0;
+    xcb_connection_t *c = xcb_connect(NULL, &scr_num);
+    if (!c || xcb_connection_has_error(c)) {
+        if (c) xcb_disconnect(c);
+        return;
+    }
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c));
+    for (int i = 0; i < scr_num && it.rem; i++) xcb_screen_next(&it);
+    if (!it.rem) {
+        xcb_disconnect(c);
+        return;
+    }
+    xcb_window_t root = it.data->root;
+
+    int32_t mons[WM_MAX_MONITORS * 4u];
+    uint32_t nmon = wm_x11_monitors(c, root, mons, WM_MAX_MONITORS);
+    if (nmon == 0) {
+        mons[0] = 0;
+        mons[1] = 0;
+        mons[2] = it.data->width_in_pixels;
+        mons[3] = it.data->height_in_pixels;
+        nmon = 1;
+    }
+    for (uint32_t i = 0; i < nmon; i++) {
+        wm_put(o, "SCR\t%d\t%d\t%d\t%d\n", mons[i * 4u], mons[i * 4u + 1u], mons[i * 4u + 2u], mons[i * 4u + 3u]);
+    }
+
+    uint32_t cur_desk = 0xFFFFFFFFu;
+    bool has_desk = wm_prop32(c, root, wm_atom(c, "_NET_CURRENT_DESKTOP"), &cur_desk, 1) == 1;
+    uint32_t wa[4 * 32];
+    uint32_t nwa = wm_prop32(c, root, wm_atom(c, "_NET_WORKAREA"), wa, 4 * 32);
+    uint32_t wa_ix = (has_desk && cur_desk < 32u) ? cur_desk : 0u;
+    if (nwa >= (wa_ix + 1u) * 4u) {
+        wm_put(o, "WORKAREA\t%d\t%d\t%u\t%u\n", (int32_t)wa[wa_ix * 4u], (int32_t)wa[wa_ix * 4u + 1u], wa[wa_ix * 4u + 2u], wa[wa_ix * 4u + 3u]);
+    }
+
+    uint32_t active = 0;
+    if (wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1) == 1 && active != 0) {
+        wm_put(o, "ACTIVE\t%u\n", active);
+    }
+
+    xcb_atom_t a_desk = wm_atom(c, "_NET_WM_DESKTOP");
+    xcb_atom_t a_state = wm_atom(c, "_NET_WM_STATE");
+    xcb_atom_t a_fs = wm_atom(c, "_NET_WM_STATE_FULLSCREEN");
+    xcb_atom_t a_hidden = wm_atom(c, "_NET_WM_STATE_HIDDEN");
+    xcb_atom_t a_type = wm_atom(c, "_NET_WM_WINDOW_TYPE");
+    xcb_atom_t a_dock = wm_atom(c, "_NET_WM_WINDOW_TYPE_DOCK");
+    xcb_atom_t a_desktop = wm_atom(c, "_NET_WM_WINDOW_TYPE_DESKTOP");
+    xcb_atom_t a_pid = wm_atom(c, "_NET_WM_PID");
+    xcb_atom_t a_ext = wm_atom(c, "_NET_FRAME_EXTENTS");
+
+    static uint32_t clients[WM_MAX_CLIENTS];
+    uint32_t ncl = wm_prop32(c, root, wm_atom(c, "_NET_CLIENT_LIST_STACKING"), clients, WM_MAX_CLIENTS);
+    uint32_t emitted = 0;
+    // Stacking order is bottom to top; walk it top down so the window under Switchblade comes first.
+    for (uint32_t k = ncl; k > 0 && emitted < WM_MAX_WINDOWS; k--) {
+        xcb_window_t w = clients[k - 1u];
+        uint32_t wdesk = 0xFFFFFFFFu;
+        if (has_desk && wm_prop32(c, w, a_desk, &wdesk, 1) == 1 && wdesk != 0xFFFFFFFFu && wdesk != cur_desk) continue;
+        uint32_t types[8];
+        uint32_t nt = wm_prop32(c, w, a_type, types, 8);
+        if (wm_has_atom(types, nt, a_dock) || wm_has_atom(types, nt, a_desktop)) continue;
+        xcb_get_geometry_reply_t *g = xcb_get_geometry_reply(c, xcb_get_geometry(c, w), NULL);
+        xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(c, xcb_translate_coordinates(c, w, root, 0, 0), NULL);
+        if (g && tr) {
+            uint32_t states[16];
+            uint32_t ns = wm_prop32(c, w, a_state, states, 16);
+            uint32_t pid = 0;
+            (void)wm_prop32(c, w, a_pid, &pid, 1);
+            uint32_t ext[4] = { 0, 0, 0, 0 };
+            if (wm_prop32(c, w, a_ext, ext, 4) != 4) memset(ext, 0, sizeof(ext));
+            char cls[96];
+            wm_x11_class(c, w, cls, sizeof(cls));
+            int32_t x = (int32_t)tr->dst_x - (int32_t)ext[0];
+            int32_t y = (int32_t)tr->dst_y - (int32_t)ext[2];
+            uint32_t ww = (uint32_t)g->width + ext[0] + ext[1];
+            uint32_t hh = (uint32_t)g->height + ext[2] + ext[3];
+            wm_put(o, "WIN\t%u\t%u\t%d\t%d\t%u\t%u\t%d\t%d\t%s\n", w, pid, x, y, ww, hh,
+                   wm_has_atom(states, ns, a_fs) ? 1 : 0, wm_has_atom(states, ns, a_hidden) ? 1 : 0, cls);
+            emitted++;
+        }
+        free(g);
+        free(tr);
+    }
+    xcb_disconnect(c);
+}
+
+static void wm_x11_send(xcb_connection_t *c, xcb_window_t root, xcb_window_t w, xcb_atom_t type,
+                        uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4) {
+    if (type == XCB_ATOM_NONE) return;
+    xcb_client_message_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.format = 32;
+    ev.window = w;
+    ev.type = type;
+    ev.data.data32[0] = d0;
+    ev.data.data32[1] = d1;
+    ev.data.data32[2] = d2;
+    ev.data.data32[3] = d3;
+    ev.data.data32[4] = d4;
+    xcb_send_event(c, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (const char *)&ev);
+}
+
+#define WM_STATE_REMOVE 0u
+#define WM_STATE_ADD    1u
+#define WM_SOURCE_PAGER 2u
+
+static uint64_t wm_x11_apply(uint64_t wid, float x, float y, float w, float h, uint64_t op) {
+    if (wid == 0 || wid > 0xFFFFFFFFuLL) return 0;
+    int scr_num = 0;
+    xcb_connection_t *c = xcb_connect(NULL, &scr_num);
+    if (!c || xcb_connection_has_error(c)) {
+        if (c) xcb_disconnect(c);
+        return 0;
+    }
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c));
+    for (int i = 0; i < scr_num && it.rem; i++) xcb_screen_next(&it);
+    if (!it.rem) {
+        xcb_disconnect(c);
+        return 0;
+    }
+    xcb_window_t root = it.data->root;
+    xcb_window_t win = (xcb_window_t)wid;
+    // Only ever touch a managed client window.
+    static uint32_t clients[WM_MAX_CLIENTS];
+    uint32_t ncl = wm_prop32(c, root, wm_atom(c, "_NET_CLIENT_LIST"), clients, WM_MAX_CLIENTS);
+    if (!wm_has_atom(clients, ncl, win)) {
+        xcb_disconnect(c);
+        return 0;
+    }
+    xcb_atom_t a_state = wm_atom(c, "_NET_WM_STATE");
+    xcb_atom_t a_fs = wm_atom(c, "_NET_WM_STATE_FULLSCREEN");
+    uint64_t ok = 0;
+    if (op == WM_OP_SET_FRAME) {
+        wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, wm_atom(c, "_NET_WM_STATE_MAXIMIZED_VERT"),
+                    wm_atom(c, "_NET_WM_STATE_MAXIMIZED_HORZ"), WM_SOURCE_PAGER, 0);
+        wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, a_fs, 0, WM_SOURCE_PAGER, 0);
+        uint32_t ext[4] = { 0, 0, 0, 0 };
+        if (wm_prop32(c, win, wm_atom(c, "_NET_FRAME_EXTENTS"), ext, 4) != 4) memset(ext, 0, sizeof(ext));
+        int32_t cw = wm_round(w) - (int32_t)(ext[0] + ext[1]);
+        int32_t ch = wm_round(h) - (int32_t)(ext[2] + ext[3]);
+        if (cw < 1) cw = 1;
+        if (ch < 1) ch = 1;
+        // NorthWest gravity: x/y name the frame's outer top-left; width/height are the client's.
+        uint32_t flags = 1u | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (WM_SOURCE_PAGER << 12);
+        wm_x11_send(c, root, win, wm_atom(c, "_NET_MOVERESIZE_WINDOW"), flags, (uint32_t)wm_round(x),
+                    (uint32_t)wm_round(y), (uint32_t)cw, (uint32_t)ch);
+        ok = 1;
+    } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
+        wm_x11_send(c, root, win, a_state, op == WM_OP_ENTER_FS ? WM_STATE_ADD : WM_STATE_REMOVE, a_fs, 0, WM_SOURCE_PAGER, 0);
+        ok = 1;
+    }
+    xcb_flush(c);
+    xcb_disconnect(c);
+    return ok;
+}
+
+static uint64_t wm_hypr_apply(uint64_t addr, float x, float y, float w, float h, uint64_t op) {
+    char cmd[512];
+    int n = 0;
+    if (op == WM_OP_SET_FRAME) {
+        n = snprintf(cmd, sizeof(cmd),
+                     "[[BATCH]]dispatch setfloating address:0x%" PRIx64 ";dispatch resizewindowpixel exact %d %d,address:0x%" PRIx64
+                     ";dispatch movewindowpixel exact %d %d,address:0x%" PRIx64,
+                     addr, wm_round(w), wm_round(h), addr, wm_round(x), wm_round(y), addr);
+    } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
+        n = snprintf(cmd, sizeof(cmd), "[[BATCH]]dispatch focuswindow address:0x%" PRIx64 ";dispatch fullscreen 0", addr);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(cmd)) return 0;
+    char reply[256];
+    return wm_hypr_request(cmd, reply, sizeof(reply)) > 0 ? 1u : 0u;
+}
+
+static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float h, uint64_t op) {
+    char cmd[256];
+    int n = 0;
+    if (op == WM_OP_SET_FRAME) {
+        n = snprintf(cmd, sizeof(cmd),
+                     "[con_id=%" PRIu64 "] floating enable, resize set width %d px height %d px, move absolute position %d px %d px",
+                     con_id, wm_round(w), wm_round(h), wm_round(x), wm_round(y));
+    } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
+        n = snprintf(cmd, sizeof(cmd), "[con_id=%" PRIu64 "] fullscreen %s", con_id, op == WM_OP_ENTER_FS ? "enable" : "disable");
+    }
+    if (n <= 0 || (size_t)n >= sizeof(cmd)) return 0;
+    char reply[1024];
+    return wm_sway_request(WM_SWAY_RUN_COMMAND, cmd, reply, sizeof(reply)) > 0 ? 1u : 0u;
+}
+
+uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8_t *buf, uint64_t cap) {
+    (void)scan;
+    if (gui2_linux_shell_is_headless(host) || !buf || cap == 0) return 0;
+    WmOut o = { .buf = (char *)buf, .cap = (size_t)cap, .len = 0, .full = false };
+    WmBackend be = wm_backend();
+    static const char *names[] = { "unsupported", "x11", "hyprland", "sway" };
+    wm_put(&o, "WINFRAME_LINUX_V1\nBACKEND\t%s\nSELF\t%d\n", names[be], (int)getpid());
+    if (be == WM_X11) {
+        wm_x11_metrics(&o);
+    } else if (be == WM_HYPRLAND || be == WM_SWAY) {
+        size_t tcap = (size_t)cap;
+        char *tmp = (char *)malloc(tcap);
+        if (tmp) {
+            if (be == WM_HYPRLAND) {
+                wm_put_json(&o, "monitors", tmp, wm_hypr_request("j/monitors", tmp, tcap));
+                wm_put_json(&o, "clients", tmp, wm_hypr_request("j/clients", tmp, tcap));
+            } else {
+                wm_put_json(&o, "tree", tmp, wm_sway_request(WM_SWAY_GET_TREE, "", tmp, tcap));
+            }
+            free(tmp);
+        }
+    }
+    return o.full ? 0 : (uint64_t)o.len;
+}
+
+uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t pid, float x, float y, float w, float h, uint64_t op) {
+    if (gui2_linux_shell_is_headless(host) || wid == 0) return 0;
+    if (pid != 0 && pid == (uint64_t)getpid()) return 0;
+    if (op == WM_OP_SET_FRAME && !wm_rect_ok(x, y, w, h)) return 0;
+    switch (wm_backend()) {
+        case WM_X11: return wm_x11_apply(wid, x, y, w, h, op);
+        case WM_HYPRLAND: return wm_hypr_apply(wid, x, y, w, h, op);
+        case WM_SWAY: return wm_sway_apply(wid, x, y, w, h, op);
+        case WM_NONE: break;
+    }
+    return 0;
+}

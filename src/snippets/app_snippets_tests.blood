@@ -1,0 +1,137 @@
+/// Unit tests for `snippets.tsv` reload semantics (missing file vs existing empty file).
+namespace switchblade
+
+test "app_reload_user_config distinguishes missing snippets.tsv from an emptied snippets.tsv" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            provide { switchblade_host.DesktopHost, Store.Live } {
+                let pid = std.sys.Process.pid()
+                let tmp_base = trim_trailing_slash(std.sys.Env.var("TMPDIR") ?? "/tmp")
+                let tmp_root = "$tmp_base/sb-snip-test-$pid"
+                let _ = std.sys.Fs.remove_tree(tmp_root) ?? ()
+                let store_home = resolve_store_home(tmp_root, tmp_root)
+                let st = test_launcher(ViewMode.Snippets, false)
+                st.home = store_home.clone()
+                st.rt.user_home = tmp_root.clone()
+                st.catalog.cmds = builtin_commands()
+                st.catalog.quicklinks = builtin_quicklinks()
+                st.catalog.snippets = SnippetStore.demo()
+                st.catalog.snippet_indices = [0, 1, 2]
+
+                let host = HostHandle { raw: 0 }
+                // 1. Missing snippets.tsv -> None, keeps seeded demo snippets in memory.
+                assert host_read_config(store_home, "snippets.tsv") is ConfigRead.Missing
+                app_reload_user_config(mut st, host)
+                assert st.catalog.snippets.items.len() == SnippetStore.demo().items.len()
+
+                // 2. Populated snippets.tsv -> loads exact items.
+                assert save_snippets_tsv_raw(store_home, "SWITCHBLADE_SNIPPETS_V1\n;hi\tGreet\t\thello there\n", .None)
+                app_reload_user_config(mut st, host)
+                assert st.catalog.snippets.items.len() == 1
+                assert st.catalog.snippets.items[0].keyword == ";hi"
+                assert st.catalog.snippet_indices.len() == 1
+
+                std.sys.Fs.remove_tree(host_config_path(store_home, "snippets.tsv"))?
+                app_reload_user_config(mut st, host)
+                assert st.catalog.snippets.items.len() == 0 && st.catalog.snippets.source is .None
+
+                // 3. Emptied snippets.tsv (0 bytes) -> Some(""), clears in-memory items and indices.
+                assert host_write_config_text(store_home, "snippets.tsv", "")
+                assert host_read_config(store_home, "snippets.tsv") == ConfigRead.Text { text: "" }
+                app_reload_user_config(mut st, host)
+                assert st.catalog.snippets.items.len() == 0
+                assert st.catalog.snippet_indices.len() == 0
+
+                // 4. Malformed UTF-8 or I/O failure on snippets.tsv -> ConfigRead.Failed, never seeds demo data and refuses to overwrite user file.
+                let snip_path = host_config_path(store_home, "snippets.tsv")
+                let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, 0x3bu8, 0x6bu8]
+                std.sys.Fs.write(snip_path, bad_utf8)?
+                assert host_read_config(store_home, "snippets.tsv") == ConfigRead.Failed
+                let failed_store = load_snippet_store(store_home)
+                assert failed_store.read_failed && failed_store.items.len() == 0
+                assert !save_snippets_tsv_raw(store_home, SnippetStore.encode_tsv(SnippetStore.demo()), .None)
+                let on_disk_after = std.sys.Fs.read(snip_path)?
+                assert on_disk_after == bad_utf8
+
+                // Real I/O error (IsDir on overrides.tsv) also reports ConfigRead.Failed and blocks clobbering writes.
+                let ov_dir_path = host_config_path(store_home, "overrides.tsv")
+                std.sys.Fs.make_dir_all(ov_dir_path)?
+                assert host_read_config(store_home, "overrides.tsv") == ConfigRead.Failed
+                assert !host_write_config_text(store_home, "overrides.tsv", "# switchblade-overrides v2\n")
+
+                let _ = std.sys.Fs.remove_tree(tmp_root) ?? ()
+            }
+        }
+    }
+}
+
+test "private snippet edits, appends and agent removals preserve unrelated bytes and refuse stale saves" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-snippet-edits-${std.sys.Process.pid()}"
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let prefix = "KNIFE_SNIPPETS_V1\r\n# personal templates\r\n\r\n;keep\tKept\t\traw\ttab\r\nbad row\r\n"
+            let suffix = "\r\n# end"
+            let raw = "$prefix;two\tSecond\tclock\told$suffix"
+            assert save_snippets_tsv_raw(home, raw, .None)
+            let st = test_launcher(ViewMode.Snippets, false)
+            st.platform = Platform.Linux
+            st.home = home.clone()
+            st.catalog.snippets = load_snippet_store(home)
+            st.selected = 1
+            app_refilter_snippets(mut st, .None)
+            let host = HostHandle { raw: 0 }
+            app_exec_snippet_action(mut st, host, RowActionKind.EditSnippet, 1)
+            let body = "  é\t{day}  \n{date format=\"MMM d\" offset=+1w}\r\n\\{cursor}\n"
+            st.overlay.snip_ed.content = SnipEdField { text: body.clone() }
+            st.overlay.snip_ed.keyword = SnipEdField { text: ";TWO" }
+            assert app_snip_editor_key(mut st, host, KEY_RETURN, KeyMods {}, 2)
+            assert !snip_editor_open(st)
+            let path = host_config_path(home, "snippets.tsv")
+            let stat = std.sys.Fs.lstat(path)?
+            if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
+            let saved = std.sys.Fs.read_text(path)?
+            assert saved.starts_with(prefix) && saved.ends_with(suffix)
+            let loaded = load_snippet_store(home)
+            assert loaded.items.len() == 2 && loaded.items[1].content == body
+            assert loaded.items[1].symbol == "clock" && loaded.items[1].keyword == ";TWO"
+            assert loaded.items[0].content == "raw\ttab"
+
+            app_open_snippet_editor(mut st, .None)
+            st.overlay.snip_ed.name = SnipEdField { text: "Third" }
+            st.overlay.snip_ed.content = SnipEdField { text: "  {selection}  " }
+            assert app_snip_editor_key(mut st, host, KEY_RETURN, KeyMods {}, 3)
+            assert !snip_editor_open(st) && st.selected == 2
+            let appended = std.sys.Fs.read_text(path)?
+            assert appended == "$saved\r\n\tThird\ttext.quote\t  {selection}  \r\n"
+
+            app_exec_snippet_action(mut st, host, RowActionKind.EditSnippet, 4)
+            st.overlay.snip_ed.name = SnipEdField { text: "Draft" }
+            let rm = ctl_req_json("snippets.remove", CtlKeywordArgs { keyword: ";two" })
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, rm))
+            let external = std.sys.Fs.read_text(path)?
+            assert external == "$prefix# end\r\n\tThird\ttext.quote\t  {selection}  \r\n"
+            assert app_snip_editor_key(mut st, host, KEY_RETURN, KeyMods {}, 5)
+            assert snip_editor_open(st) && st.overlay.snip_ed.name.text == "Draft"
+            assert st.catalog.snippets.items[2].name == "Third"
+            assert std.sys.Fs.read_text(path)? == external
+        }
+    }
+}
+
+test "app_copy_snippet reports empty expansion instead of claiming Copied" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Snippets, true)
+        st.clipboard.items = []
+        st.catalog.snippets = SnippetStore.decode_tsv("SWITCHBLADE_SNIPPETS_V1\n;cur\tCaret\t\t{cursor}\n;clip\tClip\t\t{clipboard}\n;hi\tGreet\t\thello\n")
+        assert st.catalog.snippets.items.len() == 3
+        app_copy_snippet(mut st, host, st.catalog.snippets.items[0].id, 100)
+        assert st.overlay.toast == "Caret is empty"
+        app_copy_snippet(mut st, host, st.catalog.snippets.items[1].id, 200)
+        assert st.overlay.toast == "Clip is empty"
+        app_copy_snippet(mut st, host, st.catalog.snippets.items[2].id, 300)
+        assert st.overlay.toast == "Copied Greet"
+    }
+}

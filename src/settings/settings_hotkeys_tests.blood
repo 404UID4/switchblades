@@ -1,0 +1,362 @@
+/// Tests for Settings › Hotkeys (#179): conflicts between chords, the rows the Hotkeys tab lists after
+/// the Summon Hotkey row, changing one through the ⌘K popover's recorder, and removing one.
+namespace switchblade
+
+priv fn hk_launcher() -> LauncherState {
+    let st = test_launcher(ViewMode.Settings, true)
+    st.visible = true
+    st.platform = Platform.MacOS
+    st.catalog.cat = CatalogIndex.demo()
+    st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+    st.overrides = OverrideStore.demo()
+    st.panel.active_hotkey_is_cmd = false
+    st.panel.settings.tab = SettingsSection.Hotkeys
+    st
+}
+
+priv fn hk(key: str, kc: u32, mods: u32, label: str) -> UserHotkey {
+    UserHotkey { key: key.clone(), mac_keycode: kc, mods, label: label.clone() }
+}
+
+priv fn hk_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, a: u32, kc: i32, mods: u32, t: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods, a: a.to_i32(), b: kc, t_ns: t }, t)
+}
+
+priv fn hk_has_key(st: LauncherState, key: str) -> bool {
+    OverrideStore.get_hotkey(st.overrides, key) is Option.Some
+}
+
+test "a chord conflicts with the Summon Hotkey first, then with the first other hotkey that holds it" {
+    let summon = summon_user_hotkey(false)
+    assert summon.mac_keycode == 49 && summon.mods == MOD_ALT && summon.label == "⌥Space"
+    assert summon_user_hotkey(true).mods == MOD_CMD && summon_user_hotkey(true).label == "⌘Space"
+    let hks: Vec<UserHotkey> = [
+        hk("cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V"),
+        hk("cmd:emoji", 49, MOD_ALT, "⌥Space"),
+        hk("cmd:windows", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V"),
+        hk("app:/Applications/Ghostty.app", 40, MOD_HYPER | MOD_SHIFT, format_hotkey_key_label(MOD_HYPER | MOD_SHIFT, "K")),
+        hk("cmd:timers", 9, MOD_CMD, "⌘V"),
+    ]
+    let titles: Vec<str> = ["Clipboard", "Emoji", "Switch Window", "Ghostty", "Timers"]
+    assert hotkey_same_chord(hks[0], hks[2]) && !hotkey_same_chord(hks[0], hks[4])
+    assert hotkey_twin(hks, 0) == Option<u64>.Some(2) && hotkey_twin(hks, 2) == Option<u64>.Some(0)
+    assert hotkey_twin(hks, 3) is .None && hotkey_twin(hks, 9) is .None
+    assert hotkey_conflict_label(hks, titles, 0, summon) == "Switch Window"
+    assert hotkey_conflict_label(hks, titles, 2, summon) == "Clipboard"
+    assert hotkey_conflict_label(hks, titles, 1, summon) == SUMMON_HOTKEY_TITLE
+    assert hotkey_conflict_label(hks, titles, 3, summon) == "" && hotkey_conflict_label(hks, titles, 4, summon) == ""
+    assert summon_conflict_label(hks, titles, summon) == "Emoji"
+    assert summon_conflict_label(hks, titles, summon_user_hotkey(true)) == ""
+    assert hotkey_conflict_note("Emoji") == "Same keys as Emoji"
+}
+
+test "kinds, alphabetical order, the conflict count and the note under the list" {
+    let reg = ExtRegistry.demo()
+    assert hotkey_kind_label(reg, "app:/Applications/Ghostty.app") == "App" && hotkey_kind_label(reg, "cmd:clipboard") == "Command"
+    assert hotkey_kind_label(reg, "snip:;sig") == "Snippet" && hotkey_kind_label(reg, "script:local-ip.js") == "Script"
+    assert hotkey_kind_label(reg, "ext:hex/toggle-dictation") == "Extension" && hotkey_kind_label(reg, "bt:connect:aabbccddeeff") == "Bluetooth"
+    let rows: Vec<HotkeyListRow> = [
+        HotkeyListRow { key: "cmd:windows", title: "switch Window", label: "⌘⇧V", conflict: "Clipboard" },
+        HotkeyListRow { key: "app:/Applications/Ghostty.app", title: "Ghostty", label: format_hotkey_key_label(MOD_HYPER | MOD_SHIFT, "K") },
+        HotkeyListRow { key: "cmd:clipboard", title: "Clipboard", label: "⌘⇧V", conflict: "Switch Window" },
+    ]
+    let sorted = hotkey_rows_sorted(rows)
+    assert sorted[0].title == "Clipboard" && sorted[1].title == "Ghostty" && sorted[2].title == "switch Window"
+    assert hotkey_conflict_count(rows) == 2
+    assert hotkeys_tab_note(rows, "", "⌘K") == "2 hotkeys share their keys with another, so only one of each works"
+    assert hotkeys_tab_note([rows[0].clone()], "", "⌘K") == "1 hotkey shares its keys with another, so only one of them works"
+    let summon_clash: Vec<HotkeyListRow> = [HotkeyListRow { key: "cmd:emoji", title: "Emoji", label: "⌥Space", conflict: SUMMON_HOTKEY_TITLE }]
+    assert hotkeys_tab_note(summon_clash, "Emoji", "⌘K") == "1 hotkey uses the Summon Hotkey's keys, so only one of them works"
+    assert hotkeys_tab_note([rows[1].clone()], "", "⌘K") == ""
+    assert hotkeys_tab_note([], "", "⌘K") == "Press ⌘K on an app or command and choose Configure Hotkey to add one"
+}
+
+test "the Hotkeys tab sits after General on macOS, holds the Summon Hotkey row, and lists every custom hotkey by title" {
+    assert SETTINGS_SECTION_COUNT == 9 && SettingsSection.Hotkeys.slug() == "hotkeys" && SettingsSection.Hotkeys.title() == "Hotkeys"
+    let mac = settings_sections_for(Platform.MacOS)
+    assert mac.len() == 9 && mac[0] == SettingsSection.General && mac[1] == SettingsSection.Appearance && mac[2] == SettingsSection.Hotkeys
+    assert settings_section_from_slug("Hotkeys") == Option<SettingsSection>.Some(SettingsSection.Hotkeys)
+    assert SettingRow.SummonHotkey.section() == SettingsSection.Hotkeys
+    let st = hk_launcher()
+    let fixed = settings_state_rows(st)
+    assert fixed.len() == 1 && fixed[0] == SettingRow.SummonHotkey
+    let rows = settings_hotkey_rows(st)
+    assert rows.len() == 2 && settings_state_viewport(st).count == 3
+    assert rows[0].key == "cmd:clipboard" && rows[0].title == "Clipboard" && rows[0].label == "⌘⇧V" && rows[0].kind == "Command" && rows[0].conflict == ""
+    assert rows[1].key == "app:/Applications/Ghostty.app" && rows[1].title == "Ghostty" && rows[1].kind == "App" && rows[1].icon_path == "/Applications/Ghostty.app"
+    assert settings_summon_conflict(st) == ""
+
+    // Filtering lists matching settings from every tab, without unrelated shortcuts.
+    app_set_query_plain(mut st, "summon")
+    assert settings_hotkey_rows(st).len() == 0 && settings_state_rows(st)[0] == SettingRow.SummonHotkey
+    app_set_query_plain(mut st, "")
+    st.panel.settings.tab = SettingsSection.General
+    assert settings_hotkey_rows(st).len() == 0
+}
+
+test "a switched-off extension command's hotkey reads Off, and a Bluetooth hotkey names its device" {
+    let st = hk_launcher()
+    st.catalog.exts = ExtRegistry.demo()
+    st.overrides.hotkeys = [hk("ext:hex/toggle-dictation", 2, MOD_CMD | MOD_ALT, "⌥⌘D"), hk("bt:connect:aabbccddeeff", 11, MOD_CMD | MOD_ALT, "⌥⌘B")]
+    let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:hex", false)
+    let rows = settings_hotkey_rows(st)
+    assert rows.len() == 2
+    assert rows[0].key == "bt:connect:aabbccddeeff" && rows[0].title == "Connect Bluetooth Device" && rows[0].kind == "Bluetooth" && !rows[0].off
+    assert rows[1].key == "ext:hex/toggle-dictation" && rows[1].kind == "Extension" && rows[1].off
+}
+
+test "conflicting chords show on both rows, on the Summon Hotkey row, in the note and in the semantic snapshot" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = hk_launcher()
+            app_settings_hotkeys_proof(mut st, host, "hotkeys-conflict")
+            let rows = settings_hotkey_rows(st)
+            assert rows.len() == 4 && hotkey_conflict_count(rows) == 3
+            assert rows[0].title == "Clipboard" && rows[0].conflict == "Switch Window"
+            assert rows[1].title == "Emoji" && rows[1].conflict == SUMMON_HOTKEY_TITLE && rows[1].label == "⌥Space"
+            assert rows[2].title == "Ghostty" && rows[2].conflict == ""
+            assert rows[3].title == "Switch Window" && rows[3].conflict == "Clipboard"
+            assert settings_summon_conflict(st) == "Emoji"
+            assert st.selected == 2 && settings_selected_hotkey(st) is .Some(HotkeyListRow { key: "cmd:emoji", .. })
+            let snap = hk_snapshot(mut vs, st)
+            assert snap.audit_warnings.len() == 0
+            assert hk_find(snap, "tab:hotkeys") is .Some(UiElement { selected: true, .. })
+            assert hk_find(snap, "hotkey:cmd:emoji") is .Some(UiElement { subtitle: "Same keys as Summon Switchblade", value: "⌥Space", selected: true, .. })
+            assert hk_find(snap, "hotkey:cmd:clipboard") is .Some(UiElement { subtitle: "Same keys as Switch Window", .. })
+            assert hk_find(snap, "hotkey:app:/Applications/Ghostty.app") is .Some(UiElement { subtitle: "App", .. })
+            assert hk_find(snap, "hotkey:remove:1") is .Some(UiElement { role: UiRole.Button, shortcut: "⌘⌫", .. })
+            let text = bytes_into_str(vs.text)
+            assert std.text.contains(text, "Same keys as Emoji") && std.text.contains(text, "Same keys as Summon Switchblade")
+            assert std.text.contains(text, "3 hotkeys share their keys with another") && std.text.contains(text, "Change Hotkey") && std.text.contains(text, "Delete Hotkey")
+        }
+    }
+}
+
+test "↵ on a hotkey row opens the recorder in the ⌘K popover, and a new chord saves for that item" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = hk_launcher()
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 100)
+            assert st.selected == 1 && settings_selected_hotkey(st) is .Some(HotkeyListRow { key: "cmd:clipboard", .. })
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 110)
+            assert st.overlay.actions.recording() && st.overlay.actions.rec.key == "cmd:clipboard" && st.overlay.actions.rec.existing == "⌘⇧V"
+            assert st.overlay.card is PanelCard.None
+            // Esc goes back to the row's ⌘K actions; Esc again closes the popover.
+            hk_key(mut st, mut vs, host, KEY_ESCAPE, 53, 0, 120)
+            assert st.overlay.actions.open && !st.overlay.actions.recording() && st.overlay.actions.filtered.len() == 2
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 130)
+            assert !st.overlay.actions.open && st.mode is ViewMode.Settings
+            // ⌘K › Change Hotkey opens the recorder; ⌃⌥C saves.
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 140)
+            assert st.overlay.actions.open && st.overlay.actions.filtered[0].kind is RowActionKind.ConfigureHotkey && st.overlay.actions.filtered[1].kind is RowActionKind.ClearHotkey
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 150)
+            assert st.overlay.actions.recording() && st.overlay.actions.rec.key == "cmd:clipboard"
+            hk_key(mut st, mut vs, host, 'c', 8, MOD_CTRL | MOD_ALT, 160)
+            assert !st.overlay.actions.open
+            let saved = OverrideStore.get_hotkey(st.overrides, "cmd:clipboard") ?? hk("", 0, 0, "")
+            assert saved.label == "⌃⌥C" && saved.mods == (MOD_CTRL | MOD_ALT)
+            assert settings_hotkey_rows(st)[0].label == "⌃⌥C" && st.overlay.toast == "Shortcut ⌃⌥C saved for Clipboard"
+        }
+    }
+}
+
+test "⌘⌫, ⌘K › Delete Hotkey, the footer and a row's remove mark each remove a hotkey and keep the selection in the list" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = hk_launcher()
+            app_settings_hotkeys_proof(mut st, host, "hotkeys-conflict")
+            assert settings_hotkey_rows(st).len() == 4
+
+            // ⌘⌫ removes the selected row (Emoji); the Summon Hotkey's conflict goes with it.
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 100)
+            assert !hk_has_key(st, "cmd:emoji") && st.overlay.toast == "Removed shortcut for Emoji" && settings_summon_conflict(st) == ""
+            assert settings_hotkey_rows(st).len() == 3 && st.selected == 2
+
+            // A bare ⌫ with nothing typed leaves the hotkey alone.
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 105)
+            assert settings_hotkey_rows(st).len() == 3 && st.mode is ViewMode.Settings
+
+            // ⌘K › Delete Hotkey on the last row keeps the selection on the last row left.
+            st.selected = 3
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 110)
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 120)
+            assert !st.overlay.actions.open && !hk_has_key(st, "cmd:windows") && st.selected == 2
+            assert settings_hotkey_rows(st).len() == 2 && settings_hotkey_rows(st)[0].conflict == ""
+
+            // The footer's Delete Hotkey.
+            let _ = hk_snapshot(mut vs, st)
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Delete Hotkey", 130)
+            assert !hk_has_key(st, "app:/Applications/Ghostty.app") && st.selected == 1
+
+            // A click on the last row's remove mark.
+            let lv = settings_state_viewport(st)
+            let rm = hotkey_row_remove_rect(lv.row_y(st.scroll_y, 1))
+            app_handle_mouse_down(mut st, mut vs, host, rm.x + rm.w * 0.5, rm.y + rm.h * 0.5, 0, 140)
+            assert !hk_has_key(st, "cmd:clipboard") && settings_hotkey_rows(st).len() == 0 && st.selected == 0
+            assert !st.overlay.actions.open
+
+            // With none left the tab says how to add one, and ⌘K on the Summon Hotkey row offers nothing.
+            let snap = hk_snapshot(mut vs, st)
+            assert snap.audit_warnings.len() == 0
+            assert std.text.contains(bytes_into_str(vs.text), "choose Configure Hotkey to add one")
+            assert build_settings_actions(st).len() == 0
+        }
+    }
+}
+
+test "a click on a hotkey row opens its recorder, and the footer's Change Hotkey does too" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = hk_launcher()
+            let lv = settings_state_viewport(st)
+            app_handle_mouse_down(mut st, mut vs, host, PANEL_W * 0.5, lv.row_y(st.scroll_y, 2) + ROW_H * 0.5, 0, 100)
+            assert st.selected == 2 && st.overlay.actions.recording() && st.overlay.actions.rec.key == "app:/Applications/Ghostty.app"
+            assert hk_has_key(st, "app:/Applications/Ghostty.app")
+            hk_key(mut st, mut vs, host, KEY_RETURN, 36, 0, 110)
+            assert !st.overlay.actions.open
+            let _ = hk_snapshot(mut vs, st)
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Change Hotkey", 120)
+            assert st.overlay.actions.recording() && st.overlay.actions.rec.title == "Ghostty"
+        }
+    }
+}
+
+test "Linux shows no Hotkeys tab, no custom hotkey rows and no Summon Hotkey conflict" {
+    let st = hk_launcher()
+    st.platform = Platform.Linux
+    st.overrides.hotkeys.push(hk("cmd:emoji", 49, MOD_ALT, "⌥Space"))
+    assert settings_sections_for(Platform.Linux).len() == 7
+    for sec in settings_sections_for(Platform.Linux) { assert sec != SettingsSection.Hotkeys }
+    assert settings_hotkey_rows(st).len() == 0 && settings_summon_conflict(st) == ""
+    assert settings_effective_tab(SettingsSection.Hotkeys, Platform.Linux) == SettingsSection.General
+}
+
+test "Windows Hotkeys switches chords without Spotlight and keeps the old binding on a custom collision" {
+    provide { std.sys.Host, AppTest } {
+        let st = hk_launcher()
+        st.platform = Platform.Windows
+        let host = HostHandle { raw: 0 }
+        assert settings_effective_tab(SettingsSection.Hotkeys, st.platform) == SettingsSection.Hotkeys
+        assert settings_state_rows(st) == [SettingRow.SummonHotkey]
+        assert settings_snapshot(st).summon_hotkey == "Alt+Space"
+        assert shortcut_text(st.platform, "⌘⇧V") == "Ctrl+Shift+V"
+        assert shortcut_text(st.platform, "⌃⌥Space") == "Win+Alt+Space"
+        assert shortcut_text(Platform.MacOS, "⌘⇧V") == "⌘⇧V"
+        app_toggle_summon_hotkey(mut st, host, 1000)
+        assert st.overrides.summon_hotkey == SummonHotkey.CmdSpace
+        assert settings_snapshot(st).summon_hotkey == "Ctrl+Space"
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", KEYCODE_SPACE.to_u32(), MOD_ALT, "⌥Space")
+        app_toggle_summon_hotkey(mut st, host, 2000)
+        assert settings_snapshot(st).summon_hotkey == "Ctrl+Space"
+        assert st.overlay.toast.contains("already assigned")
+        assert settings_visible_rows_for("tray icon", st.platform) == [SettingRow.MenuBarIcon]
+        assert SettingRow.MenuBarIcon.title_for(st.platform) == "Show Tray Icon"
+    }
+}
+
+test "deleting the last Settings hotkey from the recorder returns focus to the preceding row" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = hk_launcher()
+            let last = settings_state_viewport(st).count - 1
+            st.selected = last
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            assert st.overlay.actions.recording()
+            let target = st.overlay.actions.rec.key.clone()
+            hk_key(mut st, mut vs, host, KEY_BACKSPACE, 51, 0, 110)
+            assert !hk_has_key(st, target) && !st.overlay.actions.open && !st.overlay.actions.rec.suspended
+            assert st.mode is ViewMode.Settings && st.selected == last - 1
+            let snap = hk_snapshot(mut vs, st)
+            assert snap.audit_warnings.len() == 0 && hk_find(snap, "hotkey:delete") is .None
+        }
+    }
+}
+
+test "old app paths remain searchable and removable after uninstall without relying on the catalog" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = hk_launcher()
+            let old = "app:/Archive/Ghostty.app"
+            let installed = "app:/Applications/Ghostty.app"
+            OverrideStore.set_hotkey(mut st.overrides, old, 5, MOD_ALT, "⌥G")
+            st.overrides = OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides))
+            st.catalog.missing_hotkey_apps = [old.clone()]
+            assert !app_hotkey_enabled(st, old) && app_hotkey_enabled(st, installed)
+            st.panel.settings.tab = SettingsSection.General
+            app_set_query_plain(mut st, "GhOsT Not Installed")
+            let rows = settings_hotkey_rows(st)
+            assert rows.len() == 1 && rows[0].key == old && rows[0].icon_path == "" && rows[0].title == "Ghostty"
+            assert settings_state_viewport(st).count == 1 && settings_selected_hotkey(st) is .Some(row) && row.missing
+            let snap = hk_snapshot(mut vs, st)
+            assert snap.audit_warnings.len() == 0 && !bytes_into_str(vs.text).contains("/Archive") && bytes_into_str(vs.text).contains("1 match")
+            assert hk_find(snap, "hotkey:$old") is .Some(el) && el.subtitle == "Not installed" && el.selected
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 100)
+            assert st.overlay.actions.filtered[1].kind is RowActionKind.ClearHotkey
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 101)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 102)
+            assert !hk_has_key(st, old) && hk_has_key(st, installed) && st.query == "GhOsT Not Installed"
+            assert settings_state_viewport(st).count == 0 && st.selected == 0 && st.scroll_y == 0.0
+            let empty = hk_snapshot(mut vs, st)
+            assert empty.audit_warnings.len() == 0 && bytes_into_str(vs.text).contains("No matching settings")
+            assert OverrideStore.get_hotkey(OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides)), old) is .None
+            st.catalog.missing_hotkey_apps = [installed.clone()]
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 103)
+            assert !hk_has_key(st, installed) && hk_has_key(st, "cmd:clipboard")
+        }
+    }
+}
+
+test "exact path checks allow unindexed and returning targets and ignore stale catalog hits" {
+    provide { std.sys.Host } {
+        let st = hk_launcher()
+        let key = "app:tests"
+        let missing = "app:tests/Absent.app"
+        st.overrides.hotkeys = [hk(key, 1, MOD_ALT, "⌥S"), hk(missing, 2, MOD_ALT, "⌥D")]
+        st.catalog.cat = CatalogIndex.new()
+        st.catalog.missing_hotkey_apps = [key.clone()]
+        assert !app_hotkey_enabled(st, key)
+        st.catalog.missing_hotkey_apps = hotkey_missing_apps(st.overrides.hotkeys, st.platform)
+        assert app_hotkey_enabled(st, key) && !app_hotkey_enabled(st, missing)
+        assert st.overrides.hotkeys.len() == 2 && hotkey_item_title(st.catalog.cmds, missing) == "Absent"
+    }
+}
+
+test "filtered reassignment keeps the destination selected across a removed owner and scroll offset" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = hk_launcher()
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for i: u64 in 0..15 {
+                OverrideStore.set_hotkey(mut st.overrides, "app:/Applications/Delta$i.app", i.to_u32(), MOD_ALT, "⌥$i")
+            }
+            app_set_query_plain(mut st, "hotkey")
+            let fixed = settings_state_rows(st).len()
+            assert fixed > 0
+            st.selected = fixed + settings_hotkey_rows(st).len() - 1
+            st.scroll_y = settings_state_viewport(st).reveal(0.0, st.selected)
+            assert st.scroll_y > 0.0 && settings_hotkey_selection(st) == "app:/Applications/Ghostty.app"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
+            hk_key(mut st, mut vs, host, 'v', 9, MOD_CMD | MOD_SHIFT, 20)
+            assert st.overlay.actions.rec.note == "Used by Clipboard"
+            hk_key(mut st, mut vs, host, KEY_RETURN, 36, 0, 30)
+            let lv = settings_state_viewport(st)
+            assert !hk_has_key(st, "cmd:clipboard") && st.selected + 1 == lv.count
+            assert settings_hotkey_selection(st) == "app:/Applications/Ghostty.app" && lv.clamp(st.scroll_y) == st.scroll_y
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 40)
+            assert !hk_has_key(st, "app:/Applications/Ghostty.app") && st.selected + 1 == settings_state_viewport(st).count
+        }
+    }
+}

@@ -1,0 +1,121 @@
+/// A draft is local to the Settings page. Opening it never reads the clipboard or writes overrides.
+namespace switchblade
+
+pub struct AiModelEditor {
+    pub saved: str = ""
+    pub draft: str = ""
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub note: str = ""
+    pub overflow: bool = false
+}
+
+pub fn AiModelEditor.open(model: str) -> AiModelEditor {
+    AiModelEditor { saved: model.clone(), draft: model.clone(), cursor: model.len() }
+}
+
+priv fn app_set_ai_model_editor(mut st: LauncherState, move editor: AiModelEditor) {
+    st.panel.settings.page = SettingsPage.AiModel { editor }
+    st.dirty = true
+}
+
+priv fn app_open_ai_model_page(mut st: LauncherState) {
+    app_set_ai_model_editor(mut st, AiModelEditor.open(st.overrides.ai_model))
+}
+
+/// Follow live CLI edits without discarding text the user is still typing.
+priv fn app_sync_ai_model_page(mut st: LauncherState) {
+    if st.panel.settings.page is SettingsPage.AiModel { editor } {
+        if editor.draft == editor.saved || editor.draft == st.overrides.ai_model {
+            app_open_ai_model_page(mut st)
+        } else {
+            let ed = editor.clone()
+            ed.saved = st.overrides.ai_model.clone()
+            ed.note = "Default changed via CLI. Save to replace it or press Esc to keep it."
+            app_set_ai_model_editor(mut st, ed)
+        }
+    }
+}
+
+priv fn app_ai_model_insert(mut st: LauncherState, move ed: AiModelEditor, text: str) {
+    let (draft, cursor, anchor) = ti_replace_sel(ed.draft, ed.cursor, ed.anchor, text)
+    if draft.len() > AI_MODEL_MAX {
+        ed.overflow = true
+        ed.note = "Model ID too long. Use $AI_MODEL_MAX bytes or fewer."
+    } else {
+        ed.overflow = false
+        ed.draft = draft
+        ed.cursor = cursor
+        ed.anchor = anchor
+        ed.note = ""
+    }
+    app_set_ai_model_editor(mut st, ed)
+}
+
+priv fn app_ai_model_key(mut st: LauncherState, host: HostHandle, move ed: AiModelEditor, key: u32, m: KeyMods, now_ns: u64) needs { AppServices } {
+    let reset = m.only_cmd() && key == 'r' && ed.saved.len() > 0
+    if key == KEY_ESCAPE {
+        app_close_settings_page(mut st)
+        return ()
+    }
+    if key == KEY_RETURN && ed.overflow { return () }
+    if key == KEY_RETURN || reset {
+        let input: Option<str> = if reset { .None } else { .Some(ed.draft.clone()) }
+        ed.note = ai_model_commit(mut st.overrides, input, st.home)
+        if ed.note.len() == 0 {
+            app_close_settings_page(mut st)
+            app_set_toast(mut st, if reset { "AI command model reset to pack defaults" } else { "Default AI command model saved" }, now_ns)
+            return ()
+        }
+    } else if m.cmd && key == 'v' {
+        let pasted = std.text.trim(host_read_paste_line(host))
+        if pasted.len() > 0 { app_ai_model_insert(mut st, ed, pasted) }
+        return ()
+    } else if m.cmd && key == 'a' {
+        ed.cursor = ed.draft.len()
+        ed.anchor = 0
+    } else if m.cmd && key == 'c' {
+        let text = ti_selected_text(ed.draft, ed.cursor, ed.anchor)
+        if text.len() > 0 { app_copy_to_clipboard(mut st, host, text, "Copied model", now_ns) }
+        return ()
+    } else if key == KEY_BACKSPACE || key == KEY_DELETE {
+        if ed.cursor == ed.anchor {
+            ed.anchor = if key == KEY_DELETE { ti_next_char(ed.draft, ed.cursor) }
+                else if m.cmd { 0 }
+                else if m.alt { ti_prev_word(ed.draft, ed.cursor) }
+                else { ti_prev_char(ed.draft, ed.cursor) }
+        }
+        app_ai_model_insert(mut st, ed, "")
+        return ()
+    } else if key == KEY_LEFT || key == KEY_RIGHT {
+        let left = key == KEY_LEFT
+        let (lo, hi) = ti_sel_range(ed.draft, ed.cursor, ed.anchor)
+        ed.cursor = if m.cmd { if left { 0 } else { ed.draft.len() } }
+            else if m.alt { if left { ti_prev_word(ed.draft, ed.cursor) } else { ti_next_word(ed.draft, ed.cursor) } }
+            else if lo != hi && !m.shift { if left { lo } else { hi } }
+            else if left { ti_prev_char(ed.draft, ed.cursor) }
+            else { ti_next_char(ed.draft, ed.cursor) }
+        if !m.shift { ed.anchor = ed.cursor }
+    } else { return () }
+    app_set_ai_model_editor(mut st, ed)
+}
+
+priv fn app_ai_model_click(mut st: LauncherState, move ed: AiModelEditor, px: f32, py: f32) needs { TextMeasure } {
+    let r = settings_page_input_rect()
+    if !hit_test_rect(r, 0.0, px, py) { return () }
+    let full = view_text_w(ed.draft, TYPE_LABEL, 0)
+    let caret = view_text_w(ed.draft[0..ed.cursor].clone(), TYPE_LABEL, 0)
+    let x = px - r.x - SETTINGS_FIELD_PAD_X + ti_scroll_x(full, caret, r.w - SETTINGS_FIELD_PAD_X * 2.0)
+    let lo: u64 = 0
+    let hi = ed.draft.len()
+    while lo < hi {
+        let mid = utf8_floor(ed.draft, (lo + hi) / 2)
+        let next = ti_next_char(ed.draft, mid)
+        let a = view_text_w(ed.draft[0..mid].clone(), TYPE_LABEL, 0)
+        let b = view_text_w(ed.draft[0..next].clone(), TYPE_LABEL, 0)
+        if x < (a + b) * 0.5 { hi = mid } else { lo = next }
+    }
+    ed.cursor = lo
+    ed.anchor = lo
+    app_set_ai_model_editor(mut st, ed)
+}

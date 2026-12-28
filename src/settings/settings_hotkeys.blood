@@ -1,0 +1,111 @@
+/// Settings › Hotkeys (#179): the Summon Hotkey row, then every custom hotkey with what it runs, its
+/// chord, and anything else that answers to the same chord. ↵ (or ⌘K › Change Hotkey) opens the
+/// recorder in the ⌘K popover; ⌘⌫ (or ⌘K › Delete Hotkey, or a row's remove mark) removes it.
+namespace switchblade
+
+/// The Summon Hotkey's name when a custom hotkey shares its chord.
+priv const SUMMON_HOTKEY_TITLE: str = "Summon Switchblade"
+
+/// One custom hotkey row on the Hotkeys tab.
+pub struct HotkeyListRow {
+    /// The item's override key: a `cmd:` slug, an `app:` path, or a `snip:`, `script:`, `ext:`, `audio:` or `bt:` key.
+    pub key: str
+    /// What the hotkey runs.
+    pub title: str
+    /// Its chord as it reads (`⌘⇧V`, or a Hyper chord's label).
+    pub label: str
+    /// What kind of item it runs (`App`, `Command`, `Snippet`…).
+    pub kind: str = ""
+    pub icon_path: str = ""
+    pub symbol: str = ""
+    /// What else answers to the same chord (the Summon Hotkey or another item), empty when nothing does.
+    pub conflict: str = ""
+    pub missing: bool = false
+    /// A switched-off extension command, whose chord stays unregistered.
+    pub off: bool = false
+}
+
+pub fn HotkeyListRow.detail(row: HotkeyListRow) -> str {
+    if row.missing { "Not installed" } else if row.off { "${row.kind} · Off" } else { row.kind.clone() }
+}
+
+/// The chord the Summon Hotkey holds: ⌘Space when `cmd`, else ⌥Space.
+priv fn summon_user_hotkey(cmd: bool) -> UserHotkey {
+    UserHotkey { key: "", mac_keycode: KEYCODE_SPACE.to_u32(), mods: if cmd { MOD_CMD } else { MOD_ALT }, label: if cmd { "⌘Space" } else { "⌥Space" } }
+}
+
+/// True when `a` and `b` are the same key with the same modifiers.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_same_chord(a: UserHotkey, b: UserHotkey) -> bool {
+    a.mac_keycode == b.mac_keycode && a.mods == b.mods
+}
+
+/// The first other hotkey in `hks` that shares hotkey `i`'s chord, or None.
+priv fn hotkey_twin(hks: Vec<UserHotkey>, i: u64) -> Option<u64> {
+    if i >= hks.len() { return .None }
+    for j: u64 in 0..hks.len() {
+        if j != i && hotkey_same_chord(hks[i], hks[j]) { return .Some(j) }
+    }
+    .None
+}
+
+/// What else answers to hotkey `i`'s chord: the Summon Hotkey first, then another item (by its title
+/// in `titles`, parallel to `hks`); empty when nothing does.
+priv fn hotkey_conflict_label(hks: Vec<UserHotkey>, titles: Vec<str>, i: u64, summon: UserHotkey) -> str {
+    if i >= hks.len() { return "" }
+    if hotkey_same_chord(hks[i], summon) { return SUMMON_HOTKEY_TITLE }
+    match hotkey_twin(hks, i) {
+        .Some(j) => if j < titles.len() { titles[j].clone() } else { hks[j].key.clone() }
+        .None => ""
+    }
+}
+
+/// The first custom hotkey's title in `titles` (parallel to `hks`) that holds the Summon Hotkey's chord,
+/// or "" when none does.
+priv fn summon_conflict_label(hks: Vec<UserHotkey>, titles: Vec<str>, summon: UserHotkey) -> str {
+    for i: u64 in 0..hks.len() {
+        if hotkey_same_chord(hks[i], summon) { return if i < titles.len() { titles[i].clone() } else { hks[i].key.clone() } }
+    }
+    ""
+}
+
+/// What kind of item an override key names.
+priv fn hotkey_kind_label(reg: ExtRegistry, key: str) -> str {
+    if key.starts_with("app:") { "App" }
+    else if key.starts_with("snip:") { "Snippet" }
+    else if key.starts_with("script:") { "Script" }
+    else if key.starts_with("ext:") {
+        let id = reg.find_id(key) ?? return "Extension"
+        if reg.items[id.raw.to_u64()].ai_group { AI_COMMANDS_TITLE } else { "Extension" }
+    }
+    else if key.starts_with("audio:") { "Audio" }
+    else if key.starts_with("bt:") { "Bluetooth" }
+    else if key.starts_with("ql:") { "Quicklink" }
+    else { "Command" }
+}
+
+/// File prompts together under AI Commands, alphabetically by title within the group.
+priv fn hotkey_sort_title(row: HotkeyListRow) -> str {
+    if row.kind == AI_COMMANDS_TITLE { std.text.lower("${row.kind} ${row.title}") } else { std.text.lower(row.title) }
+}
+
+priv fn hotkey_rows_sorted(rows: Vec<HotkeyListRow>) -> Vec<HotkeyListRow> {
+    let out = rows.clone()
+    out.sort_by(|a: HotkeyListRow, b: HotkeyListRow| -> std.Ordering { std.Ord.cmp(hotkey_sort_title(a), hotkey_sort_title(b)) })
+    out
+}
+
+/// How many rows share their chord with something else.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_conflict_count(rows: Vec<HotkeyListRow>) -> u64 {
+    let n: u64 = 0
+    for r in rows {
+        if r.conflict.len() > 0 { n = n + 1 }
+    }
+    n
+}
+
+/// The line a conflicting row shows next to its chord.
+priv fn hotkey_conflict_note(conflict: str) -> str {
+    "Same keys as $conflict"
+}

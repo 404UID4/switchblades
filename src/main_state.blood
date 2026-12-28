@@ -1,0 +1,202 @@
+/// Cohesive domain sub-state structs composed inside `LauncherState` (`src/main.blood`).
+namespace switchblade
+
+/// Process paths, timezone, dev-loop reload, control socket, filesystem watcher, and auto-updater runtime.
+pub struct HostRuntimeState {
+    pub stale_actions_in_batch: bool = false
+    pub pending_paste: PendingPaste = PendingPaste {}
+    pub user_home: str = ""
+    pub custom_root: str = ""
+    pub tz_offset_s: i64 = 0
+    pub headless_daemon: bool = false
+    pub allow_private: bool = false
+    pub dev_mode: bool = false
+    pub pin_dev: bool = false
+    pub synthetic_catalog: bool = false
+    pub dev_session: DevSessionRuntime = DevSessionRuntime {}
+    pub ctl_sock: str = ""
+    pub ctl_started: bool = false
+    pub watching: bool = false
+    pub idx_stale: bool = false
+    pub idx_scanning: bool = false
+    pub reindex_feedback: Option<u64> = .None
+    pub apps_reload_toast: bool = false
+    pub updater: UpdateState = UpdateState.new_off()
+}
+
+/// Panel chrome, summon/blur focus lifecycle, delayed ⌘1..⌘9 hold, global hotkey, and TCC permissions.
+pub struct PanelSessionState {
+    pub reduced_motion: bool = false
+    pub glass: GlassConfig = GlassConfig {}
+    pub system_dark: bool = true
+    pub glass_slots: GlassSlots = GlassSlots.new()
+    pub knobs_open: bool = false
+    pub cmd_held: bool = false
+    /// When ⌘ alone went down (0 while released); the ⌘1..⌘9 badges wait CMD_BADGE_DELAY_NS past it.
+    pub cmd_held_since_ns: u64 = 0
+    /// Whether the last presented frame showed the ⌘1..⌘9 badges, so the delay repaints exactly once.
+    pub cmd_badges_shown: bool = false
+    pub active_hotkey_is_cmd: bool = true
+    pub spotlight_owns_cmd_space: bool = false
+    /// Accessibility trust and packed Camera/Calendar TCC bits as Settings last read them.
+    pub ax_trusted: bool = false
+    pub perm_bits: u64 = 0
+    /// Whether an OpenCode server password is stored, re-read on entering Settings and after a save or clear.
+    pub oc_password_set: bool = false
+    /// Whether Switchblade is registered as a macOS login item (refreshed when entering Settings).
+    pub login_item_enabled: bool = false
+    /// What the host said the last time Hyperkey was armed, disarmed or restored.
+    pub hyperkey_status: HyperkeyStatus = HyperkeyStatus.Off
+    pub hyperkey_poll_ns: u64 = 0
+    pub app_icon_paths: Vec<str> = []
+    pub last_hidden_ns: u64 = 0
+    /// Transient Focused Search override: flips true when pressing ↓ from empty compact Root to browse.
+    pub labs_root_expanded: bool = false
+    pub announced_running_uri: str = ""
+    pub pending_show: bool = false
+    pub pending_summon_refresh: bool = false
+    pub reset_to_root_on_show: bool = false
+    pub blur_deferred: bool = false
+    /// Settings' active tab, open sub-view, and the row a drill-in returns to.
+    pub settings: SettingsNavState = SettingsNavState {}
+    /// In-memory parent Root position to restore on Back within the current summon.
+    pub root_back: Option<RootBackState> = Option<RootBackState>.None
+    /// Next-turn key-focus check for the current show (#74).
+    pub focus_retry: FocusRetry = FocusRetry {}
+    /// Windows native file preview: whether it is open and the path it shows, so Space/Esc close it.
+    pub win_quicklook_open: bool = false
+    pub win_quicklook_path: str = ""
+}
+
+/// Floating ⌘K popover, modal cards, pickers, inline editors, split inspector, toast, and reset arm.
+pub struct OverlayState {
+    pub actions: ActionsMenuState = ActionsMenuState {}
+    /// The modal card over the panel, if any (shortcut recorder, Accessibility primer).
+    pub card: PanelCard = PanelCard.None
+    /// The Files `Open In…` picker behind `PanelCard.OpenWith`.
+    pub open_with: OpenWithState = OpenWithState {}
+    pub ql_editor: QuicklinkEditorState = QuicklinkEditorState.new()
+    /// The full-panel combo editor over the Emoji grid (⌘K › Save Emoji Combo…, Rename Combo…).
+    pub combo_ed: EmojiComboEditorState = EmojiComboEditorState {}
+    /// Active combo-building draft strip over the Emoji grid; cleared on hide or leaving Emoji mode.
+    pub combo_draft: EmojiDraftState = EmojiDraftState {}
+    /// Shared editor over Snippets and Clipboard.
+    pub snip_ed: SnippetEditorState = SnippetEditorState {}
+    /// Named `{argument ...}` form over Root, Snippets, or Quicklinks.
+    pub tpl_form: TemplateFormState = TemplateFormState {}
+    pub paste_deck: PasteDeckState = PasteDeckState {}
+    pub dev_inspect: DevInspectState = DevInspectState {}
+    pub feedback: ToastFeedback = ToastFeedback {}
+    pub toast: str = ""
+    pub toast_until_ns: u64 = 0
+    pub reset_all_armed_ns: u64 = 0
+    /// A destructive system command waiting for its second press, and when that arm expires.
+    pub confirm_action: Option<SystemAction> = Option<SystemAction>.None
+    pub confirm_until_ns: u64 = 0
+}
+
+/// Query text-editor metrics, scroll fade clock, staged Root argument, OS selection, DevTool memo, and clip filter.
+pub struct SearchInputState {
+    pub query_w: f32 = 0.0
+    pub query_sel_all: bool = false
+    pub query_cursor: u64 = 0
+    pub query_anchor: u64 = 0
+    pub query_caret_x: f32 = 0.0
+    pub query_sel_x0: f32 = 0.0
+    pub query_sel_x1: f32 = 0.0
+    /// When the last scroll event arrived, 0 before any; drives the auto-hide scrollbar.
+    pub scroll_last_ns: u64 = 0
+    pub active_arg: Option<StagedRootArg> = Option<StagedRootArg>.None
+    pub context_sel: str = ""
+    pub dt_memo: DevToolMemo = DevToolMemo {}
+    pub clip_filter: ClipFilter = ClipFilter.All
+    pub clip_indices: Vec<u64> = []
+}
+
+/// Application catalog, learned frecency store, commands, System Settings panes, emoji, quicklinks, snippets, scripts, and extensions.
+pub struct CatalogRuntimeState {
+    pub last_import: ImportUndo = ImportUndo {}
+    pub quitting: QuitRequest = QuitRequest {}
+    /// Exact app keys unavailable at the last shortcut refresh. Never probe the disk from a view.
+    pub missing_hotkey_apps: Vec<str> = []
+    pub cat: CatalogIndex = CatalogIndex.new()
+    pub usage: UsageStore = UsageStore.new()
+    pub cmds: Vec<SystemCmd> = []
+    pub panes: Vec<SettingsPane> = []
+    pub emojis: Vec<EmojiEntry> = []
+    pub emoji_hits: Vec<EmojiHit> = []
+    pub emoji_sem_inited: bool = false
+    /// Saved emoji combos; `emojis` carries them as `EmojiCategory.Combos` tiles after the built-ins.
+    pub emoji_combos: EmojiComboStore = EmojiComboStore {}
+    pub quicklinks: Vec<Quicklink> = []
+    pub quicklink_indices: Vec<u64> = []
+    /// Text templates, their filtered rows in the Snippets view, and the clipboard text its preview expands.
+    pub snippets: SnippetStore = SnippetStore.new()
+    pub snippet_indices: Vec<u64> = []
+    pub snippet_clip: str = ""
+    /// Script Commands scanned from `~/.config/switchblade/scripts`.
+    pub scripts: ScriptCatalog = ScriptCatalog.new()
+    /// Tier 0 declarative & app-discovered Extensions.
+    pub exts: ExtRegistry = ExtRegistry.new()
+}
+
+/// Root widget strip, calendar schedule, stocks, timers, browser tabs, processes, media, AV devices, clocks, OpenCode sessions, and background pollers.
+pub struct LiveWidgetsState {
+    pub widgets_cfg: WidgetConfig = WidgetConfig.default_config()
+    pub root_widgets: Vec<ActiveWidget> = []
+    pub strip_sel: Option<u64> = Option<u64>.None
+    pub schedule: ScheduleState = ScheduleState.new()
+    pub contacts: ContactsState = ContactsState.new()
+    pub uninstall: UninstallState = UninstallState {}
+    pub gif: GifState = GifState {}
+    pub speed: SpeedTest = SpeedTest {}
+    pub sysmon: SysMonState = SysMonState {}
+    pub translator: TranslatorState = TranslatorState {}
+    pub plugin: PluginState = PluginState {}
+    pub plugin_root: PluginRootState = PluginRootState {}
+    pub stocks: StockState = StockState.new()
+    pub price: PriceState = PriceState {}
+    pub timers: TimersState = TimersState.new()
+    pub tabs: TabsState = TabsState {}
+    pub windows: WindowsState = WindowsState {}
+    pub menu_items: MenuItemsState = MenuItemsState {}
+    /// Window-management cycle & per-window restore memory (persists across summons).
+    pub win_layout: WindowLayoutState = WindowLayoutState {}
+    pub np: NowPlayingState = NowPlayingState {}
+    /// CoreAudio devices, volume and mute, re-read on summon and in the Audio view.
+    pub audio: AudioState = AudioState.new()
+    /// Live state behind the stateful Root system commands (Keep Awake, hidden files, mic mute).
+    pub sys_cmds: SystemCmdsState = SystemCmdsState {}
+    pub bt: BluetoothState = BluetoothState.new()
+    pub cam: CameraState = CameraState.new()
+    pub procs: Vec<ProcessEntry> = []
+    pub proc_indices: Vec<u64> = []
+    pub proc_from_monitor: bool = false
+    pub proc_by_memory: bool = false
+    pub procs_fetched_ns: u64 = 0
+    pub oc_sessions: Vec<OpenCodeSession> = []
+    pub oc_sessions_fetched_ns: u64 = 0
+    pub http: HttpRouter = HttpRouter {}
+    pub rates: RatesState = RatesState {}
+    /// AI command runs: the background paste run and the Ask AI thread a result view set aside.
+    pub ai: AiRunState = AiRunState {}
+    pub chat_ctx_dismissed: bool = false
+    pub last_clock_s: i64 = 0
+    pub widget_checked_s: i64 = 0
+    pub media_attempt_s: i64 = 0
+    pub menu_bar_title: str = ""
+    pub menu_bar_meeting: str = ""
+    pub pending_join_next: bool = false
+    pub creating_event: bool = false
+    pub creating_event_title: str = ""
+    pub creating_event_source: str = ""
+    /// Events Create Event added in demo/headless runs, re-applied whenever the demo schedule reseeds.
+    pub demo_created: Vec<ScheduleEvent> = []
+    pub asked_notify: bool = false
+    pub last_clip_poll_ns: u64 = 0
+    pub link_sel_id: ClipId = ClipId { raw: 0 }
+    pub link_sel_since_ns: u64 = 0
+    pub link_in_flight_url: str = ""
+    pub link_budget_window_ns: u64 = 0
+    pub link_budget_used: u32 = 0
+}

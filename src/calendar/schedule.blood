@@ -1,0 +1,728 @@
+/// Native schedule model shared by EventKit (macOS) and the local Outlook calendar (Windows):
+/// expandable future agenda (90 days -> 4 years), video link extraction, and relative status.
+namespace switchblade
+
+priv const SCHED_INITIAL_DAYS: u64 = 90
+priv const SCHED_MAX_DAYS: u64 = 1460
+/// Seconds before a meeting to fire its actionable notification banner.
+priv const MEETING_NOTIFY_LEAD_S: i64 = 60
+/// Meetings more than this far in the future are never pre-scheduled for notification.
+priv const MEETING_NOTIFY_HORIZON_S: i64 = 86400
+/// Hard cap on pending per-sync meeting notifications.
+priv const MEETING_NOTIFY_MAX: u64 = 16
+/// How old a loaded schedule may get before the tick loop re-reads Calendar in the background.
+priv const SCHED_BACKGROUND_REFRESH_S: i64 = 900
+
+@derive(Eq, Copy)
+pub enum ScheduleStatus {
+    Loading,
+    Ready,
+    NeedsPermission,
+    Denied,
+    /// No local calendar provider answered (e.g. classic Outlook is not installed on Windows).
+    Unavailable,
+}
+
+@derive(Eq, Copy)
+pub enum VideoProvider {
+    None,
+    GoogleMeet,
+    Zoom,
+    Teams,
+    FaceTime,
+}
+
+pub struct ScheduleEvent {
+    pub start_s: i64
+    pub end_s: i64
+    pub all_day: bool
+    /// Per-event local UTC offsets in seconds at `start_s` / `end_s` when provided by EventKit.
+    pub has_tz_offset: bool = false
+    pub tz_offset_s: i64 = 0
+    pub end_tz_offset_s: i64 = 0
+    /// The calendar's own sRGB color from EventKit, when it has one (`has_cal_color`).
+    pub cal_r: u8 = 0
+    pub cal_g: u8 = 0
+    pub cal_b: u8 = 0
+    pub has_cal_color: bool = false
+    pub cal_name: str
+    pub title: str
+    pub location: str
+    pub url: str
+    pub notes: str
+    pub video_provider: VideoProvider
+    pub video_url: str
+    pub is_birthday: bool = false
+}
+
+@derive(Copy)
+pub struct ScheduleRow {
+    pub event_idx: u64
+}
+
+pub struct ScheduleState {
+    pub status: ScheduleStatus = ScheduleStatus.Loading
+    pub events: Vec<ScheduleEvent> = []
+    pub rows: Vec<ScheduleRow> = []
+    /// One section per day `rows` reach (`Today`, `Tomorrow`, `Sun, Nov 29`, `Fri, Jan 1, 2027`).
+    pub days: Vec<ListSection> = []
+    pub fetched_s: i64 = 0
+    pub horizon_days: u64 = SCHED_INITIAL_DAYS
+    pub extending: bool = false
+    pub preserve_pos: bool = false
+    /// Meeting-notification keys already scheduled/fired this refresh window (survives `parse_tsv`).
+    pub scheduled_notice_keys: Vec<str> = []
+    pub last_notices_tsv: str = ""
+    /// When a hidden-panel background refresh was last requested (0 when never).
+    pub refresh_asked_s: i64 = 0
+}
+
+pub fn ScheduleState.can_create_event(sc: ScheduleState, platform: Platform) -> bool {
+    sc.status is ScheduleStatus.Ready && !platform.is_linux()
+}
+
+pub fn ScheduleState.new() -> ScheduleState {
+    ScheduleState {}
+}
+
+/// Honest copy for a missing local calendar provider (headline, detail).
+priv fn sched_unavailable_copy(p: Platform) -> (str, str) {
+    if p is Platform.Windows {
+        ("Calendar unavailable", "Switchblade couldn't read classic Outlook's local calendar on this PC. Install or repair classic Outlook for Windows to see events, join meetings and create events.")
+    } else {
+        ("Calendar unavailable", "No local calendar provider is available on this PC.")
+    }
+}
+
+/// Short toast for Join Next Meeting / Create Event when no provider answered.
+priv fn sched_unavailable_toast(p: Platform) -> str {
+    if p is Platform.Windows { "Calendar unavailable · classic Outlook required" } else { "Calendar unavailable" }
+}
+
+priv fn video_provider_join_label(p: VideoProvider) -> str {
+    match p {
+        VideoProvider.GoogleMeet => "Join Meet",
+        VideoProvider.Zoom => "Join Zoom",
+        VideoProvider.Teams => "Join Teams",
+        VideoProvider.FaceTime => "Join FaceTime",
+        VideoProvider.None => "Open",
+    }
+}
+
+/// Fallback SF Symbol for a video provider when no native app bundle is installed.
+priv fn video_provider_symbol(p: VideoProvider) -> str {
+    match p {
+        VideoProvider.GoogleMeet => "video.fill",
+        VideoProvider.Zoom => "video.fill",
+        VideoProvider.Teams => "person.2.fill",
+        VideoProvider.FaceTime => "video.fill",
+        VideoProvider.None => "calendar",
+    }
+}
+
+/// Resolve an installed native macOS app bundle path for a video provider from the in-memory app
+/// catalog (zero disk I/O), returning empty when the call opens in a browser.
+priv fn video_provider_app_path(p: VideoProvider, cat: CatalogIndex) -> str {
+    match p {
+        VideoProvider.None => "",
+        VideoProvider.FaceTime => {
+            for a in cat.apps {
+                if a.bundle_id == "com.apple.FaceTime" || a.title_lower == "facetime" { return a.path.clone() }
+            }
+            "/System/Applications/FaceTime.app"
+        }
+        VideoProvider.Zoom => {
+            for a in cat.apps {
+                if a.bundle_id == "us.zoom.xos" || a.title_lower == "zoom.us" || a.title_lower == "zoom" || a.title_lower == "zoom workplace" {
+                    return a.path.clone()
+                }
+            }
+            ""
+        }
+        VideoProvider.Teams => {
+            for a in cat.apps {
+                if a.bundle_id == "com.microsoft.teams2" || a.bundle_id == "com.microsoft.teams" || a.title_lower == "microsoft teams" || a.title_lower == "teams" {
+                    return a.path.clone()
+                }
+            }
+            ""
+        }
+        VideoProvider.GoogleMeet => {
+            for a in cat.apps {
+                if a.title_lower == "google meet" || a.title_lower == "meet" {
+                    return a.path.clone()
+                }
+            }
+            ""
+        }
+    }
+}
+
+priv fn sched_trim_token(tok: str) -> str {
+    let s: u64 = 0
+    let e: u64 = tok.len()
+    while s < e {
+        let b = tok.byte(s)
+        if b == '<' || b == '"' || b == '\'' || b == '(' || b == '[' { s = s + 1 } else { break () }
+    }
+    while e > s {
+        let b = tok.byte(e - 1)
+        if b == '>' || b == '"' || b == '\'' || b == ')' || b == ']' || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' {
+            e = e - 1
+        } else {
+            break ()
+        }
+    }
+    if e > s { tok[s..e].clone() } else { "" }
+}
+
+priv fn sched_classify_url(raw: str) -> (VideoProvider, str) {
+    let tok = sched_trim_token(raw)
+    if tok.len() < 8 { return (VideoProvider.None, "") }
+    let low = std.text.lower(tok)
+    if std.text.starts_with(low, "zoommtg://") || std.text.starts_with(low, "zoomus://") {
+        (VideoProvider.Zoom, tok)
+    } else if std.text.starts_with(low, "msteams://") {
+        (VideoProvider.Teams, tok)
+    } else if std.text.starts_with(low, "facetime://") || std.text.starts_with(low, "facetime-audio://") {
+        (VideoProvider.FaceTime, tok)
+    } else {
+        let has_scheme = std.text.starts_with(low, "https://") || std.text.starts_with(low, "http://")
+        let url = if has_scheme { tok } else { "https://$tok" }
+        if std.text.contains(low, "meet.google.com/") || std.text.contains(low, "g.co/meet/") {
+            (VideoProvider.GoogleMeet, url)
+        } else if std.text.contains(low, "zoom.us/j/") || std.text.contains(low, "zoom.us/w/") || std.text.contains(low, "zoom.us/my/") {
+            (VideoProvider.Zoom, url)
+        } else if std.text.contains(low, "teams.microsoft.com/") || std.text.contains(low, "teams.live.com/") {
+            (VideoProvider.Teams, url)
+        } else if std.text.contains(low, "facetime.apple.com/") {
+            (VideoProvider.FaceTime, url)
+        } else {
+            (VideoProvider.None, "")
+        }
+    }
+}
+
+priv fn sched_scan_text_for_video(text: str) -> (VideoProvider, str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let (st, end) = std.text.next_word(text, at)
+        if st >= text.len() { break () }
+        let (p, u) = sched_classify_url(text[st..end])
+        if !(p is VideoProvider.None) { return (p, u) }
+        at = end
+    }
+    (VideoProvider.None, "")
+}
+
+/// Extract the first video-conferencing link across url, location, then notes.
+priv fn extract_video_link(url: str, location: str, notes: str) -> (VideoProvider, str) {
+    let (p1, u1) = sched_scan_text_for_video(url)
+    if !(p1 is VideoProvider.None) { return (p1, u1) }
+    let (p2, u2) = sched_scan_text_for_video(location)
+    if !(p2 is VideoProvider.None) { return (p2, u2) }
+    sched_scan_text_for_video(notes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sched_local_day(epoch_s: i64, tz_offset_s: i64) -> i64 {
+    dt_floor_div(epoch_s + tz_offset_s, DT_DAY_S)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ScheduleEvent.start_tz(ev: ScheduleEvent, fallback_tz_s: i64) -> i64 {
+    if ev.has_tz_offset { ev.tz_offset_s } else { fallback_tz_s }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ScheduleEvent.end_tz(ev: ScheduleEvent, fallback_tz_s: i64) -> i64 {
+    if ev.has_tz_offset { ev.end_tz_offset_s } else { fallback_tz_s }
+}
+
+priv fn sched_fmt_clock(epoch_s: i64, tz_offset_s: i64) -> str {
+    dt_clock12(dt_floor_div(epoch_s + tz_offset_s, 60))
+}
+
+/// A draft to paste anywhere. Keep the event name, invite and attendees private.
+priv fn schedule_late_message(ev: ScheduleEvent, tz_offset_s: i64) -> str {
+    let at = sched_fmt_clock(ev.start_s, ev.start_tz(tz_offset_s))
+    "I’m running a few minutes late for our $at meeting. Please go ahead without me."
+}
+
+priv fn schedule_time_range(ev: ScheduleEvent, tz_offset_s: i64) -> str {
+    if ev.all_day {
+        "All Day"
+    } else {
+        let s_tz = ev.start_tz(tz_offset_s)
+        let e_tz = ev.end_tz(tz_offset_s)
+        "${sched_fmt_clock(ev.start_s, s_tz)} – ${sched_fmt_clock(ev.end_s, e_tz)}"
+    }
+}
+
+priv fn sched_fmt_duration_m(mins: i64) -> str {
+    if mins < 60 { "${mins}m" } else { dt_duration_hm(mins * 60) }
+}
+
+priv fn schedule_relative_badge(ev: ScheduleEvent, now_s: i64) -> str {
+    if ev.all_day {
+        ""
+    } else if now_s >= ev.start_s && now_s < ev.end_s {
+        let rem_m = (ev.end_s - now_s + 59) / 60
+        "Now · ${sched_fmt_duration_m(rem_m)} left"
+    } else if ev.start_s > now_s && ev.start_s - now_s <= 14400 {
+        let mins = (ev.start_s - now_s + 59) / 60
+        "In ${sched_fmt_duration_m(mins)}"
+    } else {
+        ""
+    }
+}
+
+/// One pending meeting-notification banner: a keyed, remembered slot so a reschedule re-notifies.
+pub struct MeetingNotice {
+    pub key: str
+    pub fire_in_s: i64
+    pub title: str
+    pub body: str
+    pub url: str
+}
+
+/// FNV-1a 64-bit hex fingerprint of a meeting URL, so a notice key survives parse_tsv but
+/// changes automatically when a meeting's link changes.
+priv fn sched_fnv1a_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037
+    for i: u64 in 0..s.len() {
+        let x = h ^ s.byte(i).to_u64()
+        h = x.wrapping_mul(1099511628211)
+    }
+    let buf = std.bytes.Bytes.with_capacity(16)
+    for shift: u64 in [60u64, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0] {
+        let n = ((h >> shift) & 15).to_u8()
+        buf.push_byte(if n < 10 { '0' + n } else { 'a' + (n - 10) })
+    }
+    bytes_into_str(buf)
+}
+
+/// Replace the TSV-breaking whitespace in a notice field with spaces.
+priv fn sched_sanitize_field(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { buf.push_byte(' ') } else { buf.push_byte(b) }
+    }
+    bytes_into_str(buf)
+}
+
+/// The link-bearing meeting to join next: the currently running one with the most recent start
+/// (smallest left-first end as a tie-break), otherwise the earliest upcoming one.
+pub fn ScheduleState.next_meeting(sc: ScheduleState, now_s: i64) -> Option<ScheduleEvent> {
+    if !(sc.status is ScheduleStatus.Ready) { return Option<ScheduleEvent>.None }
+    let best_ongoing = Option<ScheduleEvent>.None
+    let best_ongoing_start: i64 = -100000000000
+    let best_ongoing_end: i64 = 100000000000
+    let best_upcoming = Option<ScheduleEvent>.None
+    let best_upcoming_start: i64 = 100000000000
+    for ev in sc.events {
+        if ev.all_day || (ev.video_provider is VideoProvider.None) || ev.video_url.len() == 0 || ev.end_s <= now_s { continue }
+        if ev.start_s <= now_s && now_s < ev.end_s {
+            if ev.start_s > best_ongoing_start || (ev.start_s == best_ongoing_start && ev.end_s < best_ongoing_end) {
+                best_ongoing_start = ev.start_s
+                best_ongoing_end = ev.end_s
+                best_ongoing = Option<ScheduleEvent>.Some(ev.clone())
+            }
+        } else if ev.start_s > now_s {
+            if ev.start_s < best_upcoming_start {
+                best_upcoming_start = ev.start_s
+                best_upcoming = Option<ScheduleEvent>.Some(ev.clone())
+            }
+        }
+    }
+    match best_ongoing {
+        .Some(ev) => Option<ScheduleEvent>.Some(ev),
+        .None => best_upcoming,
+    }
+}
+
+/// Two invitations to one room count as a single choice. A later, unrelated
+/// appointment should never block a one-keystroke join.
+pub fn ScheduleState.join_ambiguous(sc: ScheduleState, chosen: ScheduleEvent, now_s: i64) -> bool {
+    for ev in sc.events {
+        if ev.all_day || ev.video_provider is VideoProvider.None || ev.video_url.len() == 0 ||
+            ev.video_url == chosen.video_url || ev.end_s <= now_s { continue }
+        if ev.start_s == chosen.start_s || (chosen.start_s <= now_s && ev.start_s <= now_s) { return true }
+    }
+    false
+}
+
+/// The menu bar status line for the next link-bearing meeting, or empty when none is ready.
+pub fn ScheduleState.menu_bar_meeting_line(sc: ScheduleState, now_s: i64, tz_offset_s: i64) -> str {
+    let ev = ScheduleState.next_meeting(sc, now_s) ?? return ""
+    let short_title = if ev.title.len() <= 44 {
+        ev.title.clone()
+    } else {
+        let cut = ev.title[0..utf8_floor(ev.title, 44)].clone()
+        "${cut}…"
+    }
+    let ev_tz = if ev.has_tz_offset { ev.tz_offset_s } else { tz_offset_s }
+    "${short_title} · ${sched_fmt_clock(ev.start_s, ev_tz)}"
+}
+
+/// Plan up to MEETING_NOTIFY_MAX actionable meeting banners: a scheduled future one at
+/// start_s - 60, or an immediate one (fire_in_s == 0) inside [start_s - 60, start_s) that has
+/// not already been queued this refresh window.
+pub fn ScheduleState.plan_meeting_notices(sc: ScheduleState, now_s: i64, tz_offset_s: i64) -> Vec<MeetingNotice> {
+    if !(sc.status is ScheduleStatus.Ready) { return [] }
+    let keys = sc.scheduled_notice_keys.clone()
+    let out: Vec<MeetingNotice> = []
+    for ev in sc.events {
+        if out.len() >= MEETING_NOTIFY_MAX { break () }
+        if ev.all_day { continue }
+        if (ev.video_provider is VideoProvider.None) || ev.video_url.len() == 0 { continue }
+        if !open_url_allowed(ev.video_url) { continue }
+        if ev.start_s <= now_s { continue }
+        if ev.start_s > now_s + MEETING_NOTIFY_HORIZON_S { continue }
+        let key = "${ev.start_s}-${sched_fnv1a_hex(ev.video_url)}"
+        let fire_at_s = ev.start_s - MEETING_NOTIFY_LEAD_S
+        let ev_tz = if ev.has_tz_offset { ev.tz_offset_s } else { tz_offset_s }
+        let body = "${video_provider_join_label(ev.video_provider)} · Starts at ${sched_fmt_clock(ev.start_s, ev_tz)}"
+        if fire_at_s <= now_s {
+            let seen = for ki in 0..keys.len() { if keys[ki] == key { break true } } else { false }
+            if seen { continue }
+            out.push(MeetingNotice { key, fire_in_s: 0, title: ev.title.clone(), body, url: ev.video_url.clone() })
+        } else {
+            out.push(MeetingNotice { key, fire_in_s: fire_at_s - now_s, title: ev.title.clone(), body, url: ev.video_url.clone() })
+        }
+    }
+    out
+}
+
+/// Encode notices as newline-delimited key-fire-title-body-url TSV.
+priv fn encode_meeting_notices_tsv(notices: Vec<MeetingNotice>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for n in notices {
+        buf.push_str(sched_sanitize_field(n.key))
+        buf.push_byte('\t')
+        buf.push_str("${n.fire_in_s}")
+        buf.push_byte('\t')
+        buf.push_str(sched_sanitize_field(n.title))
+        buf.push_byte('\t')
+        buf.push_str(sched_sanitize_field(n.body))
+        buf.push_byte('\t')
+        buf.push_str(sched_sanitize_field(n.url))
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Whether a loaded schedule has gone 15 minutes without a fetch or a refresh request. The tick
+/// loop uses this to re-read Calendar while the panel stays hidden, so meetings entering the
+/// 24-hour notification horizon, and banners left stale by system sleep, are planned again.
+pub fn ScheduleState.wants_background_refresh(sc: ScheduleState, now_s: i64) -> bool {
+    sc.status is ScheduleStatus.Ready
+        && now_s >= sc.fetched_s + SCHED_BACKGROUND_REFRESH_S
+        && now_s >= sc.refresh_asked_s + SCHED_BACKGROUND_REFRESH_S
+}
+
+/// Insert an event keeping `events` ordered by start, after any event starting the same second.
+pub fn ScheduleState.insert_event(mut sc: ScheduleState, move ev: ScheduleEvent) {
+    let at = for i: u64 in 0..sc.events.len() {
+        if sc.events[i].start_s > ev.start_s { break i }
+    } else {
+        sc.events.len()
+    }
+    let _ = (try sc.events.insert(at, move ev)).ok()
+}
+
+pub fn ScheduleState.next_horizon_days(sc: ScheduleState) -> Option<u64> {
+    if sc.extending || sc.horizon_days >= SCHED_MAX_DAYS { return Option<u64>.None }
+    let next: u64 = if sc.horizon_days < 180 {
+        180
+    } else if sc.horizon_days < 365 {
+        365
+    } else if sc.horizon_days < 730 {
+        730
+    } else {
+        SCHED_MAX_DAYS
+    }
+    Option<u64>.Some(next)
+}
+
+pub fn ScheduleState.should_extend(sc: ScheduleState, scroll_y: f32, max_scroll: f32, selected: u64) -> bool {
+    if !(sc.status is ScheduleStatus.Ready) || sc.extending || sc.horizon_days >= SCHED_MAX_DAYS {
+        return false
+    }
+    if sc.rows.len() == 0 { return true }
+    if max_scroll > 0.0 && scroll_y + 180.0 >= max_scroll { return true }
+    selected + 5 >= sc.rows.len()
+}
+
+priv fn sched_day_header(day_z: i64, today_z: i64) -> str {
+    if day_z == today_z {
+        "Today"
+    } else if day_z == today_z + 1 {
+        "Tomorrow"
+    } else {
+        let (y, m, d) = civil_from_days(day_z)
+        let (ty, _, _) = civil_from_days(today_z)
+        let wd = weekday_name(day_z)
+        let mn = month_name(m)
+        if y != ty { "$wd, $mn $d, $y" } else { "$wd, $mn $d" }
+    }
+}
+
+/// An EventKit calendar color column: exactly six hex digits `rrggbb` in either case as sRGB
+/// bytes, or None when the column is empty or malformed.
+@budget(max_heap_allocs: 0)
+priv fn sched_parse_cal_hex(s: str) -> Option<(u8, u8, u8)> {
+    if s.len() != 6 { return .None }
+    let v: u64 = 0
+    for i: u64 in 0..6 {
+        let n = hex_nibble(s.byte(i)) ?? return .None
+        v = (v << 4) | n.to_u64()
+    }
+    .Some((((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()))
+}
+
+priv fn sched_parse_tz_col(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let off = std.num.parse_i64(s) ?? return .None
+    if off < -64800 || off > 64800 { .None } else { .Some(off) }
+}
+
+/// Parse TSV emitted by `schedule_read` into `ScheduleState`. Column 12 is the optional `rrggbb`
+/// calendar color; optional columns 13 and 14 carry per-event local UTC offsets (`start_tz_s`, `end_tz_s`).
+pub fn ScheduleState.parse_tsv(mut sc: ScheduleState, raw: str, now_s: i64) {
+    let evs: Vec<ScheduleEvent> = []
+    let st = ScheduleStatus.Ready
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 { continue }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() >= 2 && cols[0] == "STATUS" {
+            if cols[1] == "prompt" { st = ScheduleStatus.NeedsPermission }
+            else if cols[1] == "denied" { st = ScheduleStatus.Denied }
+            else if cols[1] == "unavailable" { st = ScheduleStatus.Unavailable }
+            else { st = ScheduleStatus.Ready }
+        } else if cols.len() >= 12 && cols[0] == "EV" {
+            let start_s = std.num.parse_i64(cols[1]) ?? 0
+            let end_s = std.num.parse_i64(cols[2]) ?? start_s
+            let all_day = cols[3] == "1"
+            let hex = if cols.len() >= 13 { sched_parse_cal_hex(cols[12]) } else { Option<(u8, u8, u8)>.None }
+            let (cr, cg, cb, has_col) = match hex {
+                .Some((r, g, b)) => (r, g, b, true),
+                .None => (0u8, 0u8, 0u8, false),
+            }
+            let s_tz_opt = if cols.len() >= 14 { sched_parse_tz_col(cols[13]) } else { Option<i64>.None }
+            let (has_tz, ev_stz, ev_etz): (bool, i64, i64) = match s_tz_opt {
+                .Some(stz) => {
+                    let etz = if cols.len() >= 15 { sched_parse_tz_col(cols[14]) ?? stz } else { stz }
+                    (true, stz, etz)
+                }
+                .None => (false, 0, 0),
+            }
+            let (vp, vu) = extract_video_link(cols[10], cols[9], cols[11])
+            evs.push(ScheduleEvent {
+                start_s, end_s, all_day,
+                has_tz_offset: has_tz, tz_offset_s: ev_stz, end_tz_offset_s: ev_etz,
+                cal_r: cr, cal_g: cg, cal_b: cb, has_cal_color: has_col,
+                cal_name: cols[7].clone(), title: cols[8].clone(),
+                location: cols[9].clone(), url: cols[10].clone(), notes: cols[11].clone(),
+                video_provider: vp, video_url: vu,
+            })
+        }
+    }
+    sc.status = st
+    sc.events = evs
+    sc.fetched_s = now_s
+}
+
+/// The live or imminent timed event (happening now or starting within 30 minutes) for the Root
+/// upcoming-meeting strip, or None when Calendar is disconnected or nothing is coming up soon.
+pub fn ScheduleState.soon_event(sc: ScheduleState, now_s: i64) -> Option<ScheduleEvent> {
+    if !(sc.status is ScheduleStatus.Ready) {
+        Option<ScheduleEvent>.None
+    } else {
+        let best = Option<ScheduleEvent>.None
+        for ev in sc.events {
+            if ev.all_day { continue }
+            let ongoing = now_s >= ev.start_s && now_s < ev.end_s
+            let upcoming = ev.start_s > now_s && ev.start_s <= now_s + 1800
+            if ongoing || upcoming {
+                best = Option<ScheduleEvent>.Some(ev.clone())
+                break ()
+            }
+        }
+        if best is .Some {
+            best
+        } else {
+            for ev in sc.events {
+                if ev.is_birthday && ev.all_day && now_s >= ev.start_s && now_s < ev.end_s {
+                    return Option<ScheduleEvent>.Some(ev.clone())
+                }
+            }
+            Option<ScheduleEvent>.None
+        }
+    }
+}
+
+/// Compact live subtitle for the Schedule row in Root (empty until Calendar has loaded).
+pub fn ScheduleState.root_preview(sc: ScheduleState, now_s: i64, tz_offset_s: i64) -> str {
+    if !(sc.status is ScheduleStatus.Ready) {
+        ""
+    } else {
+        let today_z = sched_local_day(now_s, tz_offset_s)
+        let found = Option<ScheduleEvent>.None
+        for ev in sc.events {
+            if !ev.all_day && ev.end_s <= now_s { continue }
+            if ev.all_day && sched_local_day(ev.end_s - 1, ev.end_tz(tz_offset_s)) < today_z { continue }
+            found = Option<ScheduleEvent>.Some(ev.clone())
+            break ()
+        }
+        match found {
+            .None => "No upcoming events"
+            .Some(ev) => {
+                let ev_tz = ev.start_tz(tz_offset_s)
+                let rel = schedule_relative_badge(ev, now_s)
+                if ev.all_day {
+                    let dh = sched_day_header(sched_local_day(ev.start_s, ev_tz), today_z)
+                    "$dh · ${ev.title}"
+                } else if rel.len() > 0 {
+                    let clk = sched_fmt_clock(ev.start_s, ev_tz)
+                    "${ev.title} · $rel ($clk)"
+                } else {
+                    let dh = sched_day_header(sched_local_day(ev.start_s, ev_tz), today_z)
+                    let clk = sched_fmt_clock(ev.start_s, ev_tz)
+                    "$dh $clk · ${ev.title}"
+                }
+            }
+        }
+    }
+}
+
+/// Build the filtered event rows and a day section wherever the day changes.
+pub fn ScheduleState.rebuild_rows(mut sc: ScheduleState, query: str, now_s: i64, tz_offset_s: i64) {
+    let terms = split_query_terms(query)
+    let today_z = sched_local_day(now_s, tz_offset_s)
+    let out: Vec<ScheduleRow> = []
+    let days: Vec<ListSection> = []
+    let last_day: i64 = -999999
+    for i: u64 in 0..sc.events.len() {
+        let ev = sc.events[i]
+        if !ev.all_day && ev.end_s < now_s - 600 { continue }
+        let ok = if terms.len() == 0 {
+            true
+        } else {
+            let hay = std.text.lower("${ev.title} ${ev.cal_name} ${ev.location}")
+            for t in terms {
+                if find_sub_from(hay, t, 0) is .None { break false }
+            } else {
+                true
+            }
+        }
+        if ok {
+            let dz = sched_local_day(ev.start_s, ev.start_tz(tz_offset_s))
+            if dz != last_day {
+                last_day = dz
+                days.push(ListSection { start_row: out.len(), title: sched_day_header(dz, today_z) })
+            }
+            out.push(ScheduleRow { event_idx: i })
+        }
+    }
+    sc.rows = out
+    sc.days = days
+}
+
+/// Synthetic 2-day developer schedule for --demo and --headless-render proofs (zero personal data),
+/// each calendar in one of Calendar.app's stock colors.
+pub fn ScheduleState.demo(now_s: i64, tz_offset_s: i64) -> ScheduleState {
+    let sc = ScheduleState { status: ScheduleStatus.Ready, events: [], rows: [], fetched_s: now_s }
+    let today_z = sched_local_day(now_s, tz_offset_s)
+    let day0 = today_z * 86400 - tz_offset_s
+    sc.events = [
+        ScheduleEvent {
+            start_s: now_s + 900, end_s: now_s + 2700, all_day: false,
+            cal_r: 27, cal_g: 173, cal_b: 248, has_cal_color: true, cal_name: "Engineering",
+            title: "Switchblade Ranking & Motion Review", location: "https://meet.google.com/abc-defg-hij",
+            url: "", notes: "", video_provider: VideoProvider.GoogleMeet, video_url: "https://meet.google.com/abc-defg-hij",
+        },
+        ScheduleEvent {
+            start_s: now_s + 5400, end_s: now_s + 7200, all_day: false,
+            cal_r: 204, cal_g: 115, cal_b: 225, has_cal_color: true, cal_name: "Design",
+            title: "Liquid Glass Preset Critique", location: "https://zoom.us/j/987654321",
+            url: "", notes: "", video_provider: VideoProvider.Zoom, video_url: "https://zoom.us/j/987654321",
+        },
+        ScheduleEvent {
+            start_s: day0 + 86400, end_s: day0 + 172800, all_day: true,
+            cal_r: 255, cal_g: 149, cal_b: 0, has_cal_color: true, cal_name: "Milestones",
+            title: "Ship Beta Release Cut", location: "", url: "", notes: "",
+            video_provider: VideoProvider.None, video_url: "",
+        },
+        ScheduleEvent {
+            start_s: day0 + 86400 + 36000, end_s: day0 + 86400 + 39600, all_day: false,
+            cal_r: 27, cal_g: 173, cal_b: 248, has_cal_color: true, cal_name: "Engineering",
+            title: "Blood Compiler Sync", location: "Studio Conference", url: "", notes: "",
+            video_provider: VideoProvider.None, video_url: "",
+        },
+        ScheduleEvent {
+            start_s: day0 + 86400 + 66600, end_s: day0 + 86400 + 72000, all_day: false,
+            cal_r: 99, cal_g: 218, cal_b: 56, has_cal_color: true, cal_name: "Family",
+            title: "Dinner at Home", location: "", url: "", notes: "",
+            video_provider: VideoProvider.None, video_url: "",
+        },
+    ]
+    sc.events.sort_by(|a: ScheduleEvent, b: ScheduleEvent| -> std.Ordering { std.Ord.cmp(a.start_s, b.start_s) })
+    ScheduleState.rebuild_rows(mut sc, "", now_s, tz_offset_s)
+    sc
+}
+
+/// Idempotently merge today's and upcoming contact birthdays into Schedule as synthetic all-day events.
+pub fn ScheduleState.apply_birthdays(mut sc: ScheduleState, contacts: Vec<ContactEntry>, now_s: i64, tz_offset_s: i64) {
+    if !(sc.status is ScheduleStatus.Ready) { return () }
+    sc.events.retain(|ev: ScheduleEvent| -> bool { !ev.is_birthday })
+    let today_z = sched_local_day(now_s, tz_offset_s)
+    let (ty, _, _) = civil_from_days(today_z)
+    let horizon: i64 = if sc.horizon_days > 0 { sc.horizon_days.to_i64() } else { SCHED_INITIAL_DAYS.to_i64() }
+    for c in contacts {
+        if !c.birthday.has_date() { continue }
+        let name = contact_display_name(c)
+        let name_low = std.text.lower(name)
+        for y: i64 in ty..(ty + 5) {
+            let m = c.birthday.month
+            let d: u64 = if m == 2 && c.birthday.day == 29 && !dt_is_leap_year(y) { 28 } else { c.birthday.day }
+            let dz = days_from_civil(y, m, d)
+            if dz < today_z { continue }
+            if dz > today_z + horizon { break () }
+            let dup = for ev in sc.events {
+                if !ev.is_birthday && ev.all_day && sched_local_day(ev.start_s, ev.start_tz(tz_offset_s)) == dz && std.text.lower(ev.title).contains(name_low) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup { continue }
+            let age = c.birthday.year
+            let title = if age > 0 && y > age { "${name}'s Birthday (${y - age})" } else { "${name}'s Birthday" }
+            sc.events.push(ScheduleEvent {
+                start_s: dz * DT_DAY_S - tz_offset_s,
+                end_s: (dz + 1) * DT_DAY_S - tz_offset_s,
+                all_day: true,
+                has_tz_offset: true,
+                tz_offset_s,
+                end_tz_offset_s: tz_offset_s,
+                has_cal_color: false,
+                cal_name: "Birthdays",
+                title,
+                location: "", url: "", notes: "",
+                video_provider: VideoProvider.None, video_url: "",
+                is_birthday: true,
+            })
+        }
+    }
+    sc.events.sort_by(|a: ScheduleEvent, b: ScheduleEvent| -> std.Ordering {
+        if a.start_s < b.start_s { return std.Ordering.Less }
+        if a.start_s > b.start_s { return std.Ordering.Greater }
+        let ak: u8 = if a.all_day { 0 } else { 1 }
+        let bk: u8 = if b.all_day { 0 } else { 1 }
+        if ak < bk { return std.Ordering.Less }
+        if ak > bk { return std.Ordering.Greater }
+        a.title.cmp(b.title)
+    })
+}

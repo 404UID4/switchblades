@@ -1,0 +1,551 @@
+/// Live OpenCode (:4096) session switcher & Quick-Steer domain: TSV wire parsing (`S\t...` batch +
+/// `L\t...` live status), priority sorting (`Permission > Busy > Idle`, then `updated_ms`), synthetic
+/// `--demo` fixtures, Root `oc` / `session` / `steer` triggers + fuzzy matching, and Root widgets.
+namespace switchblade
+
+/// Typed OpenCode session activity state ordered by urgency (`Idle < Busy < Permission`).
+@derive(Eq, Ord, Copy)
+pub enum OcStatus {
+    Idle,
+    Busy,
+    Permission,
+}
+
+/// Compatibility bridges while `DisplayRow.oc_status` (`u8`) and `app_root_actions` cross parallel PRs.
+priv const OC_STATUS_IDLE: OcStatus = OcStatus.Idle
+priv const OC_STATUS_BUSY: u8 = 1
+priv const OC_STATUS_PERMISSION: u8 = 2
+
+/// Raw byte code (`0` Idle, `1` Busy, `2` Permission) for `DisplayRow.oc_status`.
+@budget(max_heap_allocs: 0)
+pub fn OcStatus.code(s: OcStatus) -> u8 {
+    match s {
+        OcStatus.Idle => 0
+        OcStatus.Busy => OC_STATUS_BUSY
+        OcStatus.Permission => OC_STATUS_PERMISSION
+    }
+}
+
+/// Decode `DisplayRow.oc_status` back into `OcStatus`.
+@budget(max_heap_allocs: 0)
+pub fn OcStatus.from_code(raw: u8) -> OcStatus {
+    if raw == OC_STATUS_PERMISSION { OcStatus.Permission }
+    else if raw == OC_STATUS_BUSY { OcStatus.Busy }
+    else { OcStatus.Idle }
+}
+
+/// SF Symbol for a session row or steering chip (`exclamationmark.circle.fill` when awaiting
+/// permission, else `terminal.fill`).
+@budget(max_heap_allocs: 0)
+pub fn OcStatus.symbol(s: OcStatus) -> str {
+    match s {
+        OcStatus.Permission => "exclamationmark.circle.fill"
+        OcStatus.Busy | OcStatus.Idle => "terminal.fill"
+    }
+}
+
+@derive(Eq)
+pub struct OpenCodeSession {
+    pub id: str = ""
+    pub title: str = ""
+    pub dir_name: str = ""
+    pub updated_ms: i64 = 0
+    pub status: OcStatus = OcStatus.Idle
+    pub perm_id: str = ""
+    pub perm_action: str = ""
+}
+
+/// Strict safe charset check for OpenCode permission request IDs (`per[A-Za-z0-9_-]+`, 4..127 B).
+priv fn oc_perm_id_is_valid(id: str) -> bool {
+    if id.len() < 4 || id.len() >= 128 || !std.text.starts_with(id, "per") { return false }
+    for i in 3..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// True when `(sid, raw_title)` is an un-graduated ephemeral Switchblade Quick-Ask slot.
+/// Once graduated to Rune, the session carries a real title (`!= "Switchblade Chat"`) and stays visible.
+priv fn oc_is_ephemeral_quick_session(sid: str, raw_title: str) -> bool {
+    std.text.starts_with(sid, "ses_switchblade_quick_") && (raw_title.len() == 0 || raw_title == "Switchblade Chat")
+}
+
+/// Parse a wire status code or word (`0`/`idle`, `1`/`busy`/`working`, `2`/`permission`).
+priv fn oc_status_from_wire(raw: str) -> Option<OcStatus> {
+    match std.text.lower(std.text.trim(raw)) {
+        "0" | "idle" => .Some(OcStatus.Idle)
+        "1" | "busy" | "working" | "running" | "retry" => .Some(OcStatus.Busy)
+        "2" | "permission" => .Some(OcStatus.Permission)
+        _ => .None
+    }
+}
+
+/// Parse `S\t<sid>\t<title>\t<dir_basename>\t<updated_ms>\t<status>[\t<perm_id>[\t<perm_action>]]`.
+priv fn oc_parse_session_tsv(line: str) -> Option<OpenCodeSession> {
+    let clean = strip_cr(line)
+    let cols: Vec<str> = std.text.split(clean, "\t")
+    if cols.len() < 6 || cols[0] != "S" { return .None }
+    let sid = std.text.trim(cols[1])
+    let raw_title = std.text.trim(cols[2])
+    if sid.len() == 0 || oc_is_ephemeral_quick_session(sid, raw_title) { return .None }
+    let dir_name = std.text.trim(cols[3])
+    let title = if raw_title.len() > 0 {
+        raw_title
+    } else if dir_name.len() > 0 {
+        dir_name.clone()
+    } else {
+        "Untitled session"
+    }
+    let updated_ms = std.num.parse_i64(std.text.trim(cols[4])) ?? 0
+    let raw_pid = if cols.len() >= 7 { std.text.trim(cols[6]) } else { "" }
+    let perm_id = if oc_perm_id_is_valid(raw_pid) { raw_pid.clone() } else { "" }
+    let perm_action = if cols.len() >= 8 && perm_id.len() > 0 { std.text.trim(cols[7]) } else { "" }
+    let status = if perm_id.len() > 0 { OcStatus.Permission } else { oc_status_from_wire(cols[5]) ?? OcStatus.Idle }
+    .Some(OpenCodeSession { id: sid, title, dir_name, updated_ms, status, perm_id, perm_action })
+}
+
+@derive(Eq)
+pub struct OcLiveStatus {
+    pub id: str = ""
+    pub status: OcStatus = OcStatus.Idle
+    pub perm_id: str = ""
+    pub perm_action: str = ""
+}
+
+/// Parse `L\t<sid>\t<state>[\t<perm_id>[\t<action>]]` (`busy` / `idle` / `permission`) from SSE events.
+priv fn oc_parse_live_status_tsv(line: str) -> Option<OcLiveStatus> {
+    let clean = strip_cr(line)
+    let cols: Vec<str> = std.text.split(clean, "\t")
+    if cols.len() < 3 || cols[0] != "L" { return .None }
+    let sid = std.text.trim(cols[1])
+    if sid.len() == 0 { return .None }
+    let status = oc_status_from_wire(cols[2]) ?? return .None
+    let raw_pid = if status is OcStatus.Permission && cols.len() >= 4 { std.text.trim(cols[3]) } else { "" }
+    let perm_id = if oc_perm_id_is_valid(raw_pid) { raw_pid.clone() } else { "" }
+    let perm_action = if status is OcStatus.Permission && cols.len() >= 5 { std.text.trim(cols[4]) } else { "" }
+    .Some(OcLiveStatus { id: sid, status, perm_id, perm_action })
+}
+
+priv fn oc_cmp_session(a: OpenCodeSession, b: OpenCodeSession) -> Ordering {
+    if a.status != b.status { std.Ord.cmp(b.status, a.status) }
+    else if a.updated_ms != b.updated_ms { std.Ord.cmp(b.updated_ms, a.updated_ms) }
+    else { std.Ord.cmp(a.id, b.id) }
+}
+
+/// Sort sessions with `Permission` > `Busy` > `Idle`, then `updated_ms` descending.
+priv fn oc_sessions_sort(mut sessions: Vec<OpenCodeSession>) {
+    sessions.sort_by(|a: OpenCodeSession, b: OpenCodeSession| -> Ordering { oc_cmp_session(a, b) })
+}
+
+priv fn oc_find_saved(items: Vec<OpenCodeSession>, target: str) -> Option<OpenCodeSession> {
+    for s in items {
+        if s.id == target { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Update `sid`'s status in `sessions` if present and re-sort; returns true when mutated.
+priv fn oc_sessions_set_status(mut sessions: Vec<OpenCodeSession>, sid: str, status: OcStatus) -> bool {
+    let changed = false
+    for i in 0..sessions.len() {
+        if sessions[i].id == sid {
+            if sessions[i].status != status {
+                sessions[i].status = status
+                changed = true
+            }
+            if !(status is OcStatus.Permission) && (sessions[i].perm_id.len() > 0 || sessions[i].perm_action.len() > 0) {
+                sessions[i].perm_id = ""
+                sessions[i].perm_action = ""
+                changed = true
+            }
+            break ()
+        }
+    }
+    if changed { oc_sessions_sort(mut sessions) }
+    changed
+}
+
+/// Look up the latest known status for `sid`.
+priv fn oc_sessions_status_for(sessions: Vec<OpenCodeSession>, sid: str) -> Option<OcStatus> {
+    for s in sessions {
+        if s.id == sid { return .Some(s.status) }
+    }
+    .None
+}
+
+/// Validated pending permission request ID (`per_...`) cached for `sid`, or `""` when unknown.
+priv fn oc_sessions_perm_id_for(sessions: Vec<OpenCodeSession>, sid: str) -> str {
+    for s in sessions {
+        if s.id == sid && oc_perm_id_is_valid(s.perm_id) {
+            return s.perm_id.clone()
+        }
+    }
+    ""
+}
+
+/// Upsert a freshly graduated Quick-Ask session into `sessions` so it appears in the switcher immediately.
+priv fn oc_sessions_upsert_graduated(mut sessions: Vec<OpenCodeSession>, sid: str, title: str, dir_name: str, updated_ms: i64) -> bool {
+    if sid.len() == 0 || oc_is_ephemeral_quick_session(sid, title) { return false }
+    let changed = oc_upsert_session(mut sessions, OpenCodeSession {
+        id: sid.clone(),
+        title: title.clone(),
+        dir_name: dir_name.clone(),
+        updated_ms,
+        status: OcStatus.Idle,
+    })
+    if changed { oc_sessions_sort(mut sessions) }
+    changed
+}
+
+priv fn oc_upsert_session(mut sessions: Vec<OpenCodeSession>, item: OpenCodeSession) -> bool {
+    let found_idx: Option<u64> = .None
+    for i in 0..sessions.len() {
+        if sessions[i].id == item.id {
+            if sessions[i] == item { return false }
+            found_idx = .Some(i)
+            break ()
+        }
+    }
+    if found_idx is .Some(at) {
+        sessions[at] = item.clone()
+    } else {
+        sessions.push(item.clone())
+    }
+    true
+}
+
+/// Apply one wire payload (single record or multi-line `S\t-\t\nS\t...` snapshot batch).
+priv fn oc_sessions_apply_wire(mut sessions: Vec<OpenCodeSession>, raw: str) -> bool {
+    if raw.len() == 0 { return false }
+    let changed = false
+    let prev_perms: Vec<OpenCodeSession> = []
+    let prev_grad: Vec<OpenCodeSession> = []
+    let saw_reset = false
+    for raw_line in std.text.split(raw, "\n") {
+        let line = strip_cr(raw_line)
+        if line.len() == 0 { continue }
+        if std.text.starts_with(line, "S\t-\t") {
+            prev_perms.clear()
+            prev_grad.clear()
+            for i in 0..sessions.len() {
+                if sessions[i].status is OcStatus.Permission {
+                    prev_perms.push(sessions[i].clone())
+                }
+                if std.text.starts_with(sessions[i].id, "ses_switchblade_quick_")
+                    && !oc_is_ephemeral_quick_session(sessions[i].id, sessions[i].title) {
+                    prev_grad.push(sessions[i].clone())
+                }
+            }
+            sessions.clear()
+            saw_reset = true
+            changed = true
+        } else if oc_parse_session_tsv(line) is .Some(parsed) {
+            let next = parsed.clone()
+            if !(next.status is OcStatus.Idle) && next.perm_id.len() == 0 {
+                if oc_find_saved(prev_perms, next.id) is .Some(prev) {
+                    next.status = OcStatus.Permission
+                    next.perm_id = prev.perm_id.clone()
+                    next.perm_action = prev.perm_action.clone()
+                }
+            }
+            if oc_upsert_session(mut sessions, next) { changed = true }
+        } else if oc_parse_live_status_tsv(line) is .Some(live) {
+            for i in 0..sessions.len() {
+                if sessions[i].id == live.id {
+                    if sessions[i].status != live.status {
+                        sessions[i].status = live.status
+                        changed = true
+                    }
+                    if live.status is OcStatus.Permission {
+                        if live.perm_id.len() > 0 && sessions[i].perm_id != live.perm_id {
+                            sessions[i].perm_id = live.perm_id.clone()
+                            changed = true
+                        }
+                        if live.perm_action.len() > 0 && sessions[i].perm_action != live.perm_action {
+                            sessions[i].perm_action = live.perm_action.clone()
+                            changed = true
+                        }
+                    } else if sessions[i].perm_id.len() > 0 || sessions[i].perm_action.len() > 0 {
+                        sessions[i].perm_id = ""
+                        sessions[i].perm_action = ""
+                        changed = true
+                    }
+                    break ()
+                }
+            }
+        } else if std.text.starts_with(line, "S\t0\t") {
+            let dead_id = std.text.trim(line[4..line.len()])
+            if dead_id.len() > 0 {
+                let before = sessions.len()
+                sessions.retain(|s: OpenCodeSession| -> bool { s.id != dead_id })
+                if sessions.len() < before { changed = true }
+            }
+        }
+    }
+    if saw_reset {
+        for g in prev_grad {
+            if oc_find_saved(sessions, g.id) is .None {
+                sessions.push(g.clone())
+                changed = true
+            }
+        }
+    }
+    if changed { oc_sessions_sort(mut sessions) }
+    changed
+}
+
+/// Apply a batch of drained OpenCode wire events onto `sessions`.
+priv fn oc_sessions_apply_wire_batch(mut sessions: Vec<OpenCodeSession>, events: Vec<str>) -> bool {
+    let changed = false
+    for ev in events {
+        if oc_sessions_apply_wire(mut sessions, ev) { changed = true }
+    }
+    changed
+}
+
+/// Clean synthetic demo sessions (zero private data) for `--demo`.
+priv fn oc_demo_sessions(now_s: i64) -> Vec<OpenCodeSession> {
+    let base_ms = if now_s > 300 { now_s * 1000 } else { 1_764_590_400_000 }
+    [
+        OpenCodeSession {
+            id: "ses_demo_shader_pass",
+            title: "Refactor Metal shader pass",
+            dir_name: "switchblade",
+            updated_ms: base_ms - 45_000,
+            status: OcStatus.Permission,
+            perm_id: "per_demo_shader_pass",
+            perm_action: "bash",
+        },
+        OpenCodeSession {
+            id: "ses_demo_onboarding_focus",
+            title: "Fix SwiftUI onboarding focus",
+            dir_name: "switchblade",
+            updated_ms: base_ms - 120_000,
+            status: OcStatus.Busy,
+        },
+        OpenCodeSession {
+            id: "ses_demo_root_bench",
+            title: "Bench Root search p50",
+            dir_name: "switchblade",
+            updated_ms: base_ms - 240_000,
+            status: OcStatus.Idle,
+        },
+    ]
+}
+
+/// Match Root OpenCode session keywords (`oc`, `session`, `sessions`, `opencode`, `steer`),
+/// returning the optional filter text after the keyword.
+priv fn oc_parse_root_trigger(query: str) -> Option<str> {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() == 0 { return .None }
+    let low = std.text.lower(trimmed)
+    for kw in ["sessions", "session", "opencode", "steer", "oc"] {
+        if low == kw {
+            return .Some("")
+        }
+        let pfx = "$kw "
+        if std.text.starts_with(low, pfx) {
+            return .Some(std.text.trim(trimmed[pfx.len()..trimmed.len()]))
+        }
+    }
+    .None
+}
+
+/// Subtitle for a Root session row: `<repo> · Working` / `<repo> · Needs Permission` / `<repo> · 4m ago`.
+priv fn oc_session_subtitle(s: OpenCodeSession, now_s: i64) -> str {
+    let state_lbl = match s.status {
+        OcStatus.Permission => "Needs Permission"
+        OcStatus.Busy => "Working"
+        OcStatus.Idle => if s.updated_ms > 0 { clip_relative_time(s.updated_ms / 1000, now_s) } else { "Idle" }
+    }
+    if s.dir_name.len() > 0 { "${s.dir_name} · $state_lbl" } else { state_lbl }
+}
+
+priv fn row_from_oc_session(s: OpenCodeSession, now_s: i64, rc: RankReceipt) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.OpenCodeSession,
+        title: s.title.clone(),
+        subtitle: oc_session_subtitle(s, now_s),
+        kind_label: "OpenCode",
+        copy_text: s.id.clone(),
+        uri_key: "oc:${s.id}",
+        hl_mask64: rc.hl_mask64,
+        rank_key: rc.rank_key,
+        receipt: rc.clone(),
+        sf_symbol: s.status.symbol(),
+        oc_status: s.status.code(),
+        oc_dir: s.dir_name.clone(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oc_status_word(status: OcStatus) -> str {
+    match status {
+        OcStatus.Permission => "permission approval waiting"
+        OcStatus.Busy => "working busy running"
+        OcStatus.Idle => "idle"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oc_status_bonus(status: OcStatus, perm_cb: i64, busy_cb: i64) -> i64 {
+    match status {
+        OcStatus.Permission => perm_cb
+        OcStatus.Busy => busy_cb
+        OcStatus.Idle => 0
+    }
+}
+
+priv fn oc_score_session(s: OpenCodeSession, terms: Vec<str>, allow_status_kw: bool) -> MatchReceipt {
+    let t_low = std.text.lower(s.title)
+    let t_ws = compute_word_starts(s.title)
+    let d_low = std.text.lower(s.dir_name)
+    let d_ws = compute_word_starts(s.dir_name)
+    let st_kw = if allow_status_kw { oc_status_word(s.status) } else { "" }
+    let st_ws = if allow_status_kw { compute_word_starts(st_kw) } else { 0 }
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let best_cls = MatchClass.None
+    for t in terms {
+        let mt = match_sw_full(s.title, t_low, t_ws, t, false)
+        let best_cb = mt.lexical_cb
+        let best_hl = mt.hl_mask64
+        let cls = mt.class
+        if s.dir_name.len() > 0 {
+            let md = match_sw_full(s.dir_name, d_low, d_ws, t, false)
+            let scaled = (md.lexical_cb * 85) / 100
+            if scaled > best_cb {
+                best_cb = scaled
+                best_hl = 0
+                cls = md.class
+            }
+        }
+        if allow_status_kw && best_cb <= 0 {
+            let ms = match_contiguous(st_kw, st_kw, st_ws, t)
+            if ms.lexical_cb > 0 {
+                best_cb = (ms.lexical_cb * 75) / 100
+                best_hl = 0
+                cls = ms.class
+            }
+        }
+        if best_cb <= 0 { return MatchReceipt {} }
+        tot = tot + best_cb
+        hl = hl | best_hl
+        best_cls = cls
+    }
+    MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl }
+}
+
+/// Surface OpenCode sessions in Root on `oc`/`session`/`steer` triggers or title/repo fuzzy matches.
+priv fn rank_root_oc_sessions(
+    mut pinned_inline: Vec<DisplayRow>,
+    mut ranked: Vec<DisplayRow>,
+    sessions: Vec<OpenCodeSession>,
+    usage: UsageStore,
+    query: str,
+    q_low: str,
+    terms: Vec<str>,
+    min_lex: i64,
+    ctx: RootQueryContext,
+) -> u64 {
+    if sessions.len() == 0 { return 0 }
+    let ordered = sessions.clone()
+    oc_sessions_sort(mut ordered)
+
+    if oc_parse_root_trigger(query) is .Some(sub) {
+        let hits: u64 = 0
+        if sub.len() == 0 {
+            let n = std.num.min(ordered.len(), ctx.limit)
+            for i in 0..n {
+                let s = ordered[i]
+                let st_bonus = oc_status_bonus(s.status, 2000, 1000)
+                let post = 24000 + st_bonus - i.to_i64()
+                let rk = pack_rank_key(6, post, 5000, st_bonus, 60000 - i)
+                let rc = RankReceipt { rank_key: rk, stratum: 6, prior_cb: 24000, health_cb: st_bonus, lexical_cb: 5000 }
+                pinned_inline.push(row_from_oc_session(s, ctx.now_s, rc))
+                hits = hits + 1
+            }
+            return hits
+        }
+        let sub_terms = split_query_terms(std.text.lower(sub))
+        if sub_terms.len() == 0 { return 0 }
+        let matched: Vec<DisplayRow> = Vec.with_capacity(ctx.limit)
+        for i in 0..ordered.len() {
+            let s = ordered[i]
+            let mr = oc_score_session(s, sub_terms, true)
+            if mr.lexical_cb > 0 {
+                let st_bonus = oc_status_bonus(s.status, 4000, 2000)
+                let post = 20000 + st_bonus + mr.lexical_cb
+                let rk = pack_rank_key(6, post, mr.lexical_cb, st_bonus, 60000 - i)
+                let rc = RankReceipt { rank_key: rk, stratum: 6, prior_cb: 20000, health_cb: st_bonus, lexical_cb: mr.lexical_cb, hl_mask64: mr.hl_mask64, class: mr.class }
+                if res_would_enter(matched, rk, ctx.limit) {
+                    res_insert_ranked(mut matched, row_from_oc_session(s, ctx.now_s, rc), ctx.limit)
+                }
+                hits = hits + 1
+            }
+        }
+        for r in matched { pinned_inline.push(r.clone()) }
+        return hits
+    }
+
+    let hits: u64 = 0
+    for i in 0..ordered.len() {
+        let s = ordered[i]
+        let mr = oc_score_session(s, terms, false)
+        if mr.lexical_cb >= min_lex {
+            let uk = "oc:${s.id}"
+            let frec = UsageStore.frecency_cb(usage, uk, ctx.now_s)
+            let (aff, latched) = UsageStore.affinity_cb_and_latch(usage, uk, q_low, ctx.now_s)
+            let st_boost = oc_status_bonus(s.status, 650, 350)
+            let stratum: u64 = if latched { 4 } else { 3 }
+            let post = 1080 + st_boost + frec + mr.lexical_cb + aff
+            let tie = 45000 - std.num.min(i, 45000)
+            let rk = pack_rank_key(stratum, post, mr.lexical_cb, st_boost, tie)
+            let rc = RankReceipt { rank_key: rk, stratum, prior_cb: 1080, health_cb: st_boost, frecency_cb: frec, lexical_cb: mr.lexical_cb, affinity_cb: aff, hl_mask64: mr.hl_mask64, class: mr.class }
+            if res_would_enter(ranked, rk, ctx.limit) {
+                res_insert_ranked(mut ranked, row_from_oc_session(s, ctx.now_s, rc), ctx.limit)
+            }
+            hits = hits + 1
+        }
+    }
+    hits
+}
+
+/// Highest-priority active (`Permission` or `Busy`) session, if any.
+priv fn oc_primary_active_session(sessions: Vec<OpenCodeSession>) -> Option<OpenCodeSession> {
+    let best: Option<OpenCodeSession> = .None
+    for s in sessions {
+        if !(s.status is OcStatus.Idle) {
+            if best is .Some(cur) {
+                if oc_cmp_session(s, cur) is Ordering.Less {
+                    best = .Some(s.clone())
+                }
+            } else {
+                best = .Some(s.clone())
+            }
+        }
+    }
+    best
+}
+
+/// Live OpenCode Root widget summary `(badge, title, trail, icon_ink)` when any session is
+/// waiting on permission (`"Needs approval"`) or working (`"Working"` / `"2 working"`).
+priv fn oc_widget_summary(sessions: Vec<OpenCodeSession>) -> Option<(str, str, str, Ink)> {
+    let perm_n: u64 = 0
+    let busy_n: u64 = 0
+    for s in sessions {
+        match s.status {
+            OcStatus.Permission => perm_n = perm_n + 1
+            OcStatus.Busy => busy_n = busy_n + 1
+            OcStatus.Idle => ()
+        }
+    }
+    let top = oc_primary_active_session(sessions) ?? return .None
+    if perm_n > 0 {
+        .Some(("Needs approval", top.title.clone(), top.dir_name.clone(), Ink.Warn))
+    } else {
+        let badge = if busy_n <= 1 { "Working" } else { "$busy_n working" }
+        .Some((badge, top.title.clone(), top.dir_name.clone(), Ink.Ok))
+    }
+}

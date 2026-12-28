@@ -1,0 +1,145 @@
+/// Unit tests for live watcher selection preservation.
+namespace switchblade
+
+priv fn watch_test_row(key: str) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.App,
+        title: key.clone(),
+        subtitle: "",
+        kind_label: "Application",
+        copy_text: key.clone(),
+        uri_key: key.clone(),
+    }
+}
+
+test "watch_restore_root_selection: row 0 stays on row 0 so a newly installed top hit is ready for Enter" {
+    let rows: Vec<DisplayRow> = [watch_test_row("app:/Applications/Controller.app"), watch_test_row("app:/Applications/Console.app")]
+    let (sel, close_acts) = watch_restore_root_selection(rows, 0, "app:/Applications/Console.app", false)
+    assert sel == 0 && !close_acts
+}
+
+test "watch_restore_root_selection: non-zero selection tracks keep_uri across row shifts" {
+    let rows: Vec<DisplayRow> = [
+        watch_test_row("app:/Applications/Controller.app"),
+        watch_test_row("app:/Applications/Console.app"),
+        watch_test_row("app:/Applications/Contacts.app"),
+    ]
+    let (sel, close_acts) = watch_restore_root_selection(rows, 1, "app:/Applications/Contacts.app", false)
+    assert sel == 2 && !close_acts
+}
+
+test "watch_restore_root_selection: closes Actions popover when the selected item is deleted" {
+    let rows: Vec<DisplayRow> = [watch_test_row("app:/Applications/Console.app")]
+    let (sel, close_acts) = watch_restore_root_selection(rows, 0, "app:/Applications/Removed.app", true)
+    assert sel == 0 && close_acts
+}
+
+test "watch_restore_root_selection: keeps Actions popover open when keep_uri moves to a new slot" {
+    let rows: Vec<DisplayRow> = [watch_test_row("app:/Applications/Controller.app"), watch_test_row("app:/Applications/Console.app")]
+    let (sel, close_acts) = watch_restore_root_selection(rows, 0, "app:/Applications/Console.app", true)
+    assert sel == 1 && !close_acts
+}
+
+test "watch_restore_root_selection: empty rows clamp to 0 and close open Actions" {
+    let empty: Vec<DisplayRow> = []
+    let (sel, close_acts) = watch_restore_root_selection(empty, 3, "file:/tmp/a", true)
+    assert sel == 0 && close_acts
+}
+
+test "Running app dots track the catalog without moving the selection or re-announcing each frame" {
+    let st = test_launcher(ViewMode.Root, true)
+    st.catalog.cat = CatalogIndex.demo()
+    st.rows = [
+        row_from_app(st.catalog.cat.apps[2], 2, true, RankReceipt {}),
+        row_from_app(st.catalog.cat.apps[1], 1, false, RankReceipt {}),
+        DisplayRow { kind: DisplayRowKind.Extension, title: "Command", subtitle: "", kind_label: "", copy_text: "" },
+    ]
+    st.selected = 1
+    st.query = "s"
+    assert st.rows[1].title == "Safari" && st.rows[1].is_running_app()
+    assert app_running_announcement(mut st) == "Safari, running"
+    assert app_running_announcement(mut st) == ""
+    st.dirty = false
+    CatalogIndex.refresh_running(mut st.catalog.cat, "\tcom.apple.systempreferences\n")
+    app_sync_running_rows(mut st)
+    assert st.dirty && st.rows[0].is_running_app() && !st.rows[1].is_running_app()
+    assert st.query == "s" && st.selected == 1 && st.rows[1].title == "Safari"
+    assert app_running_announcement(mut st) == "Safari, no longer running"
+    st.dirty = false
+    app_sync_running_rows(mut st)
+    assert !st.dirty && app_running_announcement(mut st) == ""
+    CatalogIndex.refresh_running(mut st.catalog.cat, "\tcom.apple.Safari\n")
+    app_sync_running_rows(mut st)
+    assert st.dirty && !st.rows[0].is_running_app() && st.rows[1].is_running_app()
+    st.overlay.actions.open = true
+    assert app_running_announcement(mut st) == ""
+    st.overlay.actions.open = false
+    assert app_running_announcement(mut st) == "Safari, running"
+    st.selected = 2
+    assert !st.rows[2].is_running && app_running_announcement(mut st) == ""
+}
+
+
+test "a stale file index survives the summon frame and yields to the host before refresh" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        st.visible = false
+        st.idx = SearchIndex.from_entries(demo_file_entries())
+        assert !app_apply_file_changes(mut st, "F\t\n")
+        assert st.rt.idx_stale && !app_file_scan_due(st)
+        assert app_wait_ms_for(st, WaitActivity {}, 0, 0) == 60000
+
+        // Arm exactly the work a live hotkey schedules, with no window or real clipboard.
+        app_summon(mut st, mut vs, host, std.perf.now_ns())
+        st.panel.pending_summon_refresh = true
+        provide { std.tasks.PoolTasks } { app_step_frame(host, mut st, mut vs, 0, mut events, mut clip) }
+        assert !st.panel.pending_show && st.panel.pending_summon_refresh
+        assert st.rt.idx_stale && st.idx.len() == 6
+        assert app_next_wait_ms(st, vs) == 1
+        app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
+        assert !st.panel.pending_summon_refresh && st.rt.idx_stale && st.idx.len() == 6
+        assert !app_file_scan_due(st)
+        st.demo = false
+        st.headless = false
+        assert app_file_scan_due(st)
+        st.should_quit = true
+        assert !app_file_scan_due(st)
+    }
+}
+
+test "a full rescan replaces cached results without resetting the current file query" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let root = std.os.temp_dir(std.sys.temp_dir(), "switchblade-rescan") ?? ""
+        assert root.len() > 0
+        defer { let _ = (try std.os.remove_all(root)).is_ok() }
+        let path = "$root/kestrel-notes.md"
+        assert (try std.sys.write_text(path, "fixture")).is_ok()
+        st.rt.custom_root = root.clone()
+        st.rt.user_home = root.clone()
+        st.idx = SearchIndex.from_entries(demo_file_entries())
+        st.visible = true
+        st.scope = SearchScope.Files
+        app_set_query_plain(mut st, "kestrel")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 0
+        assert !app_apply_file_changes(mut st, "F\t\n")
+        provide { std.tasks.PoolTasks } { app_run_file_scan(host, mut st, mut vs, mut events, mut clip) }
+        assert !st.rt.idx_scanning && !st.rt.idx_stale
+        assert st.idx.len() == 1 && st.idx.paths.contains(path)
+        assert st.query == "kestrel" && st.rows.len() == 1 && st.rows[0].title == "kestrel-notes.md"
+        // Watcher changes collected during a scan apply to its replacement.
+        // A second overflow requests a follow-up even if the panel is now hidden.
+        assert app_apply_file_changes(mut st, "D\t$path\nF\t\n")
+        st.visible = false
+        assert st.idx.len() == 0 && st.rt.idx_stale && !app_file_scan_due(st)
+    }
+}

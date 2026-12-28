@@ -1,0 +1,403 @@
+/// Unit tests for `schema = 2` inline Root search (`mode = "inline"`), Root widget strip
+/// (`[[widgets]]` + `WidgetKind.Plugin`), and `HttpOwner.Plugin` `instance_id` isolation.
+namespace switchblade
+
+priv fn prt_make_items(prefix: str, count: u64) -> Vec<plugin.ListItem> {
+    let out: Vec<plugin.ListItem> = []
+    for i: u64 in 0..count {
+        out.push(plugin.ListItem {
+            id: "$prefix-$i",
+            title: "Item $prefix $i",
+            subtitle: "Sub $i",
+            icon: "number",
+            actions: [
+                plugin.Action { id: "delete", title: "Delete", destructive: true },
+                plugin.Action { id: "copy", title: "Copy", icon: "doc.on.doc" },
+            ],
+        })
+    }
+    out
+}
+
+priv fn prt_regular_row(title: str) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.App,
+        title: title.clone(),
+        subtitle: "/Applications",
+        kind_label: "Application",
+        copy_text: "/Applications/$title.app",
+        uri_key: "app:$title",
+    }
+}
+
+priv fn prt_fallback_row(query: str) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Command,
+        title: "Ask AI \"$query\"",
+        subtitle: "OpenCode",
+        kind_label: "Ask AI",
+        copy_text: query.clone(),
+        ask_prompt: query.clone(),
+    }
+}
+
+test "schema = 2 parses and validates mode = inline and [[widgets]] while schema = 1 ignores [[widgets]]" {
+    let ok_toml = """
+schema = 2
+abi = 1
+slug = "demo"
+title = "Demo"
+wasm = "plugin.wasm"
+
+[[commands]]
+name = "quick"
+title = "Quick Demo"
+mode = "inline"
+
+[[widgets]]
+name = "top-story"
+refresh_s = 120
+
+[[widgets]]
+name = "status"
+title = "Status Card"
+"""
+    let r = parse_ext_manifest(ok_toml, true)
+    assert r.ok && r.diagnostics.len() == 0
+    assert r.manifest.commands.len() == 1
+    assert r.manifest.commands[0].wasm_inline
+    assert !r.manifest.commands[0].wasm_no_view
+    assert r.manifest.widgets.len() == 2
+    assert r.manifest.widgets[0].name == "top-story"
+    assert r.manifest.widgets[0].title == "top story"
+    assert r.manifest.widgets[0].refresh_s == 120
+    assert r.manifest.widgets[1].name == "status"
+    assert r.manifest.widgets[1].title == "Status Card"
+    assert r.manifest.widgets[1].refresh_s == 300
+
+    // Widget-only schema = 2 manifest (0 [[commands]]) is accepted and registers.
+    let widget_only = """
+schema = 2
+slug = "ticker"
+title = "Ticker"
+wasm = "plugin.wasm"
+
+[[widgets]]
+name = "pulse"
+title = "Pulse"
+refresh_s = 60
+"""
+    let rw = parse_ext_manifest(widget_only, true)
+    assert rw.ok && rw.diagnostics.len() == 0
+    assert rw.manifest.commands.len() == 0 && rw.manifest.widgets.len() == 1
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, rw.manifest, ExtSourceKind.UserExt, "/cfg/extensions/ticker/switchblade.toml", "", "")
+    assert reg.packs.len() == 1 && reg.packs[0].widgets.len() == 1 && reg.items.len() == 0
+
+    // refresh_s < 60 is rejected.
+    let fast = """
+schema = 2
+slug = "fast"
+wasm = "plugin.wasm"
+[[widgets]]
+name = "too-fast"
+refresh_s = 59
+"""
+    let rf = parse_ext_manifest(fast, true)
+    assert !rf.ok
+    assert rf.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.invalid_widget_refresh" })
+
+    // Duplicate widget name is rejected.
+    let dup = """
+schema = 2
+slug = "dup"
+wasm = "plugin.wasm"
+[[widgets]]
+name = "same"
+[[widgets]]
+name = "same"
+"""
+    let rd = parse_ext_manifest(dup, true)
+    assert !rd.ok
+    assert rd.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.duplicate_widget" })
+
+    // Invalid widget name and missing wasm are rejected.
+    let bad_name = parse_ext_manifest("schema = 2\nslug = \"bn\"\nwasm = \"p.wasm\"\n[[widgets]]\nname = \"Bad Name\"\n", true)
+    assert !bad_name.ok
+    let no_wasm = parse_ext_manifest("schema = 2\nslug = \"nw\"\n[[widgets]]\nname = \"ok\"\n", true)
+    assert !no_wasm.ok
+    assert no_wasm.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.widget_requires_wasm" })
+
+    // schema = 1 still ignores [[widgets]] completely, even with strict = true and unknown keys / low refresh_s.
+    let v1 = """
+schema = 1
+slug = "legacy"
+title = "Legacy"
+[[widgets]]
+name = "Not Valid"
+refresh_s = 5
+extra_key = "ignored"
+[[commands]]
+name = "open"
+title = "Open"
+mode = "inline"
+url = "https://example.com"
+"""
+    let rv1 = parse_ext_manifest(v1, true)
+    assert rv1.ok && rv1.diagnostics.len() == 0
+    assert rv1.manifest.widgets.len() == 0
+    assert rv1.manifest.commands[0].mode == ScriptMode.Compact
+    let reg1 = ExtRegistry.new()
+    let seen1: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg1, mut seen1, rv1.manifest, ExtSourceKind.UserExt, "/cfg/extensions/legacy/switchblade.toml", "", "")
+    assert reg1.items[0].exec is ExtExec.Url { .. }
+    assert !ext_cmd_is_inline(reg1.items[0])
+}
+
+test "inline WASM commands stay in registry and toggles but are excluded from static Root rows" {
+    let toml = """
+schema = 2
+slug = "uuid"
+title = "UUID Generator"
+wasm = "plugin.wasm"
+
+[[commands]]
+name = "generate"
+title = "Generate UUIDs"
+mode = "view"
+keywords = ["uuid"]
+
+[[commands]]
+name = "inline"
+title = "Quick UUID"
+mode = "inline"
+keywords = ["uuid", "quick"]
+"""
+    let parsed = parse_ext_manifest(toml, true)
+    assert parsed.ok
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/cfg/extensions/uuid/switchblade.toml", "", "")
+    assert reg.items.len() == 2
+    assert !ext_cmd_is_inline(reg.items[0])
+    assert ext_cmd_is_inline(reg.items[1])
+
+    // Still present in Settings › Extensions toggles.
+    let toggles = ext_toggle_rows(reg, OverrideStore.new())
+    assert toggles.any(|t: ExtToggleRow| -> bool { t.key == "ext:uuid/inline" })
+
+    // Excluded from static Root search rows.
+    let rows = ext_test_rows(reg, "uuid")
+    assert rows.any(|r: DisplayRow| -> bool { r.uri_key == "ext:uuid/generate" })
+    assert !rows.any(|r: DisplayRow| -> bool { r.uri_key == "ext:uuid/inline" })
+    let quick_rows = ext_test_rows(reg, "quick uuid")
+    assert !quick_rows.any(|r: DisplayRow| -> bool { r.uri_key == "ext:uuid/inline" })
+
+    // Enabled check respects OverrideStore.ext_allows.
+    let ov = OverrideStore.new()
+    assert plugin_has_enabled_inline(reg, ov)
+    let _ = OverrideStore.set_ext_on(mut ov, "ext:uuid/inline", false)
+    assert !plugin_has_enabled_inline(reg, ov)
+}
+
+test "plugin_merge_inline_rows caps per provider, ignores stale query, and gates fallback_only" {
+    let p_many = InlineProvider {
+        uri_key: "ext:a/inline",
+        slug: "a",
+        pack_title: "Alpha",
+        items: prt_make_items("a", 7),
+        last_query: "uuid",
+    }
+    let p_stale = InlineProvider {
+        uri_key: "ext:b/inline",
+        slug: "b",
+        pack_title: "Beta",
+        items: prt_make_items("stale", 2),
+        last_query: "uui",
+    }
+    let p_fb = InlineProvider {
+        uri_key: "ext:c/inline",
+        slug: "c",
+        pack_title: "Fallback",
+        items: prt_make_items("fb", 2),
+        fallback_only: true,
+        last_query: "uuid",
+    }
+
+    // With a regular row + fallback row: non-fallback inserts before fallback (capped at 5),
+    // stale provider is skipped, and fallback_only provider is hidden.
+    let rows: Vec<DisplayRow> = [prt_regular_row("Notes"), prt_fallback_row("uuid")]
+    plugin_merge_inline_rows(mut rows, [p_many.clone(), p_stale.clone(), p_fb.clone()], "uuid")
+    assert rows.len() == 7
+    assert rows[0].title == "Notes"
+    for i: u64 in 1..6 {
+        assert rows[i].kind is DisplayRowKind.PluginInline
+        assert rows[i].plugin_uri == "ext:a/inline"
+        assert rows[i].plugin_item_id == "a-${i - 1}"
+        // First non-destructive action label is "Copy" (skips destructive "Delete").
+        assert rows[i].run_label == "Copy"
+    }
+    assert rows[6].ask_prompt == "uuid"
+
+    // With 0 non-fallback regular rows (only an Ask AI fallback): fallback_only items are appended.
+    let fb_only_rows: Vec<DisplayRow> = [prt_fallback_row("uuid")]
+    plugin_merge_inline_rows(mut fb_only_rows, [p_fb.clone()], "uuid")
+    assert fb_only_rows.len() == 3
+    assert fb_only_rows[0].ask_prompt == "uuid"
+    assert fb_only_rows[1].plugin_uri == "ext:c/inline" && fb_only_rows[1].plugin_item_id == "fb-0"
+    assert fb_only_rows[2].plugin_uri == "ext:c/inline" && fb_only_rows[2].plugin_item_id == "fb-1"
+
+    // Total merged inline rows are capped at 10 across providers.
+    let p_two = InlineProvider { uri_key: "ext:d/inline", slug: "d", items: prt_make_items("d", 5), last_query: "uuid" }
+    let p_three = InlineProvider { uri_key: "ext:e/inline", slug: "e", items: prt_make_items("e", 5), last_query: "uuid" }
+    let cap_rows: Vec<DisplayRow> = []
+    plugin_merge_inline_rows(mut cap_rows, [p_many, p_two, p_three], "uuid")
+    assert cap_rows.len() == 10
+
+    // Primary action skips destructive; ⌘K menu includes all actions with dispatch targets.
+    let pr = PluginRootState { inline_providers: [p_fb] }
+    let primary = plugin_inline_primary_action(pr, "ext:c/inline", "fb-0")
+    assert primary is .Some(("copy", "fb-0", "Copy"))
+    let acts = build_plugin_inline_actions(mut pr, "ext:c/inline", "fb-0")
+    assert acts.len() == 2
+    assert pr.inline_menu_actions.len() == 2
+    assert pr.inline_menu_actions[0].1 == "delete"
+    assert pr.inline_menu_actions[1].1 == "copy"
+}
+
+test "PluginWidgetEntry maps to ActiveWidget, respects WIDGET_STRIP_MAX, and keeps 7 built-in slots" {
+    let cfg = WidgetConfig.default_config()
+    assert cfg.slots.len() == 7
+    assert !cfg.slots.any(|s: WidgetSlot| -> bool { s.kind is WidgetKind.Plugin })
+    assert widget_kind_from_slug("plugin") is .None
+
+    let e_val = PluginWidgetEntry {
+        key: "hackernews/top-story",
+        slug: "hackernews",
+        name: "top-story",
+        title: "Hacker News",
+        symbol: "newspaper",
+        tint: ExtTint.Amber,
+        card: .Some(plugin.WidgetCard {
+            title: "Hacker News",
+            value: "Pure Blood WASM",
+            detail: "240 pts",
+            icon: "not.a.real.icon",
+            command: "top",
+            arg: "blood",
+        }),
+    }
+    let e_load = PluginWidgetEntry {
+        key: "one/load",
+        slug: "one",
+        symbol: "clock",
+        card: .Some(plugin.WidgetCard { title: "One", loading: true }),
+    }
+    let e_err = PluginWidgetEntry {
+        key: "two/err",
+        slug: "two",
+        symbol: "globe",
+        card: .Some(plugin.WidgetCard { title: "Two", error: "Offline", icon: "newspaper" }),
+    }
+    let e_empty = PluginWidgetEntry { key: "three/none", slug: "three", card: .None }
+
+    assert plugin_widget_to_active(e_empty) is .None
+    let .Some(aw_val) = plugin_widget_to_active(e_val) else { assert false; return () }
+    assert aw_val.kind is WidgetKind.Plugin
+    assert aw_val.title == "Hacker News"
+    assert aw_val.detail == "Pure Blood WASM"
+    assert aw_val.trail == "240 pts"
+    assert aw_val.symbol == "newspaper"
+    assert aw_val.plugin_slug == "hackernews"
+    assert aw_val.plugin_command == "top"
+    assert aw_val.plugin_arg == "blood"
+
+    let .Some(aw_load) = plugin_widget_to_active(e_load) else { assert false; return () }
+    assert aw_load.detail == "Loading…" && aw_load.trail == ""
+
+    let .Some(aw_err) = plugin_widget_to_active(e_err) else { assert false; return () }
+    assert aw_err.detail == "Offline" && aw_err.symbol == "newspaper"
+
+    // Respects WIDGET_STRIP_MAX = 3 when built-in cards are already present.
+    let active: Vec<ActiveWidget> = [
+        ActiveWidget { kind: WidgetKind.Weather, symbol: "sun.max.fill", title: "72°F", detail: "Clear" },
+    ]
+    let ov = OverrideStore.new()
+    plugin_append_active_widgets(mut active, [e_val.clone(), e_load.clone(), e_err.clone()], ov)
+    assert active.len() == WIDGET_STRIP_MAX
+    assert active[0].kind is WidgetKind.Weather
+    assert active[1].plugin_slug == "hackernews"
+    assert active[2].plugin_slug == "one"
+
+    // Disabled pack is skipped.
+    let _ = OverrideStore.set_ext_on(mut ov, "ext:hackernews", false)
+    let active2: Vec<ActiveWidget> = []
+    plugin_append_active_widgets(mut active2, [e_val, e_load], ov)
+    assert active2.len() == 1 && active2[0].plugin_slug == "one"
+}
+
+test "HttpOwner.Plugin ignores stale instance_id across view, inline, and widget instances" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+
+        let id1 = plugin_alloc_instance_id(mut st.live.plugin_root)
+        let id2 = plugin_alloc_instance_id(mut st.live.plugin_root)
+        let id3 = plugin_alloc_instance_id(mut st.live.plugin_root)
+        assert id1 == 1 && id2 == 2 && id3 == 3
+
+        st.live.plugin.instance_id = id2
+        st.live.plugin.req_map = [(100, 7)]
+        st.live.plugin_root.inline_providers = [InlineProvider {
+            uri_key: "ext:a/inline",
+            slug: "a",
+            instance_id: id3,
+            req_map: [(200, 7)],
+        }]
+        st.live.plugin_root.plugin_widgets = [PluginWidgetEntry {
+            key: "b/w",
+            slug: "b",
+            instance_id: 99,
+            req_map: [(300, 7)],
+        }]
+
+        let ev = HttpEvent { kind: HttpEventKind.Response, status: 200, req_id: 100 }
+        // Stale id1 and invalid 0 must not touch any active req_map.
+        app_plugin_on_http(mut st, host, 0, 7, ev, 1_000)
+        app_plugin_on_http(mut st, host, id1, 7, ev, 2_000)
+        assert st.live.plugin.req_map.len() == 1
+        assert st.live.plugin_root.inline_providers[0].req_map.len() == 1
+        assert st.live.plugin_root.plugin_widgets[0].req_map.len() == 1
+
+        // Matching id3 removes only the inline provider's request.
+        app_plugin_on_http(mut st, host, id3, 7, ev, 3_000)
+        assert st.live.plugin.req_map.len() == 1
+        assert st.live.plugin_root.inline_providers[0].req_map.len() == 0
+        assert st.live.plugin_root.plugin_widgets[0].req_map.len() == 1
+
+        // Matching id2 removes only the active view plugin's request.
+        app_plugin_on_http(mut st, host, id2, 7, ev, 4_000)
+        assert st.live.plugin.req_map.len() == 0
+        assert st.live.plugin_root.plugin_widgets[0].req_map.len() == 1
+
+        // Matching widget instance 99 removes its request.
+        app_plugin_on_http(mut st, host, 99, 7, ev, 5_000)
+        assert st.live.plugin_root.plugin_widgets[0].req_map.len() == 0
+
+        // Tab target picks PluginComplete when selected PluginInline row has completion.
+        st.query = "uu"
+        st.rows = [DisplayRow {
+            kind: DisplayRowKind.PluginInline,
+            title: "Complete me",
+            subtitle: "",
+            kind_label: "Plugin",
+            copy_text: "Complete me",
+            plugin_uri: "ext:a/inline",
+            plugin_item_id: "1",
+            plugin_completion: "uuid4",
+        }]
+        st.selected = 0
+        assert app_root_tab_target(st) == RootTabTarget.PluginComplete
+    }
+}

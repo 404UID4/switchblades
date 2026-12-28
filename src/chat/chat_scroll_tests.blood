@@ -1,0 +1,109 @@
+/// Tests for Chat's motion: the critically damped send glide, its instant yield to a manual scroll, the
+/// `chat_moving` wake signal (on while something animates, off at rest), and the frame-0 snap headless and
+/// with Reduce Motion.
+namespace switchblade
+
+priv const T0: u64 = 1_000_000_000
+
+priv fn chat_render_moving(chat: ChatState, clock: ChatClock) -> bool {
+    let vs = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        render_chat_view(mut vs, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", clock, ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H })
+    }
+}
+
+test "the send glide moves monotonically to its target with no overshoot and yields to a manual scroll at once" {
+    let st = ChatState.demo()
+    st.anchor_y = 600.0
+    st.scroll_y = 300.0
+    let vp = chat_viewport_h(st)
+    ChatState.start_glide(mut st, 0.0, T0)
+    assert st.motion.glide_t0_ns == T0 && ChatState.shown_scroll_y(st, T0) == 0.0
+    let prev: f32 = -1.0
+    for k: u64 in 0..70 {
+        let y = ChatState.shown_scroll_y(st, T0 + k * 8_333_333)
+        assert y >= prev && y <= 300.0
+        prev = y
+    }
+    assert ChatState.shown_scroll_y(st, T0 + 220_000_000) > 290.0
+    assert ChatState.shown_scroll_y(st, T0 + CHAT_GLIDE_SETTLE_NS) == 300.0
+    assert !ChatState.gliding(st, T0 + CHAT_GLIDE_SETTLE_NS)
+
+    let mid_t = T0 + 60_000_000
+    let mid = ChatState.shown_scroll_y(st, mid_t)
+    assert mid > 0.0 && mid < 300.0 && ChatState.gliding(st, mid_t)
+    ChatState.yield_glide(mut st, mid_t)
+    assert st.scroll_y == mid && st.motion.glide_t0_ns == 0 && !ChatState.gliding(st, mid_t)
+    assert ChatState.shown_scroll_y(st, mid_t + 1) == st.scroll_y
+    ChatState.scroll_by(mut st, 40.0, vp)
+    assert !st.auto_scroll && ChatState.shown_scroll_y(st, mid_t + 2) == st.scroll_y
+
+    ChatState.start_glide(mut st, st.scroll_y + 100.0, mid_t)
+    assert st.motion.glide_t0_ns == mid_t
+    ChatState.scroll_by(mut st, 10.0, vp)
+    assert st.motion.glide_t0_ns == 0
+    ChatState.start_glide(mut st, st.scroll_y + 0.2, mid_t)
+    assert st.motion.glide_t0_ns == 0
+}
+
+test "chat_moving is true while waiting, streaming and fading in, and false once the turn is idle and settled" {
+    let st = ChatState.new(1)
+    let late = ChatClock { t_ns: 9 * T0, motion: true }
+    assert !chat_moving(st, late)
+    let _sent: str = ChatState.begin_turn(mut st, "hi", T0)
+    assert st.motion.user_born_ns == T0
+    assert chat_moving(st, ChatClock { t_ns: T0 + 10_000_000, motion: true })
+    assert chat_moving(st, late)
+    let _r: bool = ChatState.apply_wire_event(mut st, "R\t0\t", T0 + 200_000_000)
+    assert st.phase == ChatPhase.Streaming && st.motion.resp_born_ns == T0 + 200_000_000
+    let _t0: bool = ChatState.apply_wire_event(mut st, "T\t0\tc1\tbash", T0 + 250_000_000)
+    assert st.motion.tools_bump_ns == T0 + 250_000_000
+    let _t1: bool = ChatState.apply_wire_event(mut st, "T\t1\tc1\tbash", T0 + 300_000_000)
+    assert st.motion.tools_bump_ns == T0 + 250_000_000
+    assert chat_render_moving(st, ChatClock { t_ns: T0 + 320_000_000, motion: true })
+    let _f: bool = ChatState.apply_wire_event(mut st, "F\t0\tDone.", T0 + 400_000_000)
+    let _e: bool = ChatState.apply_wire_event(mut st, "E\t0\t", T0 + 500_000_000)
+    assert !ChatState.is_live(st) && st.motion.done_ns == T0 + 500_000_000
+    assert chat_moving(st, ChatClock { t_ns: T0 + 550_000_000, motion: true })
+    let rest = ChatClock { t_ns: T0 + 500_000_000 + CHAT_DONE_NS + 1, motion: true }
+    assert !chat_moving(st, rest)
+    assert !chat_render_moving(st, rest)
+    assert !chat_render_moving(st, late)
+}
+
+test "headless and Reduce Motion snap every Chat animation on frame 0" {
+    let live = ChatState.new(1)
+    let _sent: str = ChatState.begin_turn(mut live, "hi", T0)
+    let off = ChatClock { t_ns: T0 + 1, motion: false }
+    assert !chat_moving(live, off) && !chat_render_moving(live, off)
+    assert chat_anim_p(T0, CHAT_ENTRY_NS, off) == 1.0 && chat_ease_out(1.0) == 1.0
+    assert chat_breath(off, 0) == 1.0 && chat_breath(off, 2) < chat_breath(off, 1)
+    assert chat_anim_p(T0, CHAT_ENTRY_NS, ChatClock { t_ns: T0 + 70_000_000, motion: true }) == 0.5
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Chat, true)
+            st.chat = ChatState.demo()
+            app_chat_submit(mut st, host, "and again?", 3 * T0)
+            assert st.headless && st.chat.motion.glide_t0_ns == 0
+            assert ChatState.shown_scroll_y(st.chat, 3 * T0) == st.chat.scroll_y
+
+            let rm = test_launcher(ViewMode.Chat, true)
+            rm.headless = false
+            rm.panel.reduced_motion = true
+            rm.chat = ChatState.demo()
+            app_chat_submit(mut rm, host, "and again?", 3 * T0)
+            assert rm.chat.motion.glide_t0_ns == 0 && ChatState.shown_scroll_y(rm.chat, 3 * T0) == rm.chat.scroll_y
+
+            let mv = test_launcher(ViewMode.Chat, true)
+            mv.headless = false
+            mv.chat = ChatState.demo()
+            let before = ChatState.shown_scroll_y(mv.chat, 3 * T0)
+            app_chat_submit(mut mv, host, "and again?", 3 * T0)
+            assert mv.chat.scroll_y > before + 0.5
+            assert mv.chat.motion.glide_t0_ns == 3 * T0 && ChatState.shown_scroll_y(mv.chat, 3 * T0) == before
+            assert ChatState.shown_scroll_y(mv.chat, 3 * T0 + CHAT_GLIDE_SETTLE_NS) == mv.chat.scroll_y
+        }
+    }
+}

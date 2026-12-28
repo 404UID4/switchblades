@@ -1,0 +1,152 @@
+/// Unit tests for `switchblade ext new | install | remove` pure helpers and `plugin.host.validate_wasm`.
+namespace switchblade
+
+test "ext_parse_github_spec accepts valid specs and rejects unsafe or malformed inputs" {
+    assert ext_parse_github_spec("github:anomalyco/my-plugin") == .Ok(("anomalyco", "my-plugin", ""))
+    assert ext_parse_github_spec("github:owner_1/repo.name@v1.0.0") == .Ok(("owner_1", "repo.name", "v1.0.0"))
+    assert ext_parse_github_spec("github:a/b@release-2026_01") == .Ok(("a", "b", "release-2026_01"))
+
+    // Missing prefix, missing slash, extra slash, empty parts
+    assert ext_parse_github_spec("anomalyco/repo") is .Err(_)
+    assert ext_parse_github_spec("github:anomalyco") is .Err(_)
+    assert ext_parse_github_spec("github:/repo") is .Err(_)
+    assert ext_parse_github_spec("github:owner/") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo/extra") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo@") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo@v1@v2") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo@v1/sub") is .Err(_)
+
+    // Dot-dot, single dot, leading dash (flag injection), invalid chars
+    assert ext_parse_github_spec("github:../repo") is .Err(_)
+    assert ext_parse_github_spec("github:owner/..") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo@..") is .Err(_)
+    assert ext_parse_github_spec("github:owner/re..po") is .Err(_)
+    assert ext_parse_github_spec("github:./repo") is .Err(_)
+    assert ext_parse_github_spec("github:-flag/repo") is .Err(_)
+    assert ext_parse_github_spec("github:owner/-flag") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo@-flag") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo?x=1") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo name") is .Err(_)
+
+    // Length cap (> 100 bytes)
+    let long_name: str = ""
+    for _i: u64 in 0..101 { long_name.push("a") }
+    assert ext_parse_github_spec("github:$long_name/repo") is .Err(_)
+    assert ext_parse_github_spec("github:owner/$long_name") is .Err(_)
+    assert ext_parse_github_spec("github:owner/repo@$long_name") is .Err(_)
+
+    assert ext_github_asset_url(ExtGithubRelease { owner: "acme", repo: "plug", tag: "" }, "switchblade.toml") == "https://github.com/acme/plug/releases/latest/download/switchblade.toml"
+    assert ext_github_asset_url(ExtGithubRelease { owner: "acme", repo: "plug", tag: "v1.2.3" }, "plugin.wasm") == "https://github.com/acme/plug/releases/download/v1.2.3/plugin.wasm"
+}
+
+test "ext new scaffold generates strict-valid manifest and valid Blood package name" {
+    assert ext_slug_to_title("hello-demo") == "Hello Demo"
+    assert ext_slug_to_title("my_cool-tool") == "My Cool Tool"
+    assert ext_slug_to_package_name("hello-demo") == "hello-demo"
+    assert ext_slug_to_package_name("uuid") == "uuid"
+    assert ext_slug_to_package_name("plugin") == "plugin-ext"
+    assert ext_slug_to_namespace("hello-demo") == "hello_demo"
+    assert ext_slug_to_namespace("plugin") == "plugin_ext"
+
+    let toml = ext_scaffold_manifest("hello-demo")
+    let parsed = parse_ext_manifest(toml, true)
+    assert parsed.ok
+    assert parsed.diagnostics.len() == 0
+    assert parsed.manifest.schema == 2
+    assert parsed.manifest.abi == 1
+    assert parsed.manifest.slug == "hello-demo"
+    assert parsed.manifest.title == "Hello Demo"
+    assert parsed.manifest.version == "0.1.0"
+    assert parsed.manifest.icon == "puzzlepiece.extension.fill"
+    assert parsed.manifest.wasm == "plugin.wasm"
+    assert parsed.manifest.wasm_grants.clipboard is .Write
+    assert parsed.manifest.wasm_grants.notify
+    assert parsed.manifest.commands.len() == 1
+    assert parsed.manifest.commands[0].name == "open"
+    assert parsed.manifest.commands[0].title == "Hello Demo"
+
+    let pkg = ext_scaffold_package("hello-demo")
+    assert pkg.contains("name: \"hello-demo\"")
+    assert pkg.contains("Dep { name: \"plugin\" }")
+    assert !pkg.contains("ffi:")
+    let src = ext_scaffold_plugin("hello-demo")
+    assert src.contains("namespace hello_demo")
+    assert src.contains("pub fn on(")
+    assert src.contains("pub fn draw(")
+    assert !src.contains("@export")
+}
+
+test "ext_format_permissions summarizes isolated, schema 2 grants, plaintext LAN, and schema 1 targets" {
+    let isolated = ExtManifest {
+        schema: 2,
+        abi: 1,
+        slug: "pure",
+        title: "Pure",
+        version: "0.2.0",
+        commands: [ExtCommandSpec { name: "open", title: "Open" }],
+    }
+    let iso_text = ext_format_permissions(isolated)
+    assert iso_text.contains("Pure (pure) v0.2.0 [schema 2]")
+    assert iso_text.contains("Commands (1): open")
+    assert iso_text.contains("Memory: 16 MiB")
+    assert iso_text.contains("none (fully isolated)")
+
+    let rich = ExtManifest {
+        schema: 2,
+        abi: 1,
+        slug: "sync",
+        title: "Sync",
+        version: "1.0.0",
+        wasm_grants: plugin.Grants {
+            http: ["api.github.com", "http://192.168.1.10:8080"],
+            clipboard: .ReadWrite,
+            store: true,
+            secrets: true,
+            notify: true,
+            open_schemes: ["https://"],
+            selection: true,
+            sensitive: true,
+            memory_mb: 32,
+        },
+        commands: [ExtCommandSpec { name: "run", title: "Run" }],
+    }
+    let rich_text = ext_format_permissions(rich)
+    assert rich_text.contains("Memory: 32 MiB")
+    assert rich_text.contains("api.github.com")
+    assert rich_text.contains("http://192.168.1.10:8080 (plaintext/LAN)")
+    assert rich_text.contains("clipboard: read_write")
+    assert rich_text.contains("store:")
+    assert rich_text.contains("secrets:")
+    assert rich_text.contains("notify:")
+    assert rich_text.contains("open: https://")
+    assert rich_text.contains("selection:")
+    assert rich_text.contains("sensitive:")
+    assert !rich_text.contains("none (fully isolated)")
+
+    let v1 = ExtManifest {
+        schema: 1,
+        slug: "tools",
+        title: "Tools",
+        commands: [
+            ExtCommandSpec { name: "say", argv: ["/usr/bin/echo", "hi"] },
+            ExtCommandSpec { name: "docs", url: "https://example.org" },
+            ExtCommandSpec { name: "ask", prompt: "Summarize {selection}" },
+            ExtCommandSpec { name: "ping", applescript: "beep" },
+        ],
+    }
+    let v1_text = ext_format_permissions(v1)
+    assert v1_text.contains("[schema 1]")
+    assert v1_text.contains("argv: say (/usr/bin/echo)")
+    assert v1_text.contains("url: docs (https://example.org)")
+    assert v1_text.contains("prompt: ask")
+    assert v1_text.contains("applescript: ping")
+}
+
+test "plugin.host.validate_wasm rejects bad headers and accepts valid minimal module" {
+    let empty: Vec<u8> = []
+    assert plugin.host.validate_wasm(empty.view_of(), 16) is .Err(_)
+    let bad: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x02, 0x00, 0x00, 0x00]
+    assert plugin.host.validate_wasm(bad.view_of(), 16) is .Err(_)
+    let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    assert plugin.host.validate_wasm(minimal.view_of(), 16) is .Ok(())
+}

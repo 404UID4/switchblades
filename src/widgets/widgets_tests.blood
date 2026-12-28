@@ -1,0 +1,199 @@
+/// Unit tests for Root widget strip resolution (`widgets.blood`).
+namespace switchblade
+
+test "Latest Clip widget uses ICON_IMAGE_FILE for image clips with a path and falls back to photo when empty" {
+    let cfg = WidgetConfig.from_slug_list("clipboard")
+    let sc = ScheduleState.new()
+    let wd = WeatherState.new()
+    let chat = ChatState.new(1)
+    let cat = CatalogIndex.new()
+    let now_s: i64 = 1700000100
+
+    let h = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    assert ClipboardHistory.record_image(mut h, "/fixture/clip-thumb.png", 800, 600, 1700000080)
+    let ws = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, now_s, 0)
+    assert ws.len() == 1
+    assert ws[0].kind is WidgetKind.Clipboard
+    assert ws[0].icon_kind == ICON_IMAGE_FILE
+    assert ws[0].symbol == "/fixture/clip-thumb.png"
+    assert ws[0].title == "Image 800×600"
+
+    h.items[0].image_path = ""
+    let ws_fallback = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, now_s, 0)
+    assert ws_fallback.len() == 1
+    assert ws_fallback[0].icon_kind == ICON_SF_SYMBOL
+    assert ws_fallback[0].symbol == "photo"
+
+    assert ClipboardHistory.record(mut h, "https://github.com/anomalyco/switchblade", 1700000095)
+    let ws_link = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, now_s, 0)
+    assert ws_link.len() == 1
+    assert ws_link[0].icon_kind == ICON_SF_SYMBOL
+    assert ws_link[0].symbol == "link"
+}
+
+test "no Switchblade source draws a sparkles symbol or a four-point star glyph; only emoji catalog data may mention sparkles" {
+    assert widget_kind_symbol(WidgetKind.OpenCode) == "terminal.fill"
+    let symbol_needle = std.text.join(["\"spark", "le"], "")
+    let glyph_needle = "\u{2726}"
+    provide { std.sys.Host } {
+        let scanned: u64 = 0
+        let dirs: Vec<str> = ["src"]
+        while dirs.len() > 0 {
+            let dir = dirs.pop() ?? break
+            for e in std.sys.Fs.list(dir)? {
+                let path = "$dir/${e.name}"
+                if e.kind is std.sys.FileKind.Dir {
+                    dirs.push(path)
+                    continue
+                }
+                if !(e.kind is std.sys.FileKind.File) || !e.name.ends_with(".blood") { continue }
+                if e.name == "emoji_data.blood" || e.name == "emoji_catalog_extra.blood" || e.name == "emoji_tests.blood" { continue }
+                let is_hotkey_file = e.name == "hotkeys.blood" || e.name == "cli_args.blood" || e.name == "overrides.blood"
+                    || e.name == "hotkeys_tests.blood" || e.name == "overrides_tests.blood" || e.name == "actions_tests.blood" || e.name == "panel_card_tests.blood"
+                    || e.name == "hotkey_recorder.blood" || e.name == "hotkey_recorder_tests.blood"
+                let src_text = std.sys.Fs.read_text(path)?
+                assert !std.text.contains(src_text, symbol_needle)
+                if !is_hotkey_file { assert !std.text.contains(src_text, glyph_needle) }
+                scanned = scanned + 1
+            }
+        }
+        assert scanned > 300
+    }
+}
+
+test "weather_should_prefetch blocks cold launch, summon, and Onboarding without an enabled widget and a known location" {
+    let def_cfg = WidgetConfig.default_config()
+    assert !WidgetConfig.is_enabled(def_cfg, WidgetKind.Weather)
+    let wx_empty = WeatherState.new()
+    // Default config + empty city: never silently prefetches (zero IP geolocation on launch or summon).
+    assert !weather_should_prefetch(def_cfg, wx_empty, ViewMode.Root, 1700000000)
+
+    // Enabled Weather widget + empty/whitespace city: still blocked (no silent IP geolocation).
+    let wx_cfg = WidgetConfig.from_slug_list("weather")
+    assert WidgetConfig.is_enabled(wx_cfg, WidgetKind.Weather)
+    assert !weather_should_prefetch(wx_cfg, wx_empty, ViewMode.Root, 1700000000)
+    let wx_spaces = WeatherState { query_city: "   ", ..WeatherState.new() }
+    assert !weather_should_prefetch(wx_cfg, wx_spaces, ViewMode.Root, 1700000000)
+
+    // Non-empty city + disabled Weather widget: blocked.
+    let wx_city = WeatherState { query_city: "San Francisco", ..WeatherState.new() }
+    assert !weather_should_prefetch(def_cfg, wx_city, ViewMode.Root, 1700000000)
+
+    // Onboarding mode: always blocked even when Weather widget is enabled and city is configured.
+    assert !weather_should_prefetch(wx_cfg, wx_city, ViewMode.Onboarding, 1700000000)
+
+    // Enabled Weather widget + configured city + outside Onboarding: prefetches when missing or stale (>= 900s), skips when fresh.
+    assert weather_should_prefetch(wx_cfg, wx_city, ViewMode.Root, 1700000000)
+    let wx_fresh = WeatherState { query_city: "San Francisco", has_forecast: true, fetched_s: 1700000000, ..WeatherState.new() }
+    assert !weather_should_prefetch(wx_cfg, wx_fresh, ViewMode.Root, 1700000899)
+    assert weather_should_prefetch(wx_cfg, wx_fresh, ViewMode.Root, 1700000900)
+}
+
+test "typed Weather is single-flight across a stale summon, wake, visible tick and opening the view" {
+    let cfg = WidgetConfig.from_slug_list("weather")
+    let w = WeatherState { query_city: "Portland" }
+    let old = "NOW\tPortland\t120\t110\t0\t1\t40\t14\t150\t0\t1000\n"
+    WeatherState.apply_tsv(mut w, old)
+    assert !weather_should_prefetch(cfg, w, ViewMode.Root, 1899)
+    assert weather_should_prefetch(cfg, w, ViewMode.Root, 1900)
+    assert WeatherState.begin_request(mut w, "Portland", 1900)
+    assert w.request_flags(true) == 2 && w.status is WeatherStatus.Ready
+    assert !weather_should_prefetch(cfg, w, ViewMode.Root, 1900)
+    assert !weather_should_prefetch(cfg, w, ViewMode.Widgets, 1901)
+    assert !WeatherState.begin_request(mut w, "Portland", 1902)
+    assert !WeatherState.complete(mut w, "ERR\tOffline\n")
+    assert w.temp_x10 == 120 && w.fetched_s == 1000 && !w.pending
+    assert !weather_should_prefetch(cfg, w, ViewMode.Root, 2019)
+    assert weather_should_prefetch(cfg, w, ViewMode.Widgets, 2020)
+    assert WeatherState.begin_request(mut w, "Portland", 2020)
+    assert !WeatherState.complete(mut w, "NOW\tPortland\tbad\t110\t0\t1\t40\t14\t150\t0\t2021\n")
+    assert w.temp_x10 == 120 && w.fetched_s == 1000
+    assert WeatherState.begin_request(mut w, "Portland", 2140)
+    // A lost completion is bounded; a later request can recover.
+    assert weather_should_prefetch(cfg, w, ViewMode.Root, 2260)
+    assert WeatherState.begin_request(mut w, "Portland", 2260)
+    assert WeatherState.complete(mut w, "NOW\tPortland\t170\t170\t0\t1\t40\t14\t150\t0\t2261\n")
+    assert w.temp_x10 == 170 && w.error_msg.len() == 0 && !w.auto_resolved
+    assert !weather_should_prefetch(cfg, w, ViewMode.Root, 2262)
+}
+
+test "automatic Weather refresh uses only a successful in-session lookup, never the disk forecast" {
+    let cfg = WidgetConfig.from_slug_list("weather")
+    let w = WeatherState { units: WeatherUnits.Imperial }
+    let raw = "NOW\tExample City\t710\t710\t0\t1\t40\t14\t150\t1\t1000\n"
+    assert WeatherState.begin_request(mut w, "", 500)
+    assert !WeatherState.complete(mut w, "ERR\tNo location\n")
+    assert !weather_should_prefetch(cfg, w, ViewMode.Root, 999)
+    assert WeatherState.begin_request(mut w, "", 999)
+    assert w.request_flags(false) == 1 && WeatherState.complete(mut w, raw)
+    assert w.auto_resolved && !w.needs_lookup(1001)
+    assert !weather_should_prefetch(cfg, w, ViewMode.Root, 1899)
+    assert weather_should_prefetch(cfg, w, ViewMode.Root, 1900)
+    assert !weather_should_prefetch(cfg, w, ViewMode.Onboarding, 1900)
+    assert !weather_should_prefetch(WidgetConfig.default_config(), w, ViewMode.Root, 1900)
+    assert WeatherState.begin_request(mut w, "", 1900)
+    assert w.request_flags(true) == 3 && !weather_should_prefetch(cfg, w, ViewMode.Root, 1900)
+    assert !WeatherState.complete(mut w, "ERR\tOffline\n")
+    assert w.auto_resolved && w.temp_x10 == 710 && w.status is WeatherStatus.Ready
+    assert weather_should_prefetch(cfg, w, ViewMode.Root, 2020)
+
+    let cached = w.cache_tsv(raw)
+    assert cached == "CITY\t\n$raw" && w.prefs_tsv() == "\n"
+    let reboot = WeatherState.new()
+    WeatherState.restore_cache(mut reboot, cached)
+    assert reboot.has_forecast && !reboot.auto_resolved && reboot.needs_lookup(1001)
+    assert !weather_should_prefetch(cfg, reboot, ViewMode.Root, 9000)
+    let other = WeatherState { query_city: "Portland" }
+    WeatherState.restore_cache(mut other, cached)
+    assert !other.has_forecast && weather_should_prefetch(cfg, other, ViewMode.Root, 1001)
+    assert WeatherState.begin_request(mut w, "Portland", 2020)
+    assert !w.auto_resolved && w.status is WeatherStatus.Loading
+}
+
+test "widget ticks ignore synthetic, hidden and typed Root; a late forecast preserves focus and hit targets" {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    assert !widget_tick_visible(st)
+    st.demo = false
+    st.headless = false
+    assert widget_tick_visible(st)
+    st.visible = false
+    assert !widget_tick_visible(st)
+    st.visible = true
+    st.query = "weather"
+    assert !widget_tick_visible(st)
+    st.mode = ViewMode.Widgets
+    assert widget_tick_visible(st)
+    st.mode = ViewMode.Root
+    st.query = ""
+    st.live.widgets_cfg = WidgetConfig.from_slug_list("weather,clipboard")
+    st.clipboard = ClipboardHistory.demo(1000)
+    app_sync_live_widgets(mut st, 1000)
+    assert st.live.root_widgets.len() == 1
+    st.live.strip_sel = .Some(0)
+    assert WeatherState.begin_request(mut st.weather, "Portland", 1000)
+    assert WeatherState.complete(mut st.weather, "NOW\tPortland\t170\t170\t0\t1\t40\t14\t150\t0\t1001\n")
+    app_sync_live_widgets(mut st, 1001)
+    assert st.live.root_widgets.len() == 2 && st.live.root_widgets[0].title == "17°C"
+    assert st.live.strip_sel == Option<u64>.Some(1)
+    let r = root_widget_card_rect(0, 2, false, LIST_TOP)
+    assert app_hit_root_widget(st, r.x + 5.0, r.y + 5.0) == Option<u64>.Some(0)
+}
+
+test "Calendar summon and visible checks share the attempt window and never prompt or interrupt extension" {
+    let sc = ScheduleState.new()
+    assert schedule_prefetch_due(sc, 1000)
+    sc.refresh_asked_s = 1000
+    assert !schedule_prefetch_due(sc, 1001)
+    sc.status = ScheduleStatus.Ready
+    sc.fetched_s = 1002
+    assert !schedule_prefetch_due(sc, 1301) && schedule_prefetch_due(sc, 1302)
+    sc.extending = true
+    assert !schedule_prefetch_due(sc, 1302)
+    sc.extending = false
+    sc.status = ScheduleStatus.NeedsPermission
+    assert !schedule_prefetch_due(sc, 1302)
+    sc.status = ScheduleStatus.Denied
+    assert !schedule_prefetch_due(sc, 1302)
+}

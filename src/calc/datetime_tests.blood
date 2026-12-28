@@ -1,0 +1,415 @@
+/// Unit tests for date and time answers: calendar math, timestamps, world clocks, zone conversion,
+/// natural date arithmetic, holidays, relative weekdays, business days, and rejection.
+namespace switchblade
+
+priv const DTT_NOW: i64 = 1795608000
+priv const DTT_PST: i64 = -28800
+priv const DTT_SUMMER: i64 = 1782907200
+priv const DTT_DEC7: i64 = 1796644800
+
+priv fn dtt_at(query: str, now_s: i64, offset_s: i64) -> DateTimeAnswer {
+    let result: Option<DateTimeAnswer> = eval_datetime(query, now_s, offset_s)
+    if result is .Some(ans) {
+        return ans
+    }
+    DateTimeAnswer { title: "none", subtitle: "none", copy_text: "none", category: "none" }
+}
+
+priv fn dtt(query: str) -> DateTimeAnswer {
+    dtt_at(query, DTT_NOW, DTT_PST)
+}
+
+priv fn dtt_dec7(query: str) -> DateTimeAnswer {
+    dtt_at(query, DTT_DEC7, 0)
+}
+
+priv fn dtt_rejects(query: str) -> bool {
+    eval_datetime(query, DTT_NOW, DTT_PST) is .None
+}
+
+test "civil_from_days and days_from_civil agree on epoch, leap days and the calendar ends" {
+    assert days_from_civil(1970, 1, 1) == 0
+    let (y0, m0, d0) = civil_from_days(0)
+    assert y0 == 1970 && m0 == 1 && d0 == 1
+    assert days_from_civil(2024, 2, 29) == 19782
+    let (y1, m1, d1) = civil_from_days(19782)
+    assert y1 == 2024 && m1 == 2 && d1 == 29
+    let (y2, m2, d2) = civil_from_days(-1)
+    assert y2 == 1969 && m2 == 12 && d2 == 31
+    assert days_from_civil(1, 1, 1) == -719162
+    assert days_from_civil(9999, 12, 31) == 2932896
+    let (y3, m3, d3) = civil_from_days(2932896)
+    assert y3 == 9999 && m3 == 12 && d3 == 31
+}
+
+test "weekday, month names and month lengths follow the Gregorian rules" {
+    assert weekday_name(0) == "Thu"
+    assert weekday_name(19782) == "Thu"
+    assert weekday_name(days_from_civil(2026, 11, 25)) == "Wed"
+    assert weekday_name(days_from_civil(2026, 12, 25)) == "Fri"
+    assert month_name(1) == "Jan"
+    assert month_name(12) == "Dec"
+    assert month_long_name(12) == "December"
+    assert days_in_month(2024, 2) == 29
+    assert days_in_month(2023, 2) == 28
+    assert days_in_month(1900, 2) == 28
+    assert days_in_month(2000, 2) == 29
+    assert days_in_month(2026, 12) == 31
+}
+
+test "formatters pad, label offsets and describe distance" {
+    assert dt_utc_text(0) == "1970-01-01 00:00:00 UTC"
+    assert dt_iso_z(1700000000, 0) == "2023-11-14T22:13:20Z"
+    assert dt_iso_z(1700000000, 7) == "2023-11-14T22:13:20.007Z"
+    assert dt_utc_label(32400) == "UTC+9"
+    assert dt_utc_label(-28800) == "UTC-8"
+    assert dt_utc_label(19800) == "UTC+5:30"
+    assert dt_utc_label(0) == "UTC+0"
+    assert dt_clock12(0) == "12:00 AM"
+    assert dt_clock12(720) == "12:00 PM"
+    assert dt_clock12(905) == "3:05 PM"
+    assert dt_relative(DTT_NOW + 3 * 86400, DTT_NOW) == "in 3d"
+    assert dt_relative(DTT_NOW - 14 * 86400, DTT_NOW) == "14d ago"
+    assert dt_relative(DTT_NOW + 10, DTT_NOW) == "just now"
+    assert dt_relative(DTT_NOW - 7200, DTT_NOW) == "2h ago"
+}
+
+test "epoch keywords answer the current timestamp" {
+    let a = dtt("epoch")
+    assert a.title == "1795608000"
+    assert a.subtitle == "2026-11-25 12:00:00 UTC  ·  Unix timestamp"
+    assert a.copy_text == "1795608000"
+    assert a.category == "Timestamp"
+    assert dtt("Unix").title == "1795608000"
+    assert dtt("  timestamp ").copy_text == "1795608000"
+}
+
+test "ts 0 is the Unix epoch" {
+    let a = dtt_at("ts 0", DTT_NOW, 0)
+    assert a.title == "Thu Jan 1, 1970 00:00:00"
+    assert a.subtitle == "1970-01-01 00:00:00 UTC  ·  56y ago"
+    assert a.copy_text == "1970-01-01T00:00:00Z"
+    assert a.category == "Timestamp"
+    assert dtt("epoch 0").title == "Wed Dec 31, 1969 16:00:00"
+}
+
+test "a bare ten-digit second count converts to local, UTC and relative time" {
+    let a = dtt("1700000000")
+    assert a.title == "Tue Nov 14, 2023 14:13:20"
+    assert a.subtitle == "2023-11-14 22:13:20 UTC  ·  3y ago"
+    assert a.copy_text == "2023-11-14T22:13:20Z"
+    assert a.category == "Timestamp"
+    assert dtt("unix 1700000000").copy_text == "2023-11-14T22:13:20Z"
+    assert dtt("ts 1796000000").subtitle == "2026-11-30 00:53:20 UTC  ·  in 4d"
+}
+
+test "a bare thirteen-digit millisecond count matches the same instant" {
+    let a = dtt("1700000000000")
+    assert a.title == "Tue Nov 14, 2023 14:13:20"
+    assert a.copy_text == "2023-11-14T22:13:20Z"
+    assert dtt("1700000000123").copy_text == "2023-11-14T22:13:20.123Z"
+    assert dtt("ts 1700000000000").copy_text == "2023-11-14T22:13:20Z"
+}
+
+test "time in tokyo shows the clock, offset and distance from local" {
+    let a = dtt("time in tokyo")
+    assert a.title == "9:00 PM  ·  Wed Nov 25"
+    assert a.subtitle == "Tokyo (UTC+9)  ·  17h ahead"
+    assert a.copy_text == "9:00 PM, Wed Nov 25, 2026"
+    assert a.category == "World Clock"
+    assert dtt("Time In JST").subtitle == "JST (UTC+9)  ·  17h ahead"
+}
+
+test "world clock covers half-hour zones, behind-local zones and multi-word cities" {
+    assert dtt("time in india").title == "5:30 PM  ·  Wed Nov 25"
+    assert dtt("time in india").subtitle == "India (UTC+5:30)  ·  13h 30m ahead"
+    assert dtt("time in hawaii").subtitle == "Hawaii (UTC-10)  ·  2h behind"
+    assert dtt("time in sf").subtitle == "San Francisco (UTC-8)  ·  same as local"
+    assert dtt("time in  new   york").title == "7:00 AM  ·  Wed Nov 25"
+    assert dtt("time in hong kong").subtitle == "Hong Kong (UTC+8)  ·  16h ahead"
+    assert dtt("time in utc").title == "12:00 PM  ·  Wed Nov 25"
+}
+
+test "world clock applies daylight saving for cities" {
+    assert dtt("time in london").subtitle == "London (UTC+0)  ·  8h ahead"
+    assert dtt("time in sydney").title == "11:00 PM  ·  Wed Nov 25"
+    assert dtt("time in sydney").subtitle == "Sydney (UTC+11)  ·  19h ahead"
+    assert dtt_at("time in london", DTT_SUMMER, 0).subtitle == "London (UTC+1)  ·  1h ahead"
+    assert dtt_at("time in nyc", DTT_SUMMER, 0).title == "8:00 AM  ·  Wed Jul 1"
+    assert dtt_at("time in paris", DTT_SUMMER, 0).subtitle == "Paris (UTC+2)  ·  2h ahead"
+    assert dtt_at("time in sydney", DTT_SUMMER, 0).subtitle == "Sydney (UTC+10)  ·  10h ahead"
+    assert dtt_at("time in auckland", DTT_SUMMER, 0).title == "12:00 AM  ·  Thu Jul 2"
+    assert dtt_at("time in pst", DTT_SUMMER, 0).subtitle == "PST (UTC-8)  ·  8h behind"
+}
+
+test "3pm pst in est converts with the offset difference" {
+    let a = dtt("3pm pst in est")
+    assert a.title == "6:00 PM EST"
+    assert a.subtitle == "3:00 PM PST  →  EST (+3h)"
+    assert a.copy_text == "6:00 PM EST"
+    assert a.category == "Time Zone"
+}
+
+test "11pm est to utc crosses midnight forward" {
+    let a = dtt("11pm est to utc")
+    assert a.title == "4:00 AM UTC +1d"
+    assert a.subtitle == "11:00 PM EST  →  UTC (+5h)"
+    assert a.copy_text == "4:00 AM UTC +1d"
+}
+
+test "zone conversion reads 24-hour clocks, spaced meridiems, arrows and city names" {
+    assert dtt("14:30 utc to jst").title == "11:30 PM JST"
+    assert dtt("14:30 utc to jst").subtitle == "2:30 PM UTC  →  JST (+9h)"
+    assert dtt("9:15am et in london").title == "2:15 PM London"
+    assert dtt("09:00 utc as ist").title == "2:30 PM IST"
+    assert dtt("3 pm pst -> est").title == "6:00 PM EST"
+    assert dtt("3pm pst->est").title == "6:00 PM EST"
+    assert dtt("12am utc in pst").title == "4:00 PM PST -1d"
+    assert dtt("1am jst to pst").title == "8:00 AM PST -1d"
+    assert dtt("1am jst to pst").subtitle == "1:00 AM JST  →  PST (-17h)"
+    assert dtt("6pm new york in hong kong").title == "7:00 AM Hong Kong +1d"
+    assert dtt_at("3pm pt in london", DTT_SUMMER, 0).title == "11:00 PM London"
+    assert dtt_at("3pm pt in london", DTT_SUMMER, 0).subtitle == "3:00 PM Pacific Time  →  London (+8h)"
+}
+
+test "today + 14 days lands on a date" {
+    let a = dtt("today + 14 days")
+    assert a.title == "Wed Dec 9, 2026"
+    assert a.subtitle == "today + 14 days  ·  2026-12-09"
+    assert a.copy_text == "2026-12-09"
+    assert a.category == "Date"
+    assert dtt("today+2w").subtitle == "today + 2 weeks  ·  2026-12-09"
+    assert dtt("today - 1 month").copy_text == "2026-10-25"
+    assert dtt("today + 1 y").title == "Thu Nov 25, 2027"
+    assert dtt_at("today + 1 mo", 1769860800, 0).title == "Sat Feb 28, 2026"
+}
+
+test "now shifts keep the local time of day" {
+    let a = dtt("now + 90 min")
+    assert a.title == "Wed Nov 25, 2026 5:30 AM"
+    assert a.subtitle == "now + 90 minutes  ·  2026-11-25 05:30"
+    assert a.copy_text == "2026-11-25 05:30"
+    assert dtt("now - 5h").title == "Tue Nov 24, 2026 11:00 PM"
+    assert dtt("now + 1 day").subtitle == "now + 1 day  ·  2026-11-26 04:00"
+}
+
+test "days until dec 25 counts whole local days" {
+    let a = dtt("days until dec 25")
+    assert a.title == "30 days"
+    assert a.subtitle == "until Fri Dec 25, 2026  ·  2026-12-25"
+    assert a.copy_text == "30"
+    assert a.category == "Date"
+    assert dtt("days until december 25th").copy_text == "30"
+    assert dtt("days until christmas").copy_text == "30"
+    assert dtt("days until july 4").copy_text == "221"
+    assert dtt("days since jan 1").title == "328 days"
+    assert dtt("days since 2024-02-29").copy_text == "1000"
+    assert dtt("days until 2026-11-25").title == "Today"
+    assert dtt("days until 2026-01-01").title == "328 days ago"
+    assert dtt("days until 2026-01-01").copy_text == "-328"
+    assert dtt("days until 2026-11-26").title == "1 day"
+}
+
+test "plain words, bare months, short numbers and near misses are not date answers" {
+    assert dtt_rejects("time")
+    assert dtt_rejects("now")
+    assert dtt_rejects("today")
+    assert dtt_rejects("safari")
+    assert dtt_rejects("ghostty")
+    assert dtt_rejects("slack")
+    assert dtt_rejects("finder")
+    assert dtt_rejects("chrome")
+    assert dtt_rejects("may")
+    assert dtt_rejects("march")
+    assert dtt_rejects("november")
+    assert dtt_rejects("friday")
+    assert dtt_rejects("2024")
+    assert dtt_rejects("12345")
+    assert dtt_rejects("")
+    assert dtt_rejects("999999999")
+    assert dtt_rejects("4102444801")
+    assert dtt_rejects("12345678901")
+    assert dtt_rejects("time in")
+    assert dtt_rejects("time in narnia")
+    assert dtt_rejects("timezone")
+    assert dtt_rejects("ts abc")
+    assert dtt_rejects("unix philosophy")
+    assert dtt_rejects("3pm")
+    assert dtt_rejects("12:30")
+    assert dtt_rejects("14 utc to jst")
+    assert dtt_rejects("25:00 utc to jst")
+    assert dtt_rejects("13pm pst in est")
+    assert dtt_rejects("3pm pst in mars")
+    assert dtt_rejects("3pm pst")
+    assert dtt_rejects("nowhere")
+    assert dtt_rejects("now + 5 parsecs")
+    assert dtt_rejects("now + days")
+    assert dtt_rejects("today + 3 hours")
+    assert dtt_rejects("days")
+    assert dtt_rejects("days until feb 30")
+    assert dtt_rejects("days until 2026-13-01")
+    assert dtt_rejects("days until narnia")
+}
+
+test "standalone ISO dates format weekday and relative days" {
+    let a = dtt("2026-11-27")
+    assert a.title == "Fri Nov 27, 2026"
+    assert a.subtitle == "2026-11-27  ·  in 2 days"
+    assert a.copy_text == "Fri Nov 27, 2026"
+    assert a.category == "Date"
+    assert dtt("2026-11-25").subtitle == "2026-11-25  ·  Today"
+    assert dtt("2026-11-26").subtitle == "2026-11-26  ·  Tomorrow"
+    assert dtt("2026-11-24").subtitle == "2026-11-24  ·  Yesterday"
+    assert dtt("2026-11-20").subtitle == "2026-11-20  ·  5 days ago"
+    assert dtt("2024-11").title == "Fri Nov 1, 2024"
+    assert dtt_rejects("2026-02-30")
+    assert dtt_rejects("2026-13-01")
+}
+
+test "world clocks answer countries and natural phrasing like now in italy, time in italy, italy time, and 3pm in italy" {
+    let it = dtt("time in italy")
+    assert it.category == "World Clock"
+    assert it.title == "1:00 PM  ·  Wed Nov 25"
+    assert it.subtitle == "Italy (UTC+1)  ·  9h ahead"
+
+    assert dtt("now in italy").title == it.title
+    assert dtt("italy time").title == it.title
+    assert dtt("what time is it in italy?").title == it.title
+    assert dtt("current time in japan").subtitle == "Japan (UTC+9)  ·  17h ahead"
+
+    let local_conv = dtt("3pm in italy")
+    assert local_conv.category == "Time Zone"
+    assert local_conv.title == "12:00 AM Italy +1d"
+    assert dtt_rejects("dinner time")
+}
+
+test "Egypt and Africa/Cairo switch between UTC+2 and UTC+3 on the last Friday of April 00:00 and last Thursday of October 24:00" {
+    assert dtt_at("time in cairo", DTT_NOW, 0).subtitle == "Egypt (UTC+2)  ·  2h ahead"
+    assert dtt_at("time in egypt", DTT_SUMMER, 0).subtitle == "Egypt (UTC+3)  ·  3h ahead"
+    assert dtt_at("time in Africa/Cairo", DTT_SUMMER, 0).title == "3:00 PM  ·  Wed Jul 1"
+    assert dtt_at("3pm cairo in utc", DTT_SUMMER, 0).title == "12:00 PM UTC"
+    assert dtt_at("3pm cairo in utc", DTT_NOW, 0).title == "1:00 PM UTC"
+
+    let apr_start_2026: i64 = days_from_civil(2026, 4, 23) * DT_DAY_S + 22 * 3600
+    assert dtt_at("time in cairo", apr_start_2026 - 1, 0).subtitle == "Egypt (UTC+2)  ·  2h ahead"
+    assert dtt_at("time in cairo", apr_start_2026, 0).subtitle == "Egypt (UTC+3)  ·  3h ahead"
+    assert dtt_at("time in cairo", apr_start_2026, 0).title == "1:00 AM  ·  Fri Apr 24"
+
+    let oct_end_2026: i64 = days_from_civil(2026, 10, 29) * DT_DAY_S + 21 * 3600
+    assert dtt_at("time in cairo", oct_end_2026 - 1, 0).subtitle == "Egypt (UTC+3)  ·  3h ahead"
+    assert dtt_at("time in cairo", oct_end_2026, 0).subtitle == "Egypt (UTC+2)  ·  2h ahead"
+    assert dtt_at("time in cairo", oct_end_2026, 0).title == "11:00 PM  ·  Thu Oct 29"
+
+    let oct_end_2024: i64 = days_from_civil(2024, 10, 31) * DT_DAY_S + 21 * 3600
+    assert dtt_at("time in cairo", oct_end_2024 - 1, 0).subtitle == "Egypt (UTC+3)  ·  3h ahead"
+    assert dtt_at("time in cairo", oct_end_2024, 0).subtitle == "Egypt (UTC+2)  ·  2h ahead"
+    let jul_2022: i64 = days_from_civil(2022, 7, 1) * DT_DAY_S + 12 * 3600
+    assert dtt_at("time in cairo", jul_2022, 0).subtitle == "Egypt (UTC+2)  ·  2h ahead"
+}
+
+test "today - november 2024 and natural date difference queries produce exact calendar breakdowns" {
+    let pos = dtt_dec7("today - november 2024")
+    assert pos.title == "2 years, 1 month, 6 days"
+    assert pos.subtitle == "766 days  ·  109 weeks, 3 days  ·  2024-11-01 → 2026-12-07"
+    assert pos.copy_text == "2 years, 1 month, 6 days"
+    assert pos.category == "Date"
+
+    let neg = dtt_dec7("november 2024 - today")
+    assert neg.title == "-2 years, 1 month, 6 days"
+    assert neg.subtitle == "-766 days  ·  109 weeks, 3 days  ·  2026-12-07 → 2024-11-01"
+    assert neg.copy_text == "-2 years, 1 month, 6 days"
+
+    let xmas = dtt_dec7("christmas - today")
+    assert xmas.title == "18 days"
+    assert xmas.subtitle == "18 days  ·  2 weeks, 4 days  ·  2026-12-07 → 2026-12-25"
+    assert xmas.copy_text == "18 days"
+
+    assert dtt_dec7("2026-12-25-2026-11-25").title == "1 month"
+    assert dtt_dec7("today-yesterday").title == "1 day"
+    assert dtt_dec7("today - today").title == "0 days"
+}
+
+test "between, until, since, business days, and standalone date in unit conversions" {
+    assert dtt("days between 2026-11-01 and 2026-11-25").title == "24 days"
+    assert dtt("weeks until dec 25").title == "4 weeks, 2 days"
+    assert dtt_dec7("months since nov 2024").title == "25 months, 6 days"
+    assert dtt_dec7("years since nov 1, 2024").title == "2 years, 1 month, 6 days"
+    assert dtt("hours until tomorrow").title == "24 hours"
+    assert dtt("business days between 2026-11-23 and 2026-11-30").title == "5 business days"
+    assert dtt("weekdays between 2026-11-27 and 2026-11-30").title == "1 business day"
+    assert dtt("christmas in days").title == "30 days"
+    assert dtt("2026-12-09 in weeks").title == "2 weeks"
+    assert dtt_dec7("2024-11-01 in months").title == "25 months, 6 days"
+    assert dtt_dec7("2028-12-07 in years").title == "2 years"
+}
+
+test "natural date tokens: months, ordinals, holidays, relative weekdays, and period anchors" {
+    assert dtt("tomorrow").title == "Thu Nov 26, 2026"
+    assert dtt("yesterday").title == "Tue Nov 24, 2026"
+    assert dtt("november 2024").title == "Fri Nov 1, 2024"
+    assert dtt("nov 2024").title == "Fri Nov 1, 2024"
+    assert dtt("november 15").title == "Sun Nov 15, 2026"
+    assert dtt("nov 15 2024").title == "Fri Nov 15, 2024"
+    assert dtt("nov 15, 2024").title == "Fri Nov 15, 2024"
+    assert dtt("dec 25th 2026").title == "Fri Dec 25, 2026"
+    assert dtt("15 nov 2024").title == "Fri Nov 15, 2024"
+    assert dtt("25th december 2026").title == "Fri Dec 25, 2026"
+    assert dtt("4 july").title == "Sat Jul 4, 2026"
+    assert dtt("christmas").title == "Fri Dec 25, 2026"
+    assert dtt("xmas").title == "Fri Dec 25, 2026"
+    assert dtt("new year's day 2027").title == "Fri Jan 1, 2027"
+    assert dtt("new year's eve").title == "Thu Dec 31, 2026"
+    assert dtt("nye").title == "Thu Dec 31, 2026"
+    assert dtt("halloween").title == "Sat Oct 31, 2026"
+    assert dtt("valentines").title == "Sat Feb 14, 2026"
+    assert dtt("thanksgiving").title == "Thu Nov 26, 2026"
+    assert dtt("next friday").title == "Fri Nov 27, 2026"
+    assert dtt("last monday").title == "Mon Nov 23, 2026"
+    assert dtt("this wednesday").title == "Wed Nov 25, 2026"
+    assert dtt("start of month").title == "Sun Nov 1, 2026"
+    assert dtt("end of month").title == "Mon Nov 30, 2026"
+    assert dtt("start of year").title == "Thu Jan 1, 2026"
+    assert dtt("end of year").title == "Thu Dec 31, 2026"
+    assert dtt("start of week").title == "Mon Nov 23, 2026"
+    assert dtt("end of week").title == "Sun Nov 29, 2026"
+}
+
+test "date shifts with month-end clamping, business days, ago, from now, and calendar info queries" {
+    let clamp = dtt("jan 31 2026 + 1 month")
+    assert clamp.title == "Sat Feb 28, 2026"
+    assert clamp.copy_text == "2026-02-28"
+    assert dtt("2024-01-31 + 1 month").copy_text == "2024-02-29"
+    assert dtt("2026-11-27 + 1 business day").copy_text == "2026-11-30"
+    assert dtt("2026-11-30 - 1 business day").copy_text == "2026-11-27"
+    assert dtt_dec7("30 days ago").copy_text == "2026-11-07"
+    assert dtt_dec7("in 2 weeks").copy_text == "2026-12-21"
+    assert dtt_dec7("14 days from now").copy_text == "2026-12-21"
+    assert dtt("10 days from dec 25 2026").copy_text == "2027-01-04"
+
+    let dow = dtt("what day is dec 25 2026")
+    assert dow.title == "Friday"
+    assert dow.subtitle == "December 25, 2026  ·  Week 52"
+    assert dow.copy_text == "Friday"
+    assert dtt("day of week 2024-02-29").title == "Thursday"
+
+    assert dtt_dec7("week number").title == "Week 50"
+    assert dtt_dec7("current week").title == "Week 50"
+    assert dtt_dec7("day of year").title == "Day 341 of 365"
+    assert dtt("is 2028 a leap year").title == "Yes"
+    assert dtt("is 2026 a leap year?").title == "No"
+    assert dtt("is 1900 a leap year").title == "No"
+    assert dtt("is 2000 a leap year").title == "Yes"
+    assert dtt_rejects("is a leap year") && dtt_rejects("is a leap year?")
+    assert dtt_rejects("is leap year") && dtt_rejects("is leap year?")
+}
+
+test "dt_timestamp_answer uses floor division for negative epoch milliseconds" {
+    assert dt_timestamp_answer(-1, true, 0, 0) is .Some(DateTimeAnswer { title: "Wed Dec 31, 1969 23:59:59", subtitle: "1969-12-31 23:59:59 UTC  ·  just now", copy_text: "1969-12-31T23:59:59.999Z", .. })
+    assert dt_timestamp_answer(-500, true, 0, 0) is .Some(DateTimeAnswer { title: "Wed Dec 31, 1969 23:59:59", copy_text: "1969-12-31T23:59:59.500Z", .. })
+    assert dt_timestamp_answer(-1000, true, 0, 0) is .Some(DateTimeAnswer { title: "Wed Dec 31, 1969 23:59:59", copy_text: "1969-12-31T23:59:59Z", .. })
+    assert dt_timestamp_answer(-1500, true, 0, 0) is .Some(DateTimeAnswer { title: "Wed Dec 31, 1969 23:59:58", copy_text: "1969-12-31T23:59:58.500Z", .. })
+    assert dt_timestamp_answer(0, true, 0, 0) is .Some(DateTimeAnswer { title: "Thu Jan 1, 1970 00:00:00", copy_text: "1970-01-01T00:00:00Z", .. })
+    assert dt_timestamp_answer(500, true, 0, 0) is .Some(DateTimeAnswer { title: "Thu Jan 1, 1970 00:00:00", copy_text: "1970-01-01T00:00:00.500Z", .. })
+    assert dt_timestamp_answer(1000, true, 0, 0) is .Some(DateTimeAnswer { title: "Thu Jan 1, 1970 00:00:01", copy_text: "1970-01-01T00:00:01Z", .. })
+    assert dtt_at("1969-12-31T23:59:59.500Z", 0, 0).copy_text == "1969-12-31T23:59:59.500Z"
+}

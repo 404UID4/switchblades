@@ -1,0 +1,209 @@
+/// Unit tests for inline colour answers: every notation, OKLCH math, WCAG contrast and rejection.
+namespace switchblade
+
+priv fn color_answer(query: str) -> ColorAnswer {
+    if eval_color(query) is .Some(ans) {
+        return ans
+    }
+    color_from_rgba(1, 2, 3, 4)
+}
+
+priv fn color_rejects(query: str) -> bool {
+    eval_color(query) is .None
+}
+
+priv fn color_rgb_is(query: str, r: u8, g: u8, b: u8, a: u8) -> bool {
+    if eval_color(query) is .Some(ans) {
+        ans.r == r && ans.g == g && ans.b == b && ans.a == a && !ans.is_contrast
+    } else {
+        false
+    }
+}
+
+priv fn color_close(x: f64, want: f64, tol: f64) -> bool {
+    (x - want).abs() <= tol
+}
+
+test "six-digit hex shows every notation with hex as title and copy text" {
+    let a = color_answer("#2E3440")
+    assert a.r == 46
+    assert a.g == 52
+    assert a.b == 64
+    assert a.a == 255
+    assert a.hex == "#2E3440"
+    assert a.title == "#2E3440"
+    assert a.copy_text == "#2E3440"
+    assert a.rgb_str == "rgb(46, 52, 64)"
+    assert a.hsl_str == "hsl(220, 16%, 22%)"
+    assert a.oklch_str == "oklch(32.44% 0.0229 264.18)"
+    assert a.subtitle == "rgb(46, 52, 64)  ·  hsl(220, 16%, 22%)  ·  oklch(32.44% 0.0229 264.18)"
+    assert !a.is_contrast
+}
+
+test "hex input is case-insensitive and trimmed" {
+    assert color_answer("#2e3440").hex == "#2E3440"
+    assert color_answer("  #2E3440  ").hex == "#2E3440"
+}
+
+test "short hex expands each digit" {
+    let a = color_answer("#fff")
+    assert a.hex == "#FFFFFF"
+    assert a.rgb_str == "rgb(255, 255, 255)"
+    assert a.hsl_str == "hsl(0, 0%, 100%)"
+    assert a.oklch_str == "oklch(100% 0 0)"
+    assert color_answer("#000").oklch_str == "oklch(0% 0 0)"
+    assert color_rgb_is("#abc", 170, 187, 204, 255)
+    assert color_rgb_is("#f008", 255, 0, 0, 136)
+}
+
+test "eight-digit hex carries alpha into every notation" {
+    let a = color_answer("#ff000080")
+    assert a.a == 128
+    assert a.hex == "#FF000080"
+    assert a.title == "#FF000080"
+    assert a.rgb_str == "rgba(255, 0, 0, 0.5)"
+    assert a.hsl_str == "hsla(0, 100%, 50%, 0.5)"
+    assert a.oklch_str == "oklch(62.8% 0.2577 29.23 / 0.5)"
+}
+
+test "rgb input in comma, space and slash forms" {
+    let a = color_answer("rgb(46, 52, 64)")
+    assert a.title == "#2E3440"
+    assert a.copy_text == "#2E3440"
+    assert a.hsl_str == "hsl(220, 16%, 22%)"
+    assert color_rgb_is("rgb(46,52,64)", 46, 52, 64, 255)
+    assert color_rgb_is("rgb(46 52 64)", 46, 52, 64, 255)
+    assert color_rgb_is("RGB(46, 52, 64)", 46, 52, 64, 255)
+    assert color_rgb_is("rgba(255, 0, 0, 0.5)", 255, 0, 0, 128)
+    assert color_rgb_is("rgb(255 0 0 / 50%)", 255, 0, 0, 128)
+    assert color_rgb_is("rgb(100%, 50%, 0%)", 255, 128, 0, 255)
+    assert color_answer("rgba(255, 0, 0, 0.5)").hex == "#FF000080"
+}
+
+test "hsl input converts to hex" {
+    let a = color_answer("hsl(220, 16%, 22%)")
+    assert a.title == "#2F3541"
+    assert a.copy_text == "#2F3541"
+    assert color_rgb_is("hsl(0, 100%, 50%)", 255, 0, 0, 255)
+    assert color_rgb_is("hsl(120 100% 25%)", 0, 128, 0, 255)
+    assert color_rgb_is("hsl(480, 100%, 25%)", 0, 128, 0, 255)
+    assert color_rgb_is("hsl(-240, 100%, 25%)", 0, 128, 0, 255)
+    assert color_rgb_is("hsla(240, 100%, 50%, 0.5)", 0, 0, 255, 128)
+}
+
+test "oklch input converts through OKLab to sRGB" {
+    let a = color_answer("oklch(0.65 0.15 250)")
+    assert a.title == "#3A93E6"
+    assert a.copy_text == "#3A93E6"
+    assert a.oklch_str == "oklch(64.94% 0.15 250.04)"
+    assert color_rgb_is("oklch(65% 0.15 250)", 58, 147, 230, 255)
+    assert color_rgb_is("oklch(0.6279 0.2577 29.23)", 255, 0, 0, 255)
+    assert color_rgb_is("oklch(1 0 0)", 255, 255, 255, 255)
+    assert color_rgb_is("oklch(0 0 0)", 0, 0, 0, 255)
+    assert color_rgb_is("oklch(0.65 0.15 250 / 0.5)", 58, 147, 230, 128)
+}
+
+test "cube root and atan2 match reference values" {
+    assert cbrt_f64(27.0) == 3.0
+    assert cbrt_f64(0.0) == 0.0
+    assert color_close(cbrt_f64(-8.0), -2.0, 0.000000000001)
+    assert color_close(cbrt_f64(0.3), 0.6694329500821248, 0.000000000001)
+    assert color_close(cbrt_f64(1000000.0), 100.0, 0.000000001)
+    assert color_close(atan2_f64(1.0, 1.0), 0.7853981633974483, 0.000000000001)
+    assert color_close(atan2_f64(1.0, -1.0), 2.356194490192345, 0.000000000001)
+    assert color_close(atan2_f64(-1.0, -1.0), -2.356194490192345, 0.000000000001)
+    assert color_close(atan2_f64(-0.5, 2.0), -0.24497866312686414, 0.000000000001)
+    assert color_close(atan2_f64(3.0, 0.4), 1.4382447944982226, 0.000000000001)
+    assert color_close(atan2_f64(1.0, 0.0), 1.5707963267948966, 0.000000000001)
+    assert atan2_f64(0.0, 0.0) == 0.0
+}
+
+test "translucent contrast composites alpha over backdrop and out-of-gamut oklch preserves lightness" {
+    let half = color_answer("rgba(255,255,255,0.5) on #000000")
+    assert half.is_contrast
+    assert half.title == "5.31:1  ·  AA"
+    let clear = color_answer("#00000000 on #ffffff")
+    assert clear.is_contrast
+    assert clear.title == "1:1  ·  Fail"
+    let oog = color_answer("oklch(0.7 0.4 150)")
+    assert std.text.starts_with(oog.oklch_str, "oklch(70.") || std.text.starts_with(oog.oklch_str, "oklch(69.")
+}
+
+test "white on black is 21 to 1, AAA" {
+    let c = color_answer("#ffffff on #000000")
+    assert c.is_contrast
+    assert c.title == "21:1  ·  AAA"
+    assert c.subtitle == "#FFFFFF on #000000"
+    assert c.copy_text == "21:1 (AAA)"
+    assert c.r == 255
+    assert c.r2 == 0
+    assert c.g2 == 0
+    assert c.b2 == 0
+    assert c.hex == "#FFFFFF"
+}
+
+test "contrast grades follow WCAG thresholds" {
+    let gray = color_answer("#777777 vs #ffffff")
+    assert gray.is_contrast
+    assert gray.title == "4.47:1  ·  AA Large"
+    assert gray.copy_text == "4.47:1 (AA Large)"
+    assert color_answer("#767676 vs #ffffff").title == "4.54:1  ·  AA"
+    assert color_answer("#595959 on #fff").title == "7:1  ·  AAA"
+    assert color_answer("#888 #fff").title == "3.54:1  ·  AA Large"
+    assert color_answer("#aaa on #fff").title == "2.32:1  ·  Fail"
+    assert color_answer("#2E3440 on #D8DEE9").title == "9.24:1  ·  AAA"
+}
+
+test "contrast pairs accept functional colours on either side" {
+    let c = color_answer("rgb(255 255 255) on hsl(0, 0%, 0%)")
+    assert c.is_contrast
+    assert c.title == "21:1  ·  AAA"
+    let d = color_answer("#000 rgb(255, 255, 255)")
+    assert d.is_contrast
+    assert d.subtitle == "#000000 on #FFFFFF"
+    assert d.r2 == 255
+}
+
+test "plain words, numbers, paths and malformed colours are rejected" {
+    assert color_rejects("#12")
+    assert color_rejects("#12345")
+    assert color_rejects("#1234567")
+    assert color_rejects("#ggg")
+    assert color_rejects("hello")
+    assert color_rejects("123")
+    assert color_rejects("123456")
+    assert color_rejects("fff")
+    assert color_rejects("")
+    assert color_rejects("/usr/local/bin")
+    assert color_rejects("rgb(300,0,0)")
+    assert color_rejects("rgb(1, 2)")
+    assert color_rejects("rgb(1, 2, 3, 4, 5)")
+    assert color_rejects("rgb(1, 2 3)")
+    assert color_rejects("rgb(1 2 3 4)")
+    assert color_rejects("rgb(1, 2, 3")
+    assert color_rejects("rgb(-1, 0, 0)")
+    assert color_rejects("rgba(1, 2, 3, 2)")
+    assert color_rejects("rgb(1e2, 0, 0)")
+    assert color_rejects("hsl(10, 120%, 50%)")
+    assert color_rejects("oklch(1.5 0.1 20)")
+    assert color_rejects("oklch(0.5 -0.1 20)")
+    assert color_rejects("#fff on")
+    assert color_rejects("#fff on hello")
+    assert color_rejects("hello on #fff")
+    assert color_rejects("#fff and #000")
+}
+
+test "common CSS named colours parse with exact lowercase matching and work in contrast pairs" {
+    assert color_answer("red").hex == "#FF0000"
+    assert color_answer("  Coral  ").hex == "#FF7F50"
+    assert color_answer("rebeccapurple").hex == "#663399"
+    assert color_rgb_is("dodgerblue", 30, 144, 255, 255)
+    assert color_rgb_is("charcoal", 54, 69, 79, 255)
+    assert color_rgb_is("grey", 128, 128, 128, 255)
+    assert color_rgb_is("gray", 128, 128, 128, 255)
+    assert color_rgb_is("tan", 210, 180, 140, 255)
+    assert color_answer("white on black").title == "21:1  ·  AAA"
+    assert color_rejects("reddish")
+    assert color_rejects("re")
+    assert color_rejects("safari")
+}

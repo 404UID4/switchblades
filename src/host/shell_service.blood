@@ -1,0 +1,197 @@
+/// Swappable OS shell, URL/file-opening, process execution, Quick Look, picker, and image-encoding service.
+/// Callers depend on `Shell` so demo/headless runs and tests never spawn processes or open external apps.
+namespace switchblade
+
+/// External URL/path opening, editor/terminal launch, short-lived process runs, pickers, and PNG transcoding.
+pub service Shell {
+    fn open_url(url: str) -> bool
+    fn open_path(path: str, reveal: bool) -> bool
+    fn open_in_editor(path: str)
+    fn open_in_terminal(path: str)
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool
+    fn quicklook(host: HostHandle, path: str) -> bool
+    fn pick_color(host: HostHandle) -> bool
+    fn pick_import(host: HostHandle) -> str
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool
+}
+
+priv fn shell_run_status_ok(cmd: std.sys.Command) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(cmd)?
+    !out.timed_out && (out.status == std.sys.Exit.Code { code: 0 })
+}
+
+priv fn shell_exec_timeout_ok(prog: str, proc_args: Vec<str>, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    if prog.len() == 0 { return false }
+    let cmd = std.sys.command(prog)
+    for arg in proc_args { std.sys.arg(mut cmd, arg) }
+    let capped_ms = if timeout_ms == 0 { 3000 } else if timeout_ms > 120_000 { 120_000 } else { timeout_ms }
+    std.sys.timeout(mut cmd, capped_ms * 1_000_000)
+    shell_run_status_ok(cmd) ?? false
+}
+
+priv fn shell_exec_ok(prog: str, proc_args: Vec<str>) -> bool needs { std.sys.Process } {
+    shell_exec_timeout_ok(prog, proc_args, 3000)
+}
+
+priv fn shell_open_file_with(file_path: str, app_path: str) -> bool needs { switchblade_host.DesktopHost } {
+    if file_path.len() == 0 || app_path.len() == 0 { return false }
+    let fb = std.bytes.of_str(file_path)
+    let ab = std.bytes.of_str(app_path)
+    switchblade_host.DesktopHost.open_file_with(fb.view_of(), ab.view_of()) != 0
+}
+
+priv fn shell_open_app_url_ok(path: str) -> bool needs { switchblade_host.DesktopHost, std.sys.Fs } {
+    if !app_url_path_allowed(path) { return false }
+    let b = std.bytes.of_str(path)
+    switchblade_host.DesktopHost.open_app_url(b.view_of()) != 0
+}
+
+/// `Shell` backed by `DesktopHost`, `std.sys.Fs`, and `std.sys.Process`.
+pub layer Shell.Live: Shell needs { switchblade_host.DesktopHost, std.sys.Fs, std.sys.Process } {
+    fn open_url(url: str) -> bool {
+        let trimmed = std.text.trim(url).clone()
+        if !open_url_allowed(trimmed) { return false }
+        let b = std.bytes.of_str(trimmed)
+        switchblade_host.DesktopHost.open_url(b.view_of()) != 0
+    }
+
+    fn open_path(path: str, reveal: bool) -> bool {
+        if path.len() == 0 { return false }
+        if std.os.windows() {
+            // Files open/reveal only when they are absolute and exist; ShellExecute gets a real path,
+            // never a relative name resolved against Switchblade's own working directory.
+            if !windows_path_absolute(path) || !(std.sys.Fs.exists(path) ?? false) { return false }
+            let ok = {
+                if reveal { shell_open_file_with(path, WIN_FILE_ACTION_REVEAL) } else { shell_open_app_url_ok(path) }
+            }
+            return ok
+        }
+        if !path.contains("://") && !(std.sys.Fs.exists(path) ?? false) { return false }
+        if host_is_linux() {
+            shell_open_app_url_ok(if reveal { path_parent_dir(path) } else { path.clone() })
+        } else {
+            shell_exec_ok("/usr/bin/open", if reveal { ["-R", path.clone()] } else { [path.clone()] })
+        }
+    }
+
+    fn open_in_editor(path: str) {
+        if !editor_or_terminal_path_ok(path) { return () }
+        if std.os.windows() {
+            let _ = shell_open_file_with(path, WIN_FILE_ACTION_EDIT)
+            return ()
+        }
+        if host_is_linux() {
+            let d = "$"
+            let sh = "ed=\"${d}{VISUAL:-${d}EDITOR}\"; if [ -n \"${d}ed\" ]; then bin=\"${d}{ed%% *}\"; base=\"${d}{bin##*/}\"; case \"${d}base\" in nvim|vim|vi|hx|helix|nano|micro|kak|ne) if [ -n \"${d}TERMINAL\" ] && command -v \"${d}TERMINAL\" >/dev/null 2>&1; then nohup \"${d}TERMINAL\" -e ${d}ed \"${d}1\" >/dev/null 2>&1 & exit 0; fi; for t in xdg-terminal-exec ghostty kitty alacritty foot wezterm konsole gnome-terminal xterm; do if command -v \"${d}t\" >/dev/null 2>&1; then case \"${d}t\" in xdg-terminal-exec|foot) nohup \"${d}t\" ${d}ed \"${d}1\" >/dev/null 2>&1 & ;; wezterm) nohup \"${d}t\" start -- ${d}ed \"${d}1\" >/dev/null 2>&1 & ;; gnome-terminal) nohup \"${d}t\" -- ${d}ed \"${d}1\" >/dev/null 2>&1 & ;; *) nohup \"${d}t\" -e ${d}ed \"${d}1\" >/dev/null 2>&1 & ;; esac; exit 0; fi; done ;; *) if command -v \"${d}bin\" >/dev/null 2>&1; then nohup ${d}ed \"${d}1\" >/dev/null 2>&1 & exit 0; fi ;; esac; fi; nohup xdg-open \"${d}1\" >/dev/null 2>&1 &"
+            let _ = shell_exec_ok("/bin/sh", ["-c", sh, "_", path.clone()])
+        } else {
+            let _ = shell_exec_ok("/usr/bin/open", ["-t", path.clone()])
+        }
+    }
+
+    fn open_in_terminal(path: str) {
+        if !editor_or_terminal_path_ok(path) { return () }
+        if std.os.windows() {
+            let _ = shell_open_file_with(path, WIN_FILE_ACTION_TERMINAL)
+            return ()
+        }
+        if host_is_linux() {
+            let d = "$"
+            let sh = "dir=\"${d}1\"; [ -d \"${d}dir\" ] || dir=\"${d}(dirname \"${d}dir\")\"; cd \"${d}dir\" && if [ -n \"${d}TERMINAL\" ]; then nohup \"${d}TERMINAL\" >/dev/null 2>&1 & else for t in xdg-terminal-exec ghostty kitty alacritty foot wezterm konsole gnome-terminal xterm; do if command -v \"${d}t\" >/dev/null 2>&1; then nohup \"${d}t\" >/dev/null 2>&1 & break; fi; done; fi"
+            let _ = shell_exec_ok("/bin/sh", ["-c", sh, "_", path.clone()])
+        } else {
+            let _ = shell_exec_ok("/usr/bin/open", ["-a", "Terminal", path.clone()])
+        }
+    }
+
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool {
+        shell_exec_ok(prog, proc_args)
+    }
+
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool {
+        shell_exec_timeout_ok(program, arguments, timeout_ms)
+    }
+
+    fn quicklook(host: HostHandle, path: str) -> bool {
+        if path.len() == 0 && !std.os.windows() { return false }
+        let b = std.bytes.of_str(path)
+        switchblade_host.DesktopHost.quicklook(host.raw, b.view_of()) != 0
+    }
+
+    fn pick_color(host: HostHandle) -> bool {
+        switchblade_host.DesktopHost.pick_color(host.raw) != 0
+    }
+
+    fn pick_import(host: HostHandle) -> str {
+        if host.raw == 0 { return "" }
+        let cap: u64 = LAUNCHER_IMPORT_MAX_INPUT_BYTES + LAUNCHER_IMPORT_PREFIX_BYTES
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+        let n = {
+            let dst: [u8] = buf.slice_mut(0, cap)
+            switchblade_host.DesktopHost.pick_import(host.raw, mut dst)
+        }
+        if n == 0 {
+            ""
+        } else if n < 0 {
+            "ERROR"
+        } else {
+            let len = n.to_u64()
+            if len > cap {
+                "ERROR"
+            } else {
+                launcher_import_decode_framed(buf.view_range(0, len))
+            }
+        }
+    }
+
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool {
+        let review = std.bytes.of_str(plan.review)
+        switchblade_host.DesktopHost.import_review(host.raw, review.view_of(), plan.ready, plan.skipped, if expanding { 1 } else { 0 }) != 0
+    }
+
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget {
+        if host.raw == 0 { return OpenDialogTarget {} }
+        open_dialog_decode_target(switchblade_host.DesktopHost.open_dialog_status(host.raw))
+    }
+
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool {
+        if host.raw == 0 || expected_seq == 0 || !open_dialog_path_valid(path) { return false }
+        let b = std.bytes.of_str(path)
+        switchblade_host.DesktopHost.open_dialog_use(host.raw, expected_seq, b.view_of()) != 0
+    }
+
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        if host.raw == 0 || req_id == 0 || data.len() == 0 || dest_path.len() == 0 { return false }
+        let pb = std.bytes.of_str(dest_path)
+        switchblade_host.DesktopHost.image_to_png(host.raw, req_id, data, max_w, max_h, pb.view_of()) != 0
+    }
+}
+
+/// Demo `Shell` layer that accepts opens/processes without touching the OS and refuses interactive pickers.
+pub layer Shell.Demo: Shell {
+    fn open_url(url: str) -> bool { let _ = url; true }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; true }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) { let _ = path }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; true }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; true }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; true }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; true }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host
+        let _ = req_id
+        let _ = data
+        let _ = max_w
+        let _ = max_h
+        let _ = dest_path
+        false
+    }
+}

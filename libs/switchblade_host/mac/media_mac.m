@@ -1,0 +1,535 @@
+// Media transport and Now Playing for Switchblade (libs/switchblade_host/mac/media_mac.m): MediaRemote first
+// (private but dlopen-able, no TCC grant), then the running Music/Spotify app over AppleScript,
+// then a single active-tab sweep of a running Brave/Chrome/Safari for a media page. Reads run on a
+// background queue with one bounded wait, last-wins, so the panel never blocks and never polls at
+// 1 Hz. Transport prefers MRMediaRemoteSendCommand and falls back to the HID media keys.
+#import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// IOKit publishes the NX media key codes; the plain __APPLE__ SDK provides them inline.
+#include <IOKit/hidsystem/ev_keymap.h>
+#include "switchblade_internal.h"
+#include "switchblade_mac_util.h"
+
+#define MEDIA_TSV_CAP      4096u
+#define MEDIA_ART_MAX_PX   128u
+#define MEDIA_WAIT_MS      300
+#define MEDIA_FIELD_MAX    192u
+#define MEDIA_PATH_MAX     512u
+
+// ============================================================================
+// MediaRemote.framework, loaded once and never required
+// ============================================================================
+typedef Boolean (*MRMediaSendFn)(int32_t command, CFDictionaryRef options);
+typedef void (*MRMediaInfoFn)(dispatch_queue_t queue, void (^block)(CFDictionaryRef info));
+typedef void (*MRMediaPlayingFn)(dispatch_queue_t queue, void (^block)(Boolean playing));
+typedef void (*MRMediaPidFn)(dispatch_queue_t queue, void (^block)(int32_t pid));
+
+static MRMediaSendFn    g_mr_send = NULL;
+static MRMediaInfoFn    g_mr_info = NULL;
+static MRMediaPlayingFn g_mr_playing = NULL;
+static MRMediaPidFn     g_mr_pid = NULL;
+
+static void media_load_mediaremote(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
+        if (!h) return;
+        g_mr_send = (MRMediaSendFn)dlsym(h, "MRMediaRemoteSendCommand");
+        g_mr_info = (MRMediaInfoFn)dlsym(h, "MRMediaRemoteGetNowPlayingInfo");
+        g_mr_playing = (MRMediaPlayingFn)dlsym(h, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
+        g_mr_pid = (MRMediaPidFn)dlsym(h, "MRMediaRemoteGetNowPlayingApplicationPID");
+    });
+}
+
+// The MediaRemote dictionary keys are their own names; the framework exports them as data symbols
+// only in some builds, so the literals keep this file load-order independent.
+static NSString *const kMediaTitle = @"kMRMediaRemoteNowPlayingInfoTitle";
+static NSString *const kMediaArtist = @"kMRMediaRemoteNowPlayingInfoArtist";
+static NSString *const kMediaAlbum = @"kMRMediaRemoteNowPlayingInfoAlbum";
+static NSString *const kMediaDuration = @"kMRMediaRemoteNowPlayingInfoDuration";
+static NSString *const kMediaElapsed = @"kMRMediaRemoteNowPlayingInfoElapsedTime";
+static NSString *const kMediaArtwork = @"kMRMediaRemoteNowPlayingInfoArtworkData";
+
+// ============================================================================
+// The snapshot every path fills, and the one TSV row it becomes
+// ============================================================================
+typedef struct {
+    char status[16];
+    char app[MEDIA_FIELD_MAX];
+    char bundle[MEDIA_FIELD_MAX];
+    char title[MEDIA_FIELD_MAX];
+    char artist[MEDIA_FIELD_MAX];
+    char album[MEDIA_FIELD_MAX];
+    int64_t pos_ms;
+    int64_t dur_ms;
+    char art_path[MEDIA_PATH_MAX];
+} MediaSnap;
+
+static void media_snap_reset(MediaSnap *s) {
+    memset(s, 0, sizeof(*s));
+    snprintf(s->status, sizeof(s->status), "%s", "stopped");
+}
+
+// "playing", "paused" or "stopped" from a script or MediaRemote word.
+static void media_status_word(const char *raw, char *out, size_t cap) {
+    if (!raw || !raw[0]) {
+        snprintf(out, cap, "%s", "stopped");
+        return;
+    }
+    if (strcmp(raw, "playing") == 0 || strcmp(raw, "Playing") == 0 ||
+        strcmp(raw, "fast forwarding") == 0 || strcmp(raw, "rewinding") == 0) {
+        snprintf(out, cap, "%s", "playing");
+    } else if (strcmp(raw, "paused") == 0 || strcmp(raw, "Paused") == 0) {
+        snprintf(out, cap, "%s", "paused");
+    } else {
+        snprintf(out, cap, "%s", "stopped");
+    }
+}
+
+static void media_snap_tsv(const MediaSnap *s, NSMutableString *out) {
+    [out appendFormat:@"NOW\t%s\t%s\t%s\t%s\t%s\t%s\t%lld\t%lld\t%s\n",
+        s->status, s->app, s->bundle, s->title, s->artist, s->album,
+        (long long)s->pos_ms, (long long)s->dur_ms, s->art_path];
+}
+
+// ============================================================================
+// Artwork: at most 128x128 PNG, 0600, named from the artwork bytes so a repeat is free
+// ============================================================================
+static void media_save_artwork(NSData *data, NSString *dir, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!data || data.length == 0 || dir.length == 0) return;
+
+    uint64_t h = g2_fnv1a64_nonzero(data.bytes, (size_t)data.length);
+    NSString *path = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"np-%016llx.png", (unsigned long long)h]];
+    const char *fs_path = path.fileSystemRepresentation;
+    if (!fs_path) return;
+
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        snprintf(out, cap, "%s", fs_path);
+        return;
+    }
+
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data,
+        (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCGImageSourceShouldCache: @NO });
+    if (!src) return;
+    NSDictionary *opts = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MEDIA_ART_MAX_PX),
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceShouldCache: @NO,
+        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @NO,
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!img) return;
+
+    NSData *png = g2_encode_cgimage(img, CFSTR("public.png"));
+    CGImageRelease(img);
+    if (png.length > 0 &&
+        switchblade_mac_write_private_file((const uint8_t *)fs_path, strlen(fs_path),
+                                    (const uint8_t *)png.bytes, png.length)) {
+        snprintf(out, cap, "%s", fs_path);
+    }
+}
+
+// ============================================================================
+// Step 1: MediaRemote (bounded wait, ARC-owned per-call probe so overlapping or late callbacks never race)
+// ============================================================================
+@interface Gui2MediaProbe : NSObject {
+@public
+    pthread_mutex_t mu;
+    bool    closed;
+    bool    got_playing;
+    bool    got_pid;
+    Boolean playing;
+    int32_t pid;
+    int64_t pos_ms;
+    int64_t dur_ms;
+    char    title[MEDIA_FIELD_MAX];
+    char    artist[MEDIA_FIELD_MAX];
+    char    album[MEDIA_FIELD_MAX];
+    char    art_path[MEDIA_PATH_MAX];
+}
+@end
+
+@implementation Gui2MediaProbe
+- (instancetype)init {
+    if ((self = [super init])) {
+        pthread_mutex_init(&mu, NULL);
+    }
+    return self;
+}
+- (void)dealloc {
+    pthread_mutex_destroy(&mu);
+}
+@end
+
+static double media_number(NSDictionary *info, NSString *key) {
+    id v = [info objectForKey:key];
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v doubleValue];
+    if ([v isKindOfClass:[NSString class]]) return [(NSString *)v doubleValue];
+    return 0.0;
+}
+
+static NSString *media_text(NSDictionary *info, NSString *key) {
+    id v = [info objectForKey:key];
+    if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    return @"";
+}
+
+static void media_app_from_pid(int32_t pid, char *app, size_t app_cap, char *bundle, size_t bundle_cap) {
+    if (pid <= 0) return;
+    NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    if (!ra) return;
+    g2_copy_tsv_field(ra.localizedName ?: @"", app, app_cap);
+    g2_copy_tsv_field(ra.bundleIdentifier ?: @"", bundle, bundle_cap);
+}
+
+static bool media_mr_snapshot(MediaSnap *snap, NSString *art_dir) {
+    media_load_mediaremote();
+    if (!g_mr_info) return false;
+
+    Gui2MediaProbe *p = [[Gui2MediaProbe alloc] init];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+    g_mr_info(q, ^(CFDictionaryRef info) {
+        @autoreleasepool {
+            NSDictionary *dict = info ? (__bridge NSDictionary *)info : nil;
+            if (dict) {
+                NSString *title = media_text(dict, kMediaTitle);
+                NSString *artist = media_text(dict, kMediaArtist);
+                NSString *album = media_text(dict, kMediaAlbum);
+                double dur = media_number(dict, kMediaDuration);
+                double pos = media_number(dict, kMediaElapsed);
+                char art[MEDIA_PATH_MAX];
+                art[0] = '\0';
+                id art_data = [dict objectForKey:kMediaArtwork];
+                if ([art_data isKindOfClass:[NSData class]]) {
+                    media_save_artwork((NSData *)art_data, art_dir, art, sizeof(art));
+                }
+                pthread_mutex_lock(&p->mu);
+                if (!p->closed) {
+                    g2_copy_tsv_field(title, p->title, sizeof(p->title));
+                    g2_copy_tsv_field(artist, p->artist, sizeof(p->artist));
+                    g2_copy_tsv_field(album, p->album, sizeof(p->album));
+                    p->dur_ms = dur > 0.0 ? (int64_t)(dur * 1000.0) : 0;
+                    p->pos_ms = pos > 0.0 ? (int64_t)(pos * 1000.0) : 0;
+                    memcpy(p->art_path, art, sizeof(p->art_path));
+                }
+                pthread_mutex_unlock(&p->mu);
+            }
+        }
+        dispatch_semaphore_signal(sem);
+    });
+
+    if (g_mr_playing) {
+        g_mr_playing(q, ^(Boolean playing) {
+            pthread_mutex_lock(&p->mu);
+            if (!p->closed) {
+                p->playing = playing;
+                p->got_playing = true;
+            }
+            pthread_mutex_unlock(&p->mu);
+            dispatch_semaphore_signal(sem);
+        });
+    } else {
+        dispatch_semaphore_signal(sem);
+    }
+
+    if (g_mr_pid) {
+        g_mr_pid(q, ^(int32_t pid) {
+            pthread_mutex_lock(&p->mu);
+            if (!p->closed) {
+                p->pid = pid;
+                p->got_pid = true;
+            }
+            pthread_mutex_unlock(&p->mu);
+            dispatch_semaphore_signal(sem);
+        });
+    } else {
+        dispatch_semaphore_signal(sem);
+    }
+
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)MEDIA_WAIT_MS * NSEC_PER_MSEC);
+    for (int i = 0; i < 3; i++) {
+        if (dispatch_semaphore_wait(sem, deadline) != 0) break;
+    }
+
+    pthread_mutex_lock(&p->mu);
+    p->closed = true;
+    memcpy(snap->title, p->title, sizeof(snap->title));
+    memcpy(snap->artist, p->artist, sizeof(snap->artist));
+    memcpy(snap->album, p->album, sizeof(snap->album));
+    snap->pos_ms = p->pos_ms;
+    snap->dur_ms = p->dur_ms;
+    memcpy(snap->art_path, p->art_path, sizeof(snap->art_path));
+    Boolean got_playing = p->got_playing;
+    Boolean playing = p->playing;
+    int32_t pid = p->got_pid ? p->pid : 0;
+    pthread_mutex_unlock(&p->mu);
+
+    if (got_playing) {
+        media_status_word(playing ? "playing" : "paused", snap->status, sizeof(snap->status));
+    }
+    media_app_from_pid(pid, snap->app, sizeof(snap->app), snap->bundle, sizeof(snap->bundle));
+    return snap->title[0] != '\0';
+}
+
+// ============================================================================
+// Step 2: the running Music or Spotify app over AppleScript (silently ignores a -1743 denial)
+// ============================================================================
+typedef struct {
+    bool    ok;
+    char    status[16];
+    char    title[MEDIA_FIELD_MAX];
+    char    artist[MEDIA_FIELD_MAX];
+    char    album[MEDIA_FIELD_MAX];
+    int64_t pos_ms;
+    int64_t dur_ms;
+} ScriptMedia;
+
+static dispatch_queue_t media_script_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = g2_serial_queue("switchblade.media.script", QOS_CLASS_USER_INITIATED);
+    });
+    return q;
+}
+
+static NSString *media_run_script(NSString *source) {
+    if (source.length == 0) return @"";
+    __block NSString *result = @"";
+    dispatch_sync(media_script_queue(), ^{
+        @autoreleasepool {
+            NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
+            if (!script) return;
+            NSDictionary *err = nil;
+            NSAppleEventDescriptor *desc = [script executeAndReturnError:&err];
+            if (!desc || err) return;
+            NSString *s = [desc stringValue];
+            if (s.length > 0) result = s;
+        }
+    });
+    return result;
+}
+
+static NSString *media_music_source(NSString *app) {
+    return [NSString stringWithFormat:
+        @"with timeout of 4 seconds\n"
+         "tell application \"%@\"\n"
+         "  if it is not running then return \"\"\n"
+         "  try\n"
+         "    set st to (player state as text)\n"
+         "    set tn to (name of current track)\n"
+         "    set ar to (artist of current track)\n"
+         "    set al to (album of current track)\n"
+         "    set p to (player position) as integer\n"
+         "    set d to (duration of current track) as integer\n"
+         "    return st & tab & tn & tab & ar & tab & al & tab & (p as text) & tab & (d as text)\n"
+         "  on error\n"
+         "    return \"\"\n"
+         "  end try\n"
+         "end tell\n"
+         "end timeout", app];
+}
+
+static ScriptMedia media_script_snapshot(NSString *app, bool spotify) {
+    ScriptMedia out;
+    memset(&out, 0, sizeof(out));
+    NSString *raw = media_run_script(media_music_source(app));
+    if (raw.length == 0) return out;
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSArray<NSString *> *f = [trimmed componentsSeparatedByString:@"\t"];
+    if (f.count < 6) return out;
+    media_status_word(f[0].UTF8String, out.status, sizeof(out.status));
+    g2_copy_tsv_field(f[1], out.title, sizeof(out.title));
+    g2_copy_tsv_field(f[2], out.artist, sizeof(out.artist));
+    g2_copy_tsv_field(f[3], out.album, sizeof(out.album));
+    // Both apps report the position in seconds; Spotify's duration is milliseconds, Music's seconds.
+    int64_t pos = (int64_t)[f[4] longLongValue];
+    int64_t dur = (int64_t)[f[5] longLongValue];
+    out.pos_ms = pos > 0 ? pos * 1000 : 0;
+    out.dur_ms = dur > 0 ? (spotify ? dur : dur * 1000) : 0;
+    out.ok = out.title[0] != '\0';
+    return out;
+}
+
+static bool media_try_native_apps(MediaSnap *snap) {
+    NSString *bundles[2] = { @"com.spotify.client", @"com.apple.Music" };
+    NSString *names[2] = { @"Spotify", @"Music" };
+    for (int i = 0; i < 2; i++) {
+        if (!g2_bundle_is_running(bundles[i])) continue;
+        ScriptMedia sm = media_script_snapshot(names[i], i == 0);
+        if (!sm.ok) continue;
+        snprintf(snap->status, sizeof(snap->status), "%s", sm.status);
+        g2_copy_tsv_field(names[i], snap->app, sizeof(snap->app));
+        g2_copy_tsv_field(bundles[i], snap->bundle, sizeof(snap->bundle));
+        memcpy(snap->title, sm.title, sizeof(snap->title));
+        memcpy(snap->artist, sm.artist, sizeof(snap->artist));
+        memcpy(snap->album, sm.album, sizeof(snap->album));
+        snap->pos_ms = sm.pos_ms;
+        snap->dur_ms = sm.dur_ms;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Step 3: the front tab of a running Brave/Chrome/Safari, only when it is a media page
+// ============================================================================
+static NSString *media_tab_source(NSString *app, bool safari) {
+    NSString *title = safari ? @"name of current tab of front window" : @"title of active tab of front window";
+    NSString *url = safari ? @"URL of current tab of front window" : @"URL of active tab of front window";
+    return [NSString stringWithFormat:
+        @"with timeout of 4 seconds\n"
+         "tell application \"%@\"\n"
+         "  if it is not running then return \"\"\n"
+         "  try\n"
+         "    set tn to (%@)\n"
+         "    set u to (%@)\n"
+         "    return tn & tab & u\n"
+         "  on error\n"
+         "    return \"\"\n"
+         "  end try\n"
+         "end tell\n"
+         "end timeout", app, title, url];
+}
+
+static bool media_url_is_playback(NSString *url) {
+    NSString *lower = url.lowercaseString;
+    if (lower.length == 0) return false;
+    return [lower containsString:@"youtube.com/watch"] ||
+           [lower containsString:@"music.youtube.com"] ||
+           [lower containsString:@"open.spotify.com"] ||
+           [lower containsString:@"soundcloud.com"];
+}
+
+static NSString *media_strip_suffix(NSString *title, NSString *suffix) {
+    if (title.length > suffix.length && [title.lowercaseString hasSuffix:suffix.lowercaseString]) {
+        return [title substringToIndex:title.length - suffix.length];
+    }
+    return title;
+}
+
+static bool media_try_browser_tabs(MediaSnap *snap) {
+    NSString *bundles[3] = { @"com.brave.Browser", @"com.google.Chrome", @"com.apple.Safari" };
+    NSString *names[3] = { @"Brave Browser", @"Google Chrome", @"Safari" };
+    for (int i = 0; i < 3; i++) {
+        if (!g2_bundle_is_running(bundles[i])) continue;
+        NSString *raw = media_run_script(media_tab_source(names[i], i == 2));
+        if (raw.length == 0) continue;
+        NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSArray<NSString *> *f = [trimmed componentsSeparatedByString:@"\t"];
+        if (f.count < 2) continue;
+        if (!media_url_is_playback(f[1])) continue;
+        NSString *title = media_strip_suffix(f[0], @" - YouTube");
+        snprintf(snap->status, sizeof(snap->status), "%s", "playing");
+        g2_copy_tsv_field(i == 2 ? @"Safari" : (i == 0 ? @"Brave" : @"Chrome"), snap->app, sizeof(snap->app));
+        g2_copy_tsv_field(bundles[i], snap->bundle, sizeof(snap->bundle));
+        g2_copy_tsv_field(title, snap->title, sizeof(snap->title));
+        snap->pos_ms = 0;
+        snap->dur_ms = 0;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Transport: MediaRemote first, HID media keys second (never in headless or demo runs)
+// ============================================================================
+static uint64_t media_hid_key(uint64_t cmd) {
+    int32_t key = NX_KEYTYPE_PLAY;
+    if (cmd == 4u) key = NX_KEYTYPE_NEXT;
+    else if (cmd == 5u) key = NX_KEYTYPE_PREVIOUS;
+    for (int down = 1; down >= 0; down--) {
+        NSInteger flags = down ? 0xa00 : 0xb00;
+        int32_t state = down ? 0xa : 0xb;
+        NSEvent *event = [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                                            location:NSZeroPoint
+                                       modifierFlags:(NSEventModifierFlags)flags
+                                           timestamp:0.0
+                                        windowNumber:0
+                                             context:nil
+                                             subtype:8
+                                               data1:(key << 16) | (state << 8)
+                                               data2:-1];
+        CGEventRef cg = event.CGEvent;
+        if (!cg) return 0;
+        CGEventPost(kCGHIDEventTap, cg);
+    }
+    return 1;
+}
+
+uint64_t switchblade_mac_media_command(uint64_t host, uint64_t cmd) {
+    if (!switchblade_desktop_live_host(host) || cmd < 1u || cmd > 5u) return 0;
+    static const int32_t map[6] = { 0, 2, 0, 1, 4, 5 };
+    media_load_mediaremote();
+    if (g_mr_send) {
+        Boolean sent = g_mr_send(map[cmd], NULL);
+        if (sent) return 1;
+    }
+    return media_hid_key(cmd);
+}
+
+// ============================================================================
+// The Blood seam: request off the main thread, read the last row, command pass-through
+// ============================================================================
+static char      g_media_buf[MEDIA_TSV_CAP];
+static G2TsvSlot g_media_slot = G2_TSV_SLOT_INIT(g_media_buf, false);
+
+static dispatch_queue_t media_poll_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = g2_serial_queue("switchblade.media.poll", QOS_CLASS_USER_INITIATED);
+    });
+    return q;
+}
+
+uint64_t switchblade_mac_media_request(uint64_t host, const uint8_t *art_dir, uint64_t art_dir_len) {
+    uint64_t h = switchblade_desktop_live_host(host);
+    if (!h) return 0;
+    NSString *dir = g2_ns_from_utf8(art_dir, art_dir_len) ?: @"";
+    uint64_t seq = g2_tsv_slot_next_seq(&g_media_slot);
+
+    dispatch_async(media_poll_queue(), ^{
+        bool stored = false;
+        @autoreleasepool {
+            MediaSnap snap;
+            media_snap_reset(&snap);
+            if (!media_mr_snapshot(&snap, dir)) {
+                media_snap_reset(&snap);
+                if (!media_try_native_apps(&snap)) {
+                    media_snap_reset(&snap);
+                    (void)media_try_browser_tabs(&snap);
+                }
+            }
+            NSMutableString *tsv = [NSMutableString stringWithCapacity:512];
+            media_snap_tsv(&snap, tsv);
+            stored = g2_tsv_slot_store(&g_media_slot, seq, tsv);
+        }
+        if (stored) switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_MEDIA_READY);
+    });
+    return 1;
+}
+
+uint64_t switchblade_mac_media_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host;
+    return g2_tsv_slot_read(&g_media_slot, buf, cap, true);
+}

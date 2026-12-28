@@ -1,0 +1,291 @@
+/// Unit tests for the offline converter: every family, separators, formatting and rejection.
+namespace switchblade
+
+priv fn conv_answer(query: str) -> ConvertAnswer {
+    let result: Option<ConvertAnswer> = eval_convert(query)
+    if result is .Some(ans) {
+        return ans
+    }
+    ConvertAnswer { title: "none", subtitle: "none", copy_text: "none", category: "none" }
+}
+
+priv fn conv_rejects(query: str) -> bool {
+    let result: Option<ConvertAnswer> = eval_convert(query)
+    if result is .Some(_) {
+        return false
+    }
+    true
+}
+
+test "length conversions keep clean decimals and a canonical subtitle" {
+    let a = conv_answer("5 km to mi")
+    assert a.title == "3.1069 mi"
+    assert a.subtitle == "5 km"
+    assert a.copy_text == "3.1069"
+    assert a.category == "Convert"
+    assert conv_answer("5km to mi").copy_text == "3.1069"
+    assert conv_answer("100 cm to in").copy_text == "39.3701"
+    assert conv_answer("6 ft to m").copy_text == "1.8288"
+    assert conv_answer("10 miles to km").copy_text == "16.0934"
+    assert conv_answer("1,000 m to km").copy_text == "1"
+}
+
+test "temperature conversions handle offsets, negatives and case" {
+    assert conv_answer("72 f to c").copy_text == "22.2222"
+    assert conv_answer("72 F to C").copy_text == "22.2222"
+    assert conv_answer("0 c in f").copy_text == "32"
+    assert conv_answer("100 c to k").copy_text == "373.15"
+    assert conv_answer("300 k in c").copy_text == "26.85"
+    assert conv_answer("-40 f to c").copy_text == "-40"
+    assert conv_answer("-40 F to C").title == "-40 °C"
+}
+
+test "mass conversions use exact customary factors" {
+    assert conv_answer("180 lb to kg").copy_text == "81.6466"
+    assert conv_answer("1 kg in oz").copy_text == "35.274"
+    assert conv_answer("500 g to lb").copy_text == "1.1023"
+}
+
+test "data conversions mix decimal and binary prefixes" {
+    assert conv_answer("2.5 gb to mb").copy_text == "2500"
+    assert conv_answer("1024 mb in gb").copy_text == "1.024"
+    assert conv_answer("1 tb to gb").copy_text == "1000"
+    assert conv_answer("4096 b to kb").copy_text == "4.096"
+    assert conv_answer("1 gib to mib").copy_text == "1024"
+}
+
+test "time conversions omit the decimal point for exact integers" {
+    let a = conv_answer("2.5 hr to min")
+    assert a.title == "150 min"
+    assert a.copy_text == "150"
+    assert conv_answer("90 min to hr").copy_text == "1.5"
+    assert conv_answer("3 d to hr").copy_text == "72"
+    assert conv_answer("1 wk to d").copy_text == "7"
+    assert conv_answer("3600 s to hr").copy_text == "1"
+}
+
+test "separators are case-insensitive and loosely spaced" {
+    assert conv_answer("5 KM -> MI").copy_text == "3.1069"
+    assert conv_answer("5 km = mi").copy_text == "3.1069"
+    assert conv_answer("5 km as mi").copy_text == "3.1069"
+    assert conv_answer("5km->mi").copy_text == "3.1069"
+    assert conv_answer("  5 km to mi  ").copy_text == "3.1069"
+    assert conv_answer("5 km into mi").copy_text == "3.1069"
+}
+
+test "speed, volume, degree symbol, and strict comma validation work cleanly" {
+    let sp = eval_convert("60 mph to kph")
+    assert sp is .Some(ConvertAnswer { copy_text: "96.5606", .. })
+    let vol = eval_convert("2 l to ml")
+    assert vol is .Some(ConvertAnswer { copy_text: "2000", .. })
+    let deg = eval_convert("72°f to °c")
+    assert deg is .Some(ConvertAnswer { copy_text: "22.2222", .. })
+    assert eval_convert("1,5 m to cm") is .None
+}
+
+test "incompatible and malformed queries are rejected" {
+    assert conv_rejects("5 km to kg")
+    assert conv_rejects("hello")
+    assert conv_rejects("42")
+    assert conv_rejects("")
+    assert conv_rejects("5 km to apples")
+    assert conv_rejects("5 to mi")
+    assert conv_rejects("km to mi")
+    assert conv_rejects("5 km to mi extra")
+}
+
+test "formatting strips zeros, preserves tiny non-zero values, and never emits negative zero" {
+    assert conv_answer("0 c to c").copy_text == "0"
+    assert conv_answer("-0 c to c").copy_text == "0"
+    assert conv_answer("-0.00001 km to mi").copy_text == "-6.214e-6"
+    assert conv_answer("-0.00001 km to mi").title == "-6.214e-6 mi"
+    assert conv_answer("1 mm to mi").copy_text == "6.214e-7"
+    assert conv_answer("1 mm to mi").title == "6.214e-7 mi"
+    assert conv_answer("1 b to gb").copy_text == "1e-9"
+    assert conv_answer("-40.5 f to c").copy_text == "-40.2778"
+}
+
+test "speed conversions route through metres per second" {
+    let a = conv_answer("100 kph to mph")
+    assert a.title == "62.1371 mph"
+    assert a.subtitle == "100 km/h"
+    assert a.copy_text == "62.1371"
+    let b = conv_answer("10 mps to kph")
+    assert b.title == "36 km/h"
+    assert b.subtitle == "10 m/s"
+    assert conv_answer("20 kt to mph").copy_text == "23.0156"
+}
+
+test "volume conversions use exact US customary factors" {
+    let a = conv_answer("1 gal to l")
+    assert a.title == "3.7854 L"
+    assert a.subtitle == "1 gal"
+    assert conv_answer("2 cup to ml").copy_text == "473.1765"
+    assert conv_answer("1 tbsp to tsp").copy_text == "3"
+    assert conv_answer("1 qt to pt").copy_text == "2"
+    assert conv_answer("1 qt to pt").title == "2 pt"
+}
+
+test "extended mass and calendar time units and their plurals" {
+    let t = conv_answer("1 tonne to kg")
+    assert t.title == "1000 kg"
+    assert t.subtitle == "1 t"
+    let st = conv_answer("10 stone to lb")
+    assert st.copy_text == "140"
+    assert st.subtitle == "10 st"
+    let yr = conv_answer("1 year to days")
+    assert yr.title == "365 d"
+    assert yr.subtitle == "1 yr"
+    let mo = conv_answer("2 months to days")
+    assert mo.copy_text == "60"
+    assert mo.subtitle == "2 mo"
+}
+
+test "degree signs are accepted on either side of a temperature query" {
+    let a = conv_answer("0°c to °f")
+    assert a.title == "32 °F"
+    assert a.subtitle == "0 °C"
+    assert conv_answer("100°c to k").copy_text == "373.15"
+    let c = conv_answer("-40°f to °c")
+    assert c.title == "-40 °C"
+    assert c.subtitle == "-40 °F"
+}
+
+test "exponent notation and short comma groups are not parsed as numbers" {
+    assert eval_convert("1e308 km to mm") is .None
+    assert eval_convert("1,23 km to m") is .None
+    assert conv_rejects("1e308 km to mm")
+    assert conv_rejects("1,23 km to m")
+}
+
+test "answers read in typographic units: degree signs, cased data prefixes, litres" {
+    let t = conv_answer("180c")
+    assert t.title == "356 °F"
+    assert t.subtitle == "180 °C"
+    assert t.copy_text == "356"
+    assert conv_answer("300 k in c").subtitle == "300 K"
+    assert conv_answer("100 c to k").title == "373.15 K"
+    assert conv_answer("2.5 gb to mb").title == "2500 MB"
+    assert conv_answer("4096 b to kb").subtitle == "4096 B"
+    assert conv_answer("1 tb to gb").subtitle == "1 TB"
+    assert conv_answer("1 gib to mib").title == "1024 MiB"
+    assert conv_answer("5gb").title == "4.6566 GiB"
+    assert conv_answer("1 tib to gib").subtitle == "1 TiB"
+    assert conv_answer("1 kib to b").subtitle == "1 KiB"
+    assert conv_answer("2 l to ml").title == "2000 mL"
+}
+
+test "currency answers write amounts the way each currency does, and copy the bare number" {
+    let e = conv_answer("$100 to eur")
+    assert e.title == "€92.59"
+    assert e.subtitle == "$100"
+    assert e.copy_text == "92.59"
+    assert e.category == "Currency"
+    assert e.note == "Reference rate"
+    assert conv_answer("1250 eur to usd").title == "$1,350.00"
+    assert conv_answer("1250 eur to usd").subtitle == "€1,250"
+    assert conv_answer("100 usd to jpy").title == "¥15,385"
+    assert conv_answer("100 usd to cad").title == "138.89 CAD"
+    assert conv_answer("£20").subtitle == "£20"
+}
+
+test "compound height answers in centimetres with metres as a note" {
+    let h = conv_answer("5ft 10in")
+    assert h.title == "177.8 cm"
+    assert h.note == "1.78 m"
+    assert h.subtitle == "5 ft 10 in"
+}
+
+test "partial connector and target unit prefixes hold conversion smoothly without flashing" {
+    assert conv_answer("12 pounds").title == "5.4431 kg"
+    assert conv_answer("12 pounds i").title == "5.4431 kg"
+    assert conv_answer("12 pounds in").title == "5.4431 kg"
+    assert conv_answer("12 pounds in ").title == "5.4431 kg"
+    assert conv_answer("12 pounds to").title == "5.4431 kg"
+    assert conv_answer("12 pounds in o").title == "192 oz"
+    assert conv_answer("12 pounds in ou").title == "192 oz"
+    assert conv_answer("12 pounds in oz").title == "192 oz"
+    assert conv_answer("$100 in").title == "€92.59"
+    assert conv_answer("$100 in g").title == "£78.74"
+    assert conv_rejects("12 pounds in apples")
+    assert conv_rejects("12 pounds in meters")
+    let a0: u64 = std.perf.heap_allocs()
+    assert conv_lookup_prefix(ConvKind.Mass, "ounc") is .Some
+    assert conv_lookup_prefix(ConvKind.Length, "kilom") is .Some
+    assert conv_lookup_prefix(ConvKind.Money, "sterl") is .Some
+    assert conv_lookup_prefix(ConvKind.Time, "zzz") is .None
+    assert std.perf.heap_allocs() == a0
+}
+
+test "bare data units and partial byte queries convert automatically with companion byte notes" {
+    let small = conv_answer("5 bytes")
+    assert small.title == "0.005 KB" && small.subtitle == "5 B" && small.copy_text == "0.005" && small.note == ""
+    assert conv_answer("5bytes").title == "0.005 KB"
+    assert conv_answer("5 bytes ->").title == "0.005 KB"
+    assert conv_answer("500 bytes").title == "0.5 KB" && conv_answer("500 bytes").note == ""
+
+    let page = conv_answer("4096 bytes")
+    assert page.title == "4.096 KB" && page.note == "4 KiB"
+
+    let half_mb = conv_answer("500,000 bytes")
+    assert half_mb.title == "500 KB" && half_mb.subtitle == "500000 B" && half_mb.copy_text == "500"
+    assert half_mb.note == "488.28 KiB · 0.5 MB"
+    assert conv_answer("500,000 bytes to").title == "500 KB"
+    assert conv_answer("500,000 bytes to ").title == "500 KB"
+    assert conv_answer("500,000 bytes ->").note == "488.28 KiB · 0.5 MB"
+
+    let explicit = conv_answer("500,000 bytes to kb")
+    assert explicit.title == "500 KB" && explicit.note == ""
+    assert conv_answer("500,000 bytes to mb").title == "0.5 MB"
+    assert conv_answer("500,000 bytes to kib").title == "488.2813 KiB"
+
+    assert conv_answer("1,000,000 bytes").title == "1 MB"
+    assert conv_answer("1,048,576 bytes").note == "1 MiB"
+    let half_gb = conv_answer("536,870,912 bytes")
+    assert half_gb.title == "536.8709 MB" && half_gb.note == "512 MiB · 0.54 GB"
+    let one_gib = conv_answer("1,073,741,824 bytes")
+    assert one_gib.title == "1.0737 GB" && one_gib.note == "1 GiB"
+    let two_tb = conv_answer("2,000,000,000,000 bytes")
+    assert two_tb.title == "2 TB" && two_tb.note == "1.82 TiB"
+
+    assert conv_answer("500 kb").title == "488.2813 KiB"
+    assert conv_answer("512 kib").title == "524.288 KB"
+    assert conv_answer("5 mb").title == "4.7684 MiB"
+    assert conv_answer("512 mib").title == "536.8709 MB"
+    assert conv_answer("5 gb").title == "4.6566 GiB"
+    assert conv_answer("4 gib").title == "4.295 GB"
+    assert conv_answer("2 tb").title == "1.819 TiB"
+    assert conv_answer("1 tib").title == "1.0995 TB"
+}
+
+test "cold crypto conversions emit a non-copyable status row and repaint on failure and recovery" {
+    let offline = RateTable.offline()
+    assert eval_convert("0.5 BTC to USD") is .None
+    assert eval_convert_crypto_status("0.5 btc to km", offline, false) is .None
+    assert eval_convert_crypto_status("100 usd to eur", offline, false) is .None
+    assert eval_convert_crypto_status("0.5 BTC to USD", RateTable.demo(), false) is .None
+    if eval_convert_crypto_status("0.5 BTC to USD", offline, true) is .Some((cv, code)) {
+        assert cv.title == "Fetching USD price" && cv.copy_text == "" && cv.subtitle == "0.5 BTC" && code == "BTC"
+    } else {
+        assert false
+    }
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.visible = true
+            st.live.rates = RatesState { crypto_in_flight: true, crypto_attempt_s: now_epoch_s() }
+            let q = "0.5 BTC to USD"
+            app_commit_query_edit(mut st, mut vs, host, (q.clone(), q.len(), q.len()))
+            assert st.rows.len() > 0 && st.rows[0].title == "Fetching USD price" && st.rows[0].is_quote_status()
+            assert app_copy_shortcut_action(st, false) is .None
+            st.dirty = false
+            app_rates_apply_records(mut st, host, ["ERR\tCRYPTO\tUnavailable\n"], now_epoch_s())
+            assert st.dirty && st.rows[0].title == "USD price unavailable" && st.rows[0].is_quote_status()
+            app_rates_apply_records(mut st, host, ["CRYPTO\tBTC=100000\n"], now_epoch_s())
+            assert st.rows[0].title == "$50,000.00" && st.rows[0].copy_text == "50000"
+        }
+    }
+}

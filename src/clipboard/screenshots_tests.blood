@@ -1,0 +1,121 @@
+/// Unit tests for macOS Search Screenshots parsing, ranking, demo fixtures, and Root scope flow.
+namespace switchblade
+
+priv fn ss_test_has_action(cmds: Vec<SystemCmd>, target: SystemAction) -> bool {
+    for c in cmds {
+        if c.action == target { return true }
+    }
+    false
+}
+
+test "screenshots_parse_tsv sorts recent first, deduplicates paths, and handles ERR/invalid" {
+    let raw = std.text.join([
+        "OK\t3\trecent\t4",
+        "R\t1700000100\t1280\t720\t100000\told.png\t/Users/demo/Desktop/old.png",
+        "R\t1700000300\t2560\t1440\t500000\tnew.png\t/Users/demo/Desktop/new.png",
+        "R\t1700000200\t800\t600\t50000\tdup.png\t/Users/demo/Desktop/new.png",
+        "R\t1700000200\t800\t600\t50000\tbad.png\trelative/path.png",
+    ], "\n")
+    match screenshots_parse_tsv(raw) {
+        ScreenshotParseResult.Ready { resp } => {
+            assert resp.seq == 3 && (resp.kind is ScreenshotResponseKind.Recent)
+            assert resp.items.len() == 2
+            assert resp.items[0].name == "new.png" && resp.items[0].width == 2560
+            assert resp.items[1].name == "old.png"
+        }
+        _ => assert false
+    }
+    if screenshots_parse_tsv("ERR\t7\tunavailable\n") is ScreenshotParseResult.Unavailable { seq } {
+        assert seq == 7
+    } else {
+        assert false
+    }
+    assert screenshots_parse_tsv("") is ScreenshotParseResult.Invalid
+    assert screenshots_parse_tsv("BAD\t1\trecent\n") is ScreenshotParseResult.Invalid
+}
+
+test "ScreenshotsState ignores stale sequence responses and preserves recent on search error" {
+    let s = ScreenshotsState { active: true, in_flight: true, req_seq: 2 }
+    assert !ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("OK\t1\trecent\t1\nR\t100\t0\t0\t0\ta.png\t/Users/demo/a.png\n"))
+    assert s.in_flight && !s.loaded_recent
+    assert ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("OK\t2\trecent\t1\nR\t200\t100\t80\t1024\ta.png\t/Users/demo/Desktop/a.png\n"))
+    assert !s.in_flight && s.loaded_recent && s.recent.len() == 1
+    assert !ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("OK\t2\tsearch\t0\n"))
+    assert s.remote.len() == 0 && s.recent.len() == 1
+    s.req_seq = 3
+    s.in_flight = true
+    assert ScreenshotsState.apply_response(mut s, screenshots_parse_tsv("ERR\t3\tunavailable\n"))
+    assert !s.in_flight && !s.unavailable && s.recent.len() == 1
+}
+
+test "screenshots_build_rows merges name matches ahead of deduplicated Spotlight text hits" {
+    let s = ScreenshotsState {
+        active: true,
+        loaded_recent: true,
+        remote_query: "invoice",
+        recent: [
+            screenshot_make_item("/Users/demo/Desktop/invoice-march.png", "invoice-march.png", 1000, 1000, 500, 2000, ""),
+            screenshot_make_item("/Users/demo/Desktop/random.png", "random.png", 2000, 1000, 500, 2000, ""),
+        ],
+        remote: [
+            screenshot_make_item("/Users/demo/Desktop/invoice-march.png", "invoice-march.png", 1000, 1000, 500, 2000, ""),
+            screenshot_make_item("/Users/demo/Desktop/receipt-scan.png", "receipt-scan.png", 1500, 1000, 500, 2000, ""),
+        ],
+    }
+    let rows = screenshots_build_rows(s, "invoice", "/Users/demo", 1600, 10, false)
+    assert rows.len() == 2
+    assert rows[0].title == "invoice-march.png" && rows[0].kind_label == "Screenshot" && rows[0].uri_key == ""
+    assert rows[1].title == "receipt-scan.png" && rows[1].kind_label == "Text match" && rows[1].uri_key == ""
+    assert rows[1].subtitle == "~/Desktop · 1m ago · 1000×500"
+    let no_dims = screenshot_make_item("/Users/demo/Desktop/plain.png", "", 1580, 0, 0, 2048, "")
+    assert no_dims.name == "plain.png" && screenshot_subtitle(no_dims, "/Users/demo", 1600) == "~/Desktop · Just now · 2 KB"
+}
+
+test "Search Screenshots command enters demo scope, filters text, reuses file actions, and pops cleanly" {
+    assert cmd_slug(SystemAction.SearchScreenshots) == "cmd:search_screenshots"
+    assert cmd_support(SystemAction.SearchScreenshots) is PlatformSupport.MacOnly
+    assert !ss_test_has_action(builtin_commands_for(Platform.Linux), SystemAction.SearchScreenshots)
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000_000_000)
+            assert screenshots_is_active(st) && st.rows.len() == 4
+            assert st.rows[0].entry_id.raw == SCREENSHOT_ENTRY_SENTINEL && st.rows[0].uri_key == ""
+            let acts = build_actions_for_row(st.rows[0], st.idx, st.catalog.usage, st.overrides, "", 1_797_400_000, Platform.MacOS)
+            assert acts.len() == 7 && (acts[0].kind is RowActionKind.Open) && (acts[2].kind is RowActionKind.QuickLook)
+            assert root_entry_path(st.idx, st.rows[0]) == st.rows[0].copy_text
+            app_set_query_plain(mut st, "502")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() == 1 && st.rows[0].kind_label == "Text match"
+            // Opening a screenshot hides without writing to usage history.
+            let usage_before = st.catalog.usage.stats.len()
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.Open, 2_000_000_000)
+            assert st.catalog.usage.stats.len() == usage_before && !st.visible && !screenshots_is_active(st)
+            // Re-enter and exit with pop_root_pill (Esc/Backspace).
+            app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 3_000_000_000)
+            assert screenshots_is_active(st)
+            assert app_pop_root_pill(mut st, mut vs, host)
+            assert !screenshots_is_active(st) && (st.scope is SearchScope.Root)
+            // Null host returns false/empty safely.
+            assert !host_screenshots_search(host, 1, "")
+            assert host_screenshots_read(host) == ""
+        }
+    }
+}
+
+test "screenshots_wait_ms debounces live typing without idle wakeups" {
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = Platform.MacOS
+    st.visible = true
+    assert screenshots_wait_ms(st, 60_000, 1_000_000_000) == 60_000
+    st.scope = SearchScope.Files
+    st.screenshots.active = true
+    st.screenshots.due_ns = 1_050_000_000
+    assert screenshots_wait_ms(st, 60_000, 1_000_000_000) == 50
+    st.screenshots.due_ns = 0
+    st.screenshots.in_flight = true
+    assert screenshots_wait_ms(st, 60_000, 1_000_000_000) == SCREENSHOTS_POLL_WAIT_MS
+}

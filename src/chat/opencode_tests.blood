@@ -1,0 +1,434 @@
+/// Unit tests for the pure-Blood OpenCode client: auth/endpoint/security, SSE parser/decoder
+/// (including the full `ai_wire_mac` fixture suite), and the REST + SSE state machine.
+namespace switchblade
+
+priv fn oct_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn oct_resp(op_id: u64, status: u16, body: str, meta: str) -> HttpEvent {
+    HttpEvent { kind: HttpEventKind.Response, status, req_id: op_id, meta: meta.clone(), body: oct_bytes(body) }
+}
+
+priv fn oct_hdr(op_id: u64, status: u16, meta: str) -> HttpEvent {
+    HttpEvent { kind: HttpEventKind.Headers, status, req_id: op_id, meta: meta.clone(), body: std.bytes.Bytes.new() }
+}
+
+priv fn oct_find_send(effs: Vec<OcEffect>, needle: str) -> Option<(u64, HttpSpec, str)> {
+    for i in 0..effs.len() {
+        match effs[i] {
+            OcEffect.Send { op_id, spec, body } => {
+                if needle.len() == 0 || spec.url.contains(needle) {
+                    return .Some((op_id, spec.clone(), host_bytes_to_str(body.view_of(), body.len(), false)))
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn oct_emits(effs: Vec<OcEffect>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..effs.len() {
+        if effs[i] is OcEffect.Emit { record } { out.push(record.clone()) }
+    }
+    out
+}
+
+priv fn oct_cancels(effs: Vec<OcEffect>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..effs.len() {
+        if effs[i] is OcEffect.Cancel { op_id } { out.push(op_id) }
+    }
+    out
+}
+
+priv fn oct_has_launch(effs: Vec<OcEffect>, sid: str) -> bool {
+    for i in 0..effs.len() {
+        if effs[i] is OcEffect.LaunchRune { sid: got } && got == sid { return true }
+    }
+    false
+}
+
+priv fn oct_count_sends(effs: Vec<OcEffect>, method: str, needle: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..effs.len() {
+        if effs[i] is OcEffect.Send { spec, .. } && spec.method == method && spec.url.contains(needle) { n = n + 1 }
+    }
+    n
+}
+
+priv fn oct_mode_bits(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 511u16
+}
+
+test "opencode URL validation, loopback trust, forbidden paths, redirects, and Basic auth" {
+    assert oc_validate_custom_url("") == .Some(("", "", false))
+    assert oc_validate_custom_url("ftp://127.0.0.1:4096") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:4096/ bad") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:4096/api/debug") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:4096/api%2fdebug") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:4096?x=1") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:4096#frag") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:0") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:65536") is .None
+    assert oc_validate_custom_url("http://127.0.0.1:") is .None
+    assert oc_validate_custom_url("http://:4096") is .None
+    assert oc_validate_custom_url("http://") is .None
+    assert oc_validate_custom_url("http://127.0.0.1/a/../b") is .None
+    assert oc_validate_custom_url("http://a@b@127.0.0.1/") is .None
+    assert oc_validate_custom_url("http://evil.com\\@127.0.0.1/") is .None
+    assert oc_validate_custom_url(" http://127.0.0.1:4096") is .None
+    assert oc_validate_custom_url("http://127.0.0.1/${std.text.repeat("a", 500)}") is .None
+
+    assert oc_validate_custom_url("https://opencode:secret@box.example.ts.net:4096/")
+        == .Some(("https://box.example.ts.net:4096", "Basic b3BlbmNvZGU6c2VjcmV0", false))
+    assert oc_validate_custom_url("HTTP://127.0.0.1:5000///")
+        == .Some(("http://127.0.0.1:5000", "", true))
+    assert oc_validate_custom_url("http://[::1]:4096/sub/")
+        == .Some(("http://[::1]:4096/sub", "", true))
+    assert oc_validate_custom_url("https://LOCALHOST")
+        == .Some(("https://LOCALHOST", "", true))
+    assert oc_validate_custom_url("https://user%3Ax:sec%401@remote.example:8443")
+        == .Some(("https://remote.example:8443", "Basic ${base64_encode_str("user:x:sec@1")}", false))
+
+    // Loopback-only trust: never RFC1918 or Tailscale.
+    for ok_h in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]"] {
+        assert oc_host_is_loopback(ok_h)
+    }
+    for bad_h in ["", "0.0.0.0", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "100.100.100.100", "box.example.ts.net", "example.com"] {
+        assert !oc_host_is_loopback(bad_h)
+    }
+
+    // Forbidden paths: raw, case, query/fragment, dot-segments, 1x/2x/3x percent-encoded, malformed.
+    for fp in [
+        "", "api/session", "/api/debug", "/api/debug/", "/api/debug/heap", "/v1/api/debug",
+        "/API/Debug", "/api/debug?x=1", "/api/debug#top", "/api/experimental/session/stats",
+        "/API/EXPERIMENTAL/SESSION/STATS?raw=1", "/api/location/reload", "/api/foo/../debug",
+        "/api/./debug", "/api//debug", "/api%2Fdebug", "/api%252Fdebug", "/api%25252Fdebug",
+        "/%252561pi/debug", "/api/debug%3Fx=1", "/api/session/%ZZ", "/api/session/%00",
+    ] {
+        assert oc_path_is_forbidden(fp)
+    }
+    for ap in ["/", "/api/session", "/api/session?limit=24", "/api/event?types=session.idle", "/api/debugg", "/api/session/ses_abc/prompt"] {
+        assert !oc_path_is_forbidden(ap)
+    }
+
+    // Same-origin redirects + resolution.
+    assert oc_redirect_is_safe("http://127.0.0.1/a", "http://127.0.0.1:80/b")
+    assert oc_redirect_is_safe("https://example.com/a", "https://EXAMPLE.COM:443/b")
+    assert oc_redirect_is_safe("http://[::1]:4096/a", "http://[::1]:4096")
+    assert !oc_redirect_is_safe("https://example.com/a", "http://example.com/b")
+    assert !oc_redirect_is_safe("http://127.0.0.1:4096/a", "http://127.0.0.1:4097/b")
+    assert !oc_redirect_is_safe("http://127.0.0.1:4096/a", "http://evil.com:4096/b")
+    assert !oc_redirect_is_safe("http://127.0.0.1:4096/a", "http://u:p@127.0.0.1:4096/b")
+    assert !oc_redirect_is_safe("http://127.0.0.1:4096/a", "http://@127.0.0.1:4096/b")
+    assert !oc_redirect_is_safe("http://127.0.0.1:4096/a", "http://127.0.0.1:4096/api/debug")
+    assert oc_resolve_redirect_url("http://127.0.0.1:4096/api/a", "/api/b?x=1") == .Some("http://127.0.0.1:4096/api/b?x=1")
+    assert oc_resolve_redirect_url("http://127.0.0.1:4096/api/a", "next") == .Some("http://127.0.0.1:4096/api/next")
+    assert oc_resolve_redirect_url("http://127.0.0.1:4096/api/a", "//evil.com/x") is .None
+    assert oc_resolve_redirect_url("http://127.0.0.1:4096/api/a", "javascript:alert(1)") is .None
+    assert oc_resolve_redirect_url("http://127.0.0.1:4096/api/a", "/api%2Fdebug") is .None
+
+    // Basic auth encoding.
+    assert oc_encode_basic_auth("secret") == "Basic b3BlbmNvZGU6c2VjcmV0"
+    assert oc_encode_basic_auth("secret\r\n") == "Basic b3BlbmNvZGU6c2VjcmV0"
+    assert oc_encode_basic_auth(":secret") == "Basic b3BlbmNvZGU6c2VjcmV0"
+    assert oc_encode_basic_auth("victor:tail:secret-99") == "Basic ${base64_encode_str("victor:tail:secret-99")}"
+    assert oc_encode_basic_auth("") == ""
+    assert oc_encode_basic_auth("\n") == ""
+    assert oc_encode_basic_auth("victor:") == ""
+    assert oc_encode_basic_auth(":") == ""
+    assert oc_encode_basic_auth("bad\nline") == ""
+    assert oc_encode_basic_auth("bad\rline") == ""
+    assert oc_encode_basic_auth(std.text.repeat("x", 257)) == ""
+}
+
+test "opencode auth precedence, service.json fallback, and password file persistence" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_oc_auth")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let sb_home = "$tmp/sb"
+            let home = "$tmp/home"
+            std.sys.Fs.make_dir_all("$home/.config/opencode")?
+            std.sys.Fs.make_dir_all("$home/.local/share/opencode-studio-migration")?
+
+            assert oc_password_file_path(sb_home, home) == "$sb_home/config/opencode.password"
+            assert oc_password_file_path("", home) == "$home/.config/switchblade/opencode.password"
+            assert oc_password_file_path("", "") == ""
+            assert !oc_has_password_at(sb_home, home)
+            assert oc_set_password_at(sb_home, home, "")
+
+            // Migration password used before service.json exists; serverPassword > migration; password > serverPassword.
+            std.sys.Fs.write("$home/.local/share/opencode-studio-migration/password", std.bytes.of_str("mig-pw\n"))?
+            let cache = OcAuthCache {}
+            let env0 = OcEnv { switchblade_home: sb_home.clone(), home: home.clone() }
+            let ep0 = oc_resolve_endpoint(mut cache, env0, false)
+            assert ep0 == OcEndpoint { base_url: "http://127.0.0.1:4096", auth_header: "Basic ${base64_encode_str("opencode:mig-pw")}", trust_local: true }
+
+            std.sys.Fs.write("$home/.config/opencode/service.json", std.bytes.of_str("{\"port\":5151,\"serverPassword\":\"spw\"}"))?
+            // Cached without force_reload.
+            assert oc_resolve_endpoint(mut cache, env0, false).base_url == "http://127.0.0.1:4096"
+            let ep1 = oc_resolve_endpoint(mut cache, env0, true)
+            assert ep1 == OcEndpoint { base_url: "http://127.0.0.1:5151", auth_header: "Basic ${base64_encode_str("opencode:spw")}", trust_local: true }
+
+            std.sys.Fs.write("$home/.config/opencode/service.json", std.bytes.of_str("{\"port\":5151,\"password\":\"ppw\",\"serverPassword\":\"spw\"}"))?
+            assert oc_resolve_endpoint(mut cache, env0, true).auth_header == "Basic ${base64_encode_str("opencode:ppw")}"
+
+            // Env auth beats service.json on loopback, but is NEVER sent to non-loopback hosts.
+            let env1 = OcEnv { switchblade_home: sb_home.clone(), home: home.clone(), server_username: "kit", server_password: "epw", opencode_url: "ftp://bad" }
+            assert oc_resolve_endpoint(mut cache, env1, true) == OcEndpoint { base_url: "http://127.0.0.1:5151", auth_header: "Basic ${base64_encode_str("kit:epw")}", trust_local: true }
+            let env_rem = OcEnv { opencode_url: " https://box.example.ts.net:4096/ ", ..env1.clone() }
+            assert oc_resolve_endpoint(mut cache, env_rem, false) == OcEndpoint { base_url: "https://box.example.ts.net:4096", auth_header: "", trust_local: false }
+
+            // Password file rejects control/NUL/empty-secret/oversized; creates 0700/0600 on fresh dir.
+            let nul_b = std.bytes.Bytes.with_capacity(3)
+            nul_b.push_byte('a')
+            nul_b.push_byte(0)
+            nul_b.push_byte('b')
+            assert !oc_set_password_at(sb_home, home, bytes_into_str(nul_b))
+            assert !oc_set_password_at(sb_home, home, "a\nb")
+            assert !oc_set_password_at(sb_home, home, "a\tb")
+            assert !oc_set_password_at(sb_home, home, "victor:")
+            assert !oc_set_password_at(sb_home, home, std.text.repeat("z", 257))
+            assert oc_set_password_at(sb_home, home, "alice:file-pw\n")
+            assert oc_has_password_at(sb_home, home)
+            if !std.os.windows() {
+                assert oct_mode_bits("$sb_home/config")? == 448u16
+                assert oct_mode_bits("$sb_home/config/opencode.password")? == 384u16
+            }
+            // Password file applies to both loopback and remote; URL userinfo beats password file.
+            assert oc_resolve_endpoint(mut cache, env_rem, true).auth_header == "Basic ${base64_encode_str("alice:file-pw")}"
+            let env_uinfo = OcEnv { opencode_url: "https://bob:url-pw@box.example.ts.net:4096", ..env1.clone() }
+            assert oc_resolve_endpoint(mut cache, env_uinfo, false).auth_header == "Basic ${base64_encode_str("bob:url-pw")}"
+
+            // custom_url overrides OPENCODE_URL.
+            cache.custom_url = "https://custom.example:9000"
+            cache.custom_url_auth = ""
+            cache.custom_trust_local = false
+            assert oc_resolve_endpoint(mut cache, env_uinfo, false).base_url == "https://custom.example:9000"
+
+            // Clear removes file; symlinks and >512 byte files are rejected on POSIX.
+            assert oc_set_password_at(sb_home, home, "")
+            assert !oc_has_password_at(sb_home, home)
+            if !std.os.windows() {
+                let decoy = "$tmp/decoy"
+                std.sys.Fs.write(decoy, std.bytes.of_str("decoy-pw"))?
+                provide { switchblade_host.DesktopHost, Shell.Live } {
+                    run_process("/bin/ln", ["-sf", decoy.clone(), "$sb_home/config/opencode.password"])
+                }
+                assert !oc_has_password_at(sb_home, home)
+                assert !oc_set_password_at(sb_home, home, "new-pw")
+                std.sys.Fs.remove("$sb_home/config/opencode.password")?
+            }
+            std.sys.Fs.write("$sb_home/config/opencode.password", std.bytes.of_str(std.text.repeat("k", 513)))?
+            assert !oc_has_password_at(sb_home, home)
+            // Exact 512-byte password file succeeds; directory at target path is rejected.
+            std.sys.Fs.write("$sb_home/config/opencode.password", std.bytes.of_str("secret${std.text.repeat("\n", 506)}"))?
+            assert oc_has_password_at(sb_home, home)
+            std.sys.Fs.remove("$sb_home/config/opencode.password")?
+            std.sys.Fs.make_dir_all("$sb_home/config/opencode.password")?
+            assert !oc_has_password_at(sb_home, home)
+        }
+    }
+}
+
+test "opencode client delete, unrestrict, graduate, prompt, permission reply, and url/pw changes" {
+    provide { std.sys.Host } {
+        let env = OcEnv {}
+        let s = OcNetState {}
+
+        // Prompt guards & model parsing & cold-SSE wait timeout.
+        assert oc_net_prompt(mut s, OcPrompt { sid: "ses_other", dir: "/tmp", prompt: "hi", model: "" }, env).len() == 0
+        assert oc_net_prompt(mut s, OcPrompt { sid: "ses_switchblade_quick_ai1", dir: "/tmp", prompt: "hi", model: "badmodel" }, env).len() == 0
+        assert oc_net_prompt(mut s, OcPrompt { sid: "ses_switchblade_quick_ai1", dir: "/tmp", prompt: "hi", model: "p/m#" }, env).len() == 0
+        let pr0 = oc_net_prompt(mut s, OcPrompt { sid: "ses_switchblade_quick_ai1", dir: "/tmp", prompt: "hi", model: "prov/mod#fast" }, env)
+        let (cop, _, cbody) = oct_find_send(pr0, "/api/session") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert cbody.contains("\"effect\":\"deny\"") && cbody.contains("\"variant\":\"fast\"")
+        // Create finishes while SSE still cold -> waits, does not send prompt yet; times out after 2.5s.
+        let pr1 = oc_net_on_http(mut s, cop, oct_resp(cop, 200, "{}", ""), env, 1_000_000_000)
+        assert oct_find_send(pr1, "/prompt") is .None
+        let pr2 = oc_net_tick(mut s, env, 3_600_000_000)
+        assert oct_emits(pr2)[0].contains("event stream unavailable")
+
+        // Delete & unrestrict guards.
+        assert oc_net_delete(mut s, "ses_user_1", env).len() == 0
+        assert oc_net_unrestrict(mut s, "ses_switchblade_quick_tr1", env).len() == 0
+        let ur = oc_net_unrestrict(mut s, "ses_switchblade_quick_ai1", env)
+        let (_, uspec, ubody) = oct_find_send(ur, "/api/session/ses_switchblade_quick_ai1") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert uspec.method == "PATCH" && ubody == "{\"permissions\":[]}"
+
+        let q = "ses_switchblade_quick_ai1"
+        let d0 = oc_net_delete(mut s, q, env)
+        let (dop, _, _) = oct_find_send(d0, "/api/session/$q") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let _ = oc_net_on_http(mut s, dop, oct_resp(dop, 500, "", ""), env, 4_000_000_000)
+        assert s.created_sids.len() == 1
+        let d1 = oc_net_delete(mut s, q, env)
+        let (dop2, _, _) = oct_find_send(d1, "/api/session/$q") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let d2 = oc_net_on_http(mut s, dop2, oct_resp(dop2, 404, "", ""), env, 4_000_000_001)
+        assert s.created_sids.len() == 0 && oct_emits(d2)[0] == "S\t0\t$q"
+
+        // Graduate sequence: interrupt (streaming) -> PATCH title -> POST move -> LaunchRune + list.
+        s.sse_dec.streaming = true
+        let gsid = "ses_switchblade_main"
+        let g0 = oc_net_graduate(mut s, gsid, "Switchblade Chat", "/work/app", env)
+        assert oc_net_delete(mut s, gsid, env).len() == 0
+        let (gi, _, _) = oct_find_send(g0, "/interrupt") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let g1 = oc_net_on_http(mut s, gi, oct_resp(gi, 200, "{}", ""), env, 5_000_000_000)
+        let (gp, _, gpb) = oct_find_send(g1, "/api/session/$gsid") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert gpb == "{\"title\":\"app\"}"
+        let g2 = oc_net_on_http(mut s, gp, oct_resp(gp, 200, "{}", ""), env, 5_000_000_001)
+        let (gm, _, gmb) = oct_find_send(g2, "/move") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert gmb == "{\"directory\":\"/work/app\"}"
+        let g3 = oc_net_on_http(mut s, gm, oct_resp(gm, 200, "{}", ""), env, 5_000_000_002)
+        assert oct_has_launch(g3, gsid) && (oct_find_send(g3, "/api/session?limit=24") is .Some)
+        // Already graduated launches directly without HTTP.
+        let g4 = oc_net_graduate(mut s, gsid, "New", "/work/app", env)
+        assert oct_has_launch(g4, gsid) && (oct_find_send(g4, "") is .None)
+
+        // Permission reply validation, lookup, and busy emit.
+        assert oc_net_reply_permission(mut s, "ses_ok", "per_1", "maybe", env).len() == 0
+        assert oc_net_reply_permission(mut s, "ses_ok", "bad_1", "once", env).len() == 0
+        let pm0 = oc_net_reply_permission(mut s, "ses_ok", "", "always", env)
+        let (pm_op, _, _) = oct_find_send(pm0, "/permission") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let pm1 = oc_net_on_http(mut s, pm_op, oct_resp(pm_op, 200, "[{\"id\":\"perm_22\"}]", ""), env, 6_000_000_000)
+        let (pr_op, _, pr_b) = oct_find_send(pm1, "/permission/perm_22/reply") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert pr_b == "{\"decision\":\"always\"}"
+        let pm2 = oc_net_on_http(mut s, pr_op, oct_resp(pr_op, 200, "{}", ""), env, 6_000_000_001)
+        assert oct_emits(pm2)[0] == "L\tses_ok\tbusy"
+
+        // set_url & on_password_changed & SSE 401 single retry.
+        let (bad_ok, _) = oc_net_set_url(mut s, "ftp://bad", env, 7_000_000_000)
+        assert !bad_ok
+        let _ = oc_net_warm(mut s, true, env, 7_000_000_001)
+        let (same_ok, same_effs) = oc_net_set_url(mut s, "http://127.0.0.1:4096", env, 7_000_000_002)
+        assert same_ok && same_effs.len() == 0
+        let (chg_ok, chg_effs) = oc_net_set_url(mut s, "https://remote.example:4096/", env, 7_000_000_003)
+        assert chg_ok && oct_cancels(chg_effs).len() >= 1
+        let (rsse, _, _) = oct_find_send(chg_effs, "https://remote.example:4096/api/event") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let u1 = oc_net_on_http(mut s, rsse, oct_hdr(rsse, 401, ""), env, 7_000_000_004)
+        let (rsse2, _, _) = oct_find_send(u1, "/api/event") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let u2 = oc_net_on_http(mut s, rsse2, oct_hdr(rsse2, 401, ""), env, 7_000_000_005)
+        assert oct_find_send(u2, "") is .None && oct_emits(u2)[0] == "X\t401\tOpenCode auth failed"
+        assert s.sse_retry_at_ns == 0
+        let pw_effs = oc_net_on_password_changed(mut s, env, 7_000_000_006)
+        assert oct_find_send(pw_effs, "/api/event") is .Some
+        assert oct_cancels(oc_net_shutdown(mut s)).len() >= 1
+    }
+}
+
+test "opencode defers delete, unrestrict, and graduate until create/prompt finishes" {
+    provide { std.sys.Host } {
+        let env = OcEnv {}
+        let s = OcNetState {}
+        s.sse_connected = true
+        s.sse_op_id = 1
+
+        // Delete (deduplicated) during CreateSession waits until CreateSession returns 200.
+        let sid_d = "ses_switchblade_ord_del"
+        let a_d = oc_net_ask(mut s, sid_d, "/tmp", "hi", env)
+        let (c_d, _, _) = oct_find_send(a_d, "/api/session") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert oc_net_delete(mut s, sid_d, env).len() == 0
+        assert oc_net_delete(mut s, sid_d, env).len() == 0
+        let done_d = oc_net_on_http(mut s, c_d, oct_resp(c_d, 200, "{}", ""), env, 100)
+        assert oct_count_sends(done_d, "DELETE", "/api/session/$sid_d") == 1
+        assert oct_find_send(done_d, "/prompt") is .None
+
+        // Unrestrict (deduplicated) during CreateSession waits until CreateSession + Prompt complete.
+        let sid_u = "ses_switchblade_quick_ai_ord"
+        let a_u = oc_net_prompt(mut s, OcPrompt { sid: sid_u.clone(), dir: "/tmp", prompt: "hi", model: "" }, env)
+        let (c_u, _, _) = oct_find_send(a_u, "/api/session") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert oc_net_unrestrict(mut s, sid_u, env).len() == 0
+        assert oc_net_unrestrict(mut s, sid_u, env).len() == 0
+        let after_c = oc_net_on_http(mut s, c_u, oct_resp(c_u, 200, "{}", ""), env, 200)
+        let (p_u, _, _) = oct_find_send(after_c, "/prompt") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert oct_count_sends(after_c, "PATCH", "/api/session/$sid_u") == 0
+        let after_p = oc_net_on_http(mut s, p_u, oct_resp(p_u, 200, "{}", ""), env, 300)
+        assert oct_count_sends(after_p, "PATCH", "/api/session/$sid_u") == 1
+
+        // Unrestrict fires right on CreateSession 200 if interrupted before Prompt is issued.
+        let sid_i = "ses_switchblade_quick_ai_ordi"
+        let a_i = oc_net_prompt(mut s, OcPrompt { sid: sid_i.clone(), dir: "/tmp", prompt: "hi", model: "" }, env)
+        let (c_i, _, _) = oct_find_send(a_i, "/api/session") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert oc_net_unrestrict(mut s, sid_i, env).len() == 0
+        let _ = oc_net_interrupt(mut s, sid_i, env)
+        let after_ci = oc_net_on_http(mut s, c_i, oct_resp(c_i, 200, "{}", ""), env, 400)
+        assert oct_count_sends(after_ci, "PATCH", "/api/session/$sid_i") == 1
+
+        // Graduate during CreateSession waits for 200, skips Prompt, and blocks subsequent delete.
+        let sid_g = "ses_switchblade_ord_grad"
+        let a_g = oc_net_ask(mut s, sid_g, "/tmp", "hi", env)
+        let (c_g, _, _) = oct_find_send(a_g, "/api/session") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert oc_net_graduate(mut s, sid_g, "Saved", "/tmp/proj", env).len() == 0
+        assert oc_net_delete(mut s, sid_g, env).len() == 0
+        let after_cg = oc_net_on_http(mut s, c_g, oct_resp(c_g, 200, "{}", ""), env, 500)
+        assert oct_count_sends(after_cg, "POST", "/api/session/$sid_g/interrupt") == 1
+        assert oct_find_send(after_cg, "/prompt") is .None
+
+        // Synchronous drop of Prompt lets deferred Unrestrict flush on next tick.
+        let sid_f = "ses_switchblade_quick_ai_drop"
+        s.created_sids.push(sid_f.clone())
+        let a_f = oc_net_ask(mut s, sid_f, "/tmp", "hi", env)
+        let (p_f, _, _) = oct_find_send(a_f, "/prompt") ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert oc_net_unrestrict(mut s, sid_f, env).len() == 0
+        oc_net_drop_failed_send(mut s, p_f)
+        let flushed = oc_net_tick(mut s, env, 600)
+        assert oct_count_sends(flushed, "PATCH", "/api/session/$sid_f") == 1
+    }
+}

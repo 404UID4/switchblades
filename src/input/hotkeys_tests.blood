@@ -1,0 +1,252 @@
+/// Unit and integration tests for Option+letter hotkey recording (#4), ANSI hardware keycode recovery,
+/// Option dead-key chords (`⌥E`, `⌥U`, `⌥I`, `⌥N`, `⌥\``), and non-interference with search-bar typing.
+namespace switchblade
+
+priv fn hk_test_ascii_to_kc(ch: u32) -> u32 {
+    let lower = if ch >= 'A' && ch <= 'Z' { ch + ('a' - 'A') } else { ch }
+    if lower == ' ' { return 49 }
+    for pair in HOTKEY_KEYS {
+        if pair.0 == lower { return pair.1 }
+    }
+    999
+}
+
+priv fn hk_is_bind(chord: HotkeyChord, want_kc: u32, want_mods: u32, want_label: str) -> bool {
+    match chord {
+        HotkeyChord.Bind { mac_keycode, mods, label } => {
+            mac_keycode == want_kc && mods == want_mods && label == want_label
+        }
+        _ => false
+    }
+}
+
+test "hotkey_card_text_key and hotkey_chord map Option+letter glyphs and dead keys to their real hardware keys" {
+    // ⌥+S produces 'ß' (223) on hardware key 1 -> ⌥S (never ⌥A!)
+    let (k_s, kc_s) = hotkey_card_text_key(223, 1, MOD_ALT)
+    assert k_s == 's' && kc_s == 1
+    assert hk_is_bind(hotkey_chord(MOD_ALT, k_s, kc_s), 1, MOD_ALT, "⌥S")
+
+    // ⌥+C produces 'ç' (231) on hardware key 8 -> ⌥C
+    let (k_c, kc_c) = hotkey_card_text_key(231, 8, MOD_ALT)
+    assert k_c == 'c' && kc_c == 8
+    assert hk_is_bind(hotkey_chord(MOD_ALT, k_c, kc_c), 8, MOD_ALT, "⌥C")
+
+    // ⌥+D produces '∂' (8706) on hardware key 2 -> ⌥D
+    let (k_d, kc_d) = hotkey_card_text_key(8706, 2, MOD_ALT)
+    assert k_d == 'd' && kc_d == 2
+    assert hk_is_bind(hotkey_chord(MOD_ALT, k_d, kc_d), 2, MOD_ALT, "⌥D")
+
+    // ⌥+K produces '˚' (730) on hardware key 40 -> ⌥K
+    let (k_k, kc_k) = hotkey_card_text_key(730, 40, MOD_ALT)
+    assert k_k == 'k' && kc_k == 40
+    assert hk_is_bind(hotkey_chord(MOD_ALT, k_k, kc_k), 40, MOD_ALT, "⌥K")
+
+    // ⌥+A produces 'å' (229) on hardware key 0 -> ⌥A
+    let (k_a, kc_a) = hotkey_card_text_key(229, 0, MOD_ALT)
+    assert k_a == 'a' && kc_a == 0
+    assert hk_is_bind(hotkey_chord(MOD_ALT, k_a, kc_a), 0, MOD_ALT, "⌥A")
+
+    // ⌥+E, ⌥+U, ⌥+I, ⌥+N, ⌥+` (macOS Option dead keys emitted as Key events)
+    assert hk_is_bind(hotkey_chord(MOD_ALT, 'e', 14), 14, MOD_ALT, "⌥E")
+    assert hk_is_bind(hotkey_chord(MOD_ALT, 'u', 32), 32, MOD_ALT, "⌥U")
+    assert hk_is_bind(hotkey_chord(MOD_ALT, 'i', 34), 34, MOD_ALT, "⌥I")
+    assert hk_is_bind(hotkey_chord(MOD_ALT, 'n', 45), 45, MOD_ALT, "⌥N")
+    assert hk_is_bind(hotkey_chord(MOD_ALT, '`', 50), 50, MOD_ALT, "⌥`")
+
+    // ⌥+⇧+P ('∏' = 8719, kc = 35) and ⌥+⌘+K (kc = 40)
+    let (k_sp, kc_sp) = hotkey_card_text_key(8719, 35, MOD_ALT | MOD_SHIFT)
+    assert hk_is_bind(hotkey_chord(MOD_ALT | MOD_SHIFT, k_sp, kc_sp), 35, MOD_ALT | MOD_SHIFT, "⌥⇧P")
+    assert hk_is_bind(hotkey_chord(MOD_ALT | MOD_CMD, 'k', 40), 40, MOD_ALT | MOD_CMD, "⌥⌘K")
+}
+
+test "every ANSI shortcut keycode resolves cleanly under MOD_ALT even when Option emits a non-ASCII glyph" {
+    // All 47 HOTKEY_KEYS (a..z, 0..9, - = [ ] \ ; ' , . / `) plus Space (49)
+    for pair in HOTKEY_KEYS {
+        let (expected_ascii, kc) = pair
+        let (resolved_key, resolved_kc) = hotkey_card_text_key(8734, kc.to_i32(), MOD_ALT)
+        assert resolved_key == expected_ascii && resolved_kc == kc
+        let expected_lbl = format_hotkey_label(MOD_ALT, expected_ascii)
+        assert hk_is_bind(hotkey_chord(MOD_ALT, resolved_key, resolved_kc), kc, MOD_ALT, expected_lbl)
+    }
+    let (sp_key, sp_kc) = hotkey_card_text_key(160, 49, MOD_ALT)
+    assert sp_key == ' ' && sp_kc == 49
+    assert hk_is_bind(hotkey_chord(MOD_ALT, sp_key, sp_kc), 49, MOD_ALT, "⌥Space")
+    assert hk_test_ascii_to_kc('s') == 1 && hk_test_ascii_to_kc(' ') == 49
+}
+
+test "the hotkey recorder's end-to-end event dispatch saves ⌥S and dead-key ⌥E while search bar and IgnoredApps type normally" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.cmds = builtin_commands()
+
+            // 1. Open the recorder and dispatch Text event for ⌥+S (ev.a = 1, ev.b = 'ß' = 223, mods = MOD_ALT)
+            app_open_hotkey_recorder(mut st, host, "cmd:clipboard", "Clipboard")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: MOD_ALT, a: 1, b: 223, t_ns: 100 }, 100)
+            assert !st.overlay.actions.open && st.overlay.card is PanelCard.None
+            if OverrideStore.get_hotkey(st.overrides, "cmd:clipboard") is .Some(hk_s) {
+                assert hk_s.mac_keycode == 1 && hk_s.mods == MOD_ALT && hk_s.label == "⌥S"
+            } else {
+                assert false
+            }
+
+            // 2. Open the recorder and dispatch Key event for dead-key ⌥+E (ev.a = 101 ('e'), ev.b = 14, mods = MOD_ALT)
+            let ch_e: i32 = 101
+            app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: MOD_ALT, a: ch_e, b: 14, t_ns: 200 }, 200)
+            assert !st.overlay.actions.open && st.overlay.card is PanelCard.None
+            if OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .Some(hk_e) {
+                assert hk_e.mac_keycode == 14 && hk_e.mods == MOD_ALT && hk_e.label == "⌥E"
+            } else {
+                assert false
+            }
+
+            // 3. Search bar typing of Option symbols (⌥8 '•'=8226, ⌥- '–'=8211, ⌥⇧- '—'=8212) and dead-key ⌥e + e ('é'=233)
+            let ch_a: i32 = 97
+            app_set_query_plain(mut st, "")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: MOD_ALT, a: 28, b: 8226, t_ns: 300 }, 300)
+            assert st.query == "•"
+            app_set_query_plain(mut st, "")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: MOD_ALT, a: 27, b: 8211, t_ns: 310 }, 310)
+            assert st.query == "–"
+            app_set_query_plain(mut st, "")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: MOD_ALT | MOD_SHIFT, a: 27, b: 8212, t_ns: 320 }, 320)
+            assert st.query == "—"
+            app_set_query_plain(mut st, "")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: MOD_ALT, a: ch_e, b: 14, t_ns: 330 }, 330)
+            assert st.query == ""
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: 0, a: 14, b: 233, t_ns: 340 }, 340)
+            assert st.query == "é"
+
+            // 4. The Ignored Apps sub-view still appends plain ASCII characters including 'a' (hw_kc = 0)
+            let ch_p: i32 = 80
+            app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+            app_open_ignored_apps_page(mut st)
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: 0, a: 0, b: ch_a, t_ns: 400 }, 400)
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 8, mods: MOD_SHIFT, a: 35, b: ch_p, t_ns: 410 }, 410)
+            if st.panel.settings.page is SettingsPage.IgnoredApps { draft, .. } {
+                assert draft == "aP"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "special keys bind under ⌘, ⌥, ⌃ or ✦ and recover a canonical keycode for Linux events" {
+    let specials: Vec<(u32, str, u32)> = [
+        (KEY_LEFT, "←", 123), (KEY_RIGHT, "→", 124), (KEY_UP, "↑", 126), (KEY_DOWN, "↓", 125),
+        (KEY_RETURN, "↵", 36), (KEY_BACKSPACE, "⌫", 51), (KEY_DELETE, "⌦", 117),
+        (KEY_HOME, "Home", 115), (KEY_END, "End", 119), (KEY_PAGEUP, "PgUp", 116), (KEY_PAGEDOWN, "PgDn", 121),
+    ]
+    for (k, lbl, kc) in specials {
+        // Linux Key events carry mac_keycode 0; the canonical Carbon keycode is substituted.
+        assert hk_is_bind(hotkey_chord(MOD_CMD, k, 0), kc, MOD_CMD, "⌘$lbl")
+        // macOS preserves the hardware keycode and reads the same label.
+        assert hk_is_bind(hotkey_chord(MOD_CMD, k, kc), kc, MOD_CMD, "⌘$lbl")
+        assert hk_is_bind(hotkey_chord(MOD_ALT, k, kc), kc, MOD_ALT, "⌥$lbl")
+        assert hk_is_bind(hotkey_chord(MOD_CTRL, k, kc), kc, MOD_CTRL, "⌃$lbl")
+        assert hk_is_bind(hotkey_chord(MOD_HYPER, k, kc), kc, MOD_HYPER, "✦$lbl")
+    }
+    // Keypad Enter keeps its hardware keycode 76 rather than collapsing to Return.
+    assert hk_is_bind(hotkey_chord(MOD_CMD, KEY_RETURN, 76), 76, MOD_CMD, "⌘↵")
+    // Bare or ⇧-only special keys still need ⌘, ⌥ or ⌃.
+    assert hotkey_chord(0, KEY_LEFT, 0) is HotkeyChord.NeedsModifier
+    assert hotkey_chord(MOD_SHIFT, KEY_DOWN, 0) is HotkeyChord.NeedsModifier
+    assert hotkey_chord(0, KEY_BACKSPACE, 0) is HotkeyChord.NeedsModifier
+    assert hotkey_chord(MOD_SHIFT, KEY_RETURN, 0) is HotkeyChord.NeedsModifier
+}
+
+test "all twenty function keys bind bare, with ⇧, and with ✦ to their exact Carbon keycodes" {
+    let fkeys: Vec<(u32, u32, str)> = [
+        (KEY_F1, 122, "F1"), (KEY_F2, 120, "F2"), (KEY_F3, 99, "F3"), (KEY_F4, 118, "F4"),
+        (KEY_F5, 96, "F5"), (KEY_F6, 97, "F6"), (KEY_F7, 98, "F7"), (KEY_F8, 100, "F8"),
+        (KEY_F9, 101, "F9"), (KEY_F10, 109, "F10"), (KEY_F11, 103, "F11"), (KEY_F12, 111, "F12"),
+        (KEY_F13, 105, "F13"), (KEY_F14, 107, "F14"), (KEY_F15, 113, "F15"), (KEY_F16, 106, "F16"),
+        (KEY_F17, 64, "F17"), (KEY_F18, 79, "F18"), (KEY_F19, 80, "F19"), (KEY_F20, 90, "F20"),
+    ]
+    for (k, kc, lbl) in fkeys {
+        assert hk_is_bind(hotkey_chord(0, k, kc), kc, 0, lbl)
+        assert hk_is_bind(hotkey_chord(0, k, 0), kc, 0, lbl)
+        assert hk_is_bind(hotkey_chord(MOD_SHIFT, k, kc), kc, MOD_SHIFT, "⇧$lbl")
+        assert hk_is_bind(hotkey_chord(MOD_HYPER, k, kc), kc, MOD_HYPER, "✦$lbl")
+        assert hotkey_keycode_allows_bare(kc)
+    }
+    assert !hotkey_keycode_allows_bare(123) && !hotkey_keycode_allows_bare(36) && !hotkey_keycode_allows_bare(51) && !hotkey_keycode_allows_bare(40)
+}
+
+test "the hotkey recorder binds ✦← and bare F5, bare ⌫ clears, and ⌘⌫ binds Delete" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.cmds = builtin_commands()
+
+            // ✦← on Switch Window.
+            app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: MOD_HYPER, a: 63234, b: 123, t_ns: 100 }, 100)
+            assert !st.overlay.actions.open && st.overlay.card is PanelCard.None
+            if OverrideStore.get_hotkey(st.overrides, "cmd:windows") is .Some(hk) {
+                assert hk.mac_keycode == 123 && hk.mods == MOD_HYPER && hk.label == "✦←"
+            } else { assert false }
+
+            // Bare ⌫ clears the shortcut.
+            app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: 0, a: 127, b: 51, t_ns: 200 }, 200)
+            assert !st.overlay.actions.open && st.overlay.card is PanelCard.None
+            assert OverrideStore.get_hotkey(st.overrides, "cmd:windows") is .None
+
+            // ⌘⌫ binds Delete.
+            app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: MOD_CMD, a: 127, b: 51, t_ns: 300 }, 300)
+            assert !st.overlay.actions.open && st.overlay.card is PanelCard.None
+            if OverrideStore.get_hotkey(st.overrides, "cmd:windows") is .Some(hk) {
+                assert hk.mac_keycode == 51 && hk.mods == MOD_CMD && hk.label == "⌘⌫"
+            } else { assert false }
+
+            // Bare F5 binds F5.
+            app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: 0, a: 63240, b: 96, t_ns: 400 }, 400)
+            assert !st.overlay.actions.open && st.overlay.card is PanelCard.None
+            if OverrideStore.get_hotkey(st.overrides, "cmd:windows") is .Some(hk) {
+                assert hk.mac_keycode == 96 && hk.mods == 0 && hk.label == "F5"
+            } else { assert false }
+        }
+    }
+}
+
+test "a view command's hotkey summons the hidden panel into its view, and pressing it again hides it" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = false
+            st.catalog.cmds = builtin_commands()
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⇧⌘V")
+
+            // Hidden: one press shows Clipboard, no second summon needed.
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_CUSTOM_BASE.to_i32(), b: 0, t_ns: 100 }, 100)
+            assert st.visible && st.panel.pending_show
+            assert st.mode is ViewMode.Clipboard
+
+            // Showing Clipboard: the same press hides it.
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_CUSTOM_BASE.to_i32(), b: 0, t_ns: 200 }, 200)
+            assert !st.visible
+
+            // Hidden again: it comes straight back.
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_CUSTOM_BASE.to_i32(), b: 0, t_ns: 300 }, 300)
+            assert st.visible && st.mode is ViewMode.Clipboard
+
+            // Visible in another view: it switches to Clipboard rather than hiding.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Emoji)
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_CUSTOM_BASE.to_i32(), b: 0, t_ns: 400 }, 400)
+            assert st.visible && st.mode is ViewMode.Clipboard
+        }
+    }
+}

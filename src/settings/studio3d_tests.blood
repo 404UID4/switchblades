@@ -1,0 +1,67 @@
+/// Unit tests for `ViewMode.AppIcon` (`studio3d.blood` + `view_studio3d.blood`): keyboard controls,
+/// card hit-testing, idle-frame settling, and layout-audited semantic UI snapshots.
+namespace switchblade
+
+pub layer Studio3DFixedMeasure: TextMeasure {
+    fn width_pt(text: str, size_x16: u64, weight: u64) -> f32 { text.len().to_f32() * 6.5 }
+}
+
+test "ViewMode.AppIcon renders finishes with 0 layout warnings and syncs finish and Thread" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.AppIcon, true)
+            st.catalog.cmds = builtin_commands()
+            st.panel.app_icon_paths = provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live } { host_app_icon_paths() }
+            provide { Studio3DFixedMeasure } {
+                let _ = render_launcher(mut vs, st, FrameOptions { mode: ViewMode.AppIcon, headless: true }, 1700000000, 1000000000)
+                let snap = build_ui_snapshot(st, vs)
+                assert snap.audit_warnings.len() == 0
+                let selected = for e in snap.elements { if e.ref_id == "finish:vamp" { break e.selected } } else { false }
+                let actions = build_studio3d_actions(false)
+                assert selected && actions.len() == 1 && actions[0].title == "Show Thread"
+                assert vs.buffers.images.len() == 0
+                for i in 0..APP_ICON_COUNT {
+                    let card = studio3d_finish_card_rect(i)
+                    assert card.right() <= PANEL_W - INSET_OUTER + 0.01
+                    assert hit_test_studio3d_finish_card(card.x + card.w * 0.5, card.y + 12.0) == Option<u64>.Some(i)
+                }
+            }
+            assert app_studio3d_key(mut st, mut vs, host, KEY_RIGHT, false, 10)
+            assert st.overrides.app_icon == "velvet"
+            assert app_studio3d_key(mut st, mut vs, host, 'b', false, 20)
+            assert settings_snapshot(st).app_icon_summary == "Velvet · Thread"
+            assert !app_studio3d_key(mut st, mut vs, host, ' ', false, 30)
+            assert app_studio3d_key(mut st, mut vs, host, 'b', false, 40)
+            assert app_studio3d_key(mut st, mut vs, host, KEY_RIGHT, false, 50)
+            assert st.overrides.app_icon == "vamp"
+            assert app_studio3d_key(mut st, mut vs, host, '2', false, 100)
+            assert st.overrides.app_icon == "velvet"
+            assert !app_studio3d_key(mut st, mut vs, host, '3', false, 150)
+            assert st.overrides.app_icon == "velvet"
+            assert app_studio3d_key(mut st, mut vs, host, 'b', false, 200)
+            assert st.overrides.app_icon_blood
+            assert !app_studio3d_key(mut st, mut vs, host, ' ', false, 300)
+            provide { Studio3DFixedMeasure } {
+                let _ = render_launcher(mut vs, st, FrameOptions { mode: ViewMode.AppIcon, headless: true }, 1700000000, 1000000000)
+                assert vs.buffers.images.len() == 0
+                let snap = build_ui_snapshot(st, vs)
+                assert snap.audit_warnings.len() == 0
+                let has_stage = for e in snap.elements { if e.ref_id == "studio3d:stage" { break e.label == "App Icon" } } else { false }
+                let has_thread = for e in snap.elements { if e.ref_id == "studio3d:thread" { break e.shortcut == "B" } } else { false }
+                let has_velvet = for e in snap.elements { if e.ref_id == "finish:velvet" { break true } } else { false }
+                let has_search = for e in snap.elements { if e.role is UiRole.SearchBox { break true } } else { false }
+                assert has_stage && has_thread && has_velvet && !has_search
+            }
+
+            // Idle-CPU gate: both shipped icons are static native artwork and never spin a frame loop.
+            provide { Studio3DFixedMeasure } {
+                let vs_idle = LauncherViewState.new()
+                let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+                assert !render_studio3d_view(mut vs_idle, "vamp", false, [], GlassConfig {}, "", FrameOptions { mode: ViewMode.AppIcon }, full)
+                assert !render_studio3d_view(mut vs_idle, "titanium", false, [], GlassConfig {}, "", FrameOptions { mode: ViewMode.AppIcon }, full)
+            }
+        }
+    }
+}

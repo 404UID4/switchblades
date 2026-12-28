@@ -1,0 +1,152 @@
+/// Clipboard search syntax: ANDed free terms plus optional from:App, today/yesterday
+/// local calendar-day, and type:link|code|image|color|text filters. Quoted or backslash-escaped
+/// tokens stay literal, so escaped today or quoted from:Slack search for their text.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum ClipDateFilter {
+    Any,
+    Today,
+    Yesterday,
+}
+
+pub struct ClipSearchToken {
+    pub word: str
+    pub literal: bool
+}
+
+/// Parsed Clipboard query; built once per refilter, never per row.
+pub struct ClipSearchQuery {
+    pub terms: Vec<str>
+    pub sources: Vec<str>
+    pub kinds: Vec<ClipKind>
+    pub unknown_kind: bool
+    pub date: ClipDateFilter
+    pub date_conflict: bool
+}
+
+priv fn clip_query_kind(value: str) -> Option<ClipKind> {
+    if value == "text" || value == "txt" {
+        Option<ClipKind>.Some(ClipKind.Text)
+    } else if value == "link" || value == "links" || value == "url" {
+        Option<ClipKind>.Some(ClipKind.Link)
+    } else if value == "code" {
+        Option<ClipKind>.Some(ClipKind.Code)
+    } else if value == "color" || value == "colour" {
+        Option<ClipKind>.Some(ClipKind.Color)
+    } else if value == "image" || value == "images" || value == "img" || value == "photo" {
+        Option<ClipKind>.Some(ClipKind.Image)
+    } else {
+        Option<ClipKind>.None
+    }
+}
+
+/// Split a query into lowercase tokens; double quotes group spaces and backslash escapes the next
+/// byte. A token that starts quoted or escaped is always literal free text.
+priv fn clip_parse_search_tokens(query: str) -> Vec<ClipSearchToken> {
+    let tokens: Vec<ClipSearchToken> = Vec.new()
+    let n = query.len()
+    let i: u64 = 0
+    while i < n {
+        let first = query.byte(i)
+        if std.text.is_ascii_space(first) {
+            i = i + 1
+            continue
+        }
+        let literal = first == '"' || first == '\\'
+        let word = std.bytes.Bytes.with_capacity(32)
+        let in_quote = false
+        while i < n {
+            let c = query.byte(i)
+            if c == '\\' && i + 1 < n {
+                i = i + 1
+                word.push_byte(query.byte(i))
+                i = i + 1
+            } else if c == '"' {
+                in_quote = !in_quote
+                i = i + 1
+            } else if !in_quote && std.text.is_ascii_space(c) {
+                break ()
+            } else {
+                word.push_byte(c)
+                i = i + 1
+            }
+        }
+        if word.len() > 0 {
+            tokens.push(ClipSearchToken { word: std.text.lower(bytes_into_str(word)), literal })
+        }
+    }
+    tokens
+}
+
+priv fn clip_parse_search_query(query: str) -> ClipSearchQuery {
+    let q = ClipSearchQuery {
+        terms: Vec.new(),
+        sources: Vec.new(),
+        kinds: Vec.new(),
+        unknown_kind: false,
+        date: ClipDateFilter.Any,
+        date_conflict: false,
+    }
+    for tok in clip_parse_search_tokens(query) {
+        if !tok.literal {
+            if tok.word == "today" {
+                if q.date == ClipDateFilter.Yesterday { q.date_conflict = true }
+                q.date = ClipDateFilter.Today
+                continue
+            }
+            if tok.word == "yesterday" {
+                if q.date == ClipDateFilter.Today { q.date_conflict = true }
+                q.date = ClipDateFilter.Yesterday
+                continue
+            }
+            if std.text.starts_with(tok.word, "from:") && tok.word.len() > 5 {
+                q.sources.push(tok.word[5..tok.word.len()].clone())
+                continue
+            }
+            if std.text.starts_with(tok.word, "type:") && tok.word.len() > 5 {
+                let value = tok.word[5..tok.word.len()].clone()
+                if clip_query_kind(value) is .Some(k) {
+                    q.kinds.push(k)
+                } else {
+                    q.unknown_kind = true
+                }
+                continue
+            }
+        }
+        q.terms.push(tok.word.clone())
+    }
+    q
+}
+
+priv fn clip_text_has(hay: str, needle: str) -> bool {
+    hay.len() > 0 && find_sub_from(hay, needle, 0) is .Some
+}
+
+/// Whether entry satisfies every term, source, kind and calendar-day constraint in q.
+priv fn clip_entry_matches_search(entry: ClipEntry, q: ClipSearchQuery, now_s: i64, tz_offset_s: i64) -> bool {
+    if q.unknown_kind || q.date_conflict { return false }
+    for term in q.terms {
+        if find_sub_from(entry.lower, term, 0) is .None { return false }
+    }
+    if q.sources.len() > 0 {
+        let name_l = std.text.lower(entry.src_name)
+        let bundle_l = std.text.lower(entry.src_bundle)
+        for src in q.sources {
+            if !clip_text_has(name_l, src) && !clip_text_has(bundle_l, src) { return false }
+        }
+    }
+    for k in q.kinds {
+        if !(entry.kind == k) { return false }
+    }
+    if q.date != ClipDateFilter.Any {
+        let day = sched_local_day(entry.copied_at_s, tz_offset_s)
+        let today = sched_local_day(now_s, tz_offset_s)
+        if q.date is ClipDateFilter.Today {
+            if day != today { return false }
+        } else {
+            if day != today - 1 { return false }
+        }
+    }
+    true
+}

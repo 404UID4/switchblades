@@ -1,0 +1,284 @@
+/// Unified Root ranking & title+keyword scoring helpers extracted from results.blood.
+namespace switchblade
+
+pub struct RankCandidate {
+    pub mr: MatchReceipt
+    pub prior_cb: i64
+    pub health_cb: i64 = 0
+    pub len_pen: i64 = 0
+    pub tie: u64 = 0
+    pub alias_tier: u64 = 0
+    pub kw_tier: u64 = 0
+    pub sensitive: bool = false
+    pub entry_id: Option<EntryId> = .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn res_has_u32(xs: Vec<u32>, v: u32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn res_row_beats(a: DisplayRow, b: DisplayRow) -> bool {
+    a.rank_key > b.rank_key || (a.rank_key == b.rank_key && a.kind is DisplayRowKind.Entry && b.kind is DisplayRowKind.Entry && a.entry_id.raw < b.entry_id.raw)
+}
+
+/// True when `ranked` already holds a non-file catalog match (app, command, alias, inline row).
+/// Checked before file insertion so filename hits don't suppress one-edit correction guesses.
+@budget(max_heap_allocs: 0)
+priv fn res_has_nonfile_intent(ranked: Vec<DisplayRow>) -> bool {
+    for r in ranked {
+        if !(r.kind is DisplayRowKind.Entry) && r.rank_key != 0 { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn res_typo_reserve_slots(typo_count: u64, ranked_limit: u64) -> u64 {
+    if typo_count == 0 || ranked_limit < 2 { return 0 }
+    std.num.min(typo_count, std.num.min(ranked_limit / 2, 2))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn res_is_protected_from_typo(r: DisplayRow) -> bool {
+    !(r.kind is DisplayRowKind.Entry) || r.receipt.stratum >= 4 || (r.receipt.class is MatchClass.Exact)
+}
+
+/// Clamp `ranked` to `ranked_limit` and drop the weakest non-exact, unlatched (`stratum < 4`)
+/// file rows needed to preserve up to 2 tail slots (at most half of `ranked_limit`) for
+/// stratum-2 typo guesses. Returns how many slots remain free for typo rows.
+priv fn res_reserve_typo_slots(mut ranked: Vec<DisplayRow>, typo_count: u64, ranked_limit: u64) -> u64 {
+    ranked.truncate(ranked_limit)
+    let reserve = res_typo_reserve_slots(typo_count, ranked_limit)
+    let i = ranked.len()
+    while i > 0 && ranked_limit - ranked.len() < reserve {
+        i = i - 1
+        if !res_is_protected_from_typo(ranked[i]) {
+            let _ = (try ranked.remove(i)).ok()
+        }
+    }
+    ranked_limit - ranked.len()
+}
+
+/// True when a non-Entry candidate with `rk` would enter the top-`limit` list.
+@budget(max_heap_allocs: 0)
+priv fn res_would_enter(rows: Vec<DisplayRow>, rk: u64, limit: u64) -> bool {
+    limit > 0 && (rows.len() < limit || rk > rows[limit - 1].rank_key)
+}
+
+/// True when a file Entry candidate `(rk, id)` would enter the top-`limit` list.
+@budget(max_heap_allocs: 0)
+priv fn res_would_enter_entry(rows: Vec<DisplayRow>, rk: u64, id: EntryId, limit: u64) -> bool {
+    if limit == 0 { return false }
+    if rows.len() < limit { return true }
+    let tail = rows[limit - 1]
+    rk > tail.rank_key || (rk == tail.rank_key && tail.kind is DisplayRowKind.Entry && id.raw < tail.entry_id.raw)
+}
+
+priv fn res_insert_ranked(mut rows: Vec<DisplayRow>, move cand: DisplayRow, limit: u64) {
+    rows.insert_top_k(move cand, limit, |a: DisplayRow, b: DisplayRow| -> bool { res_row_beats(a, b) })
+}
+
+/// Score frecency + query affinity, pack the 64-bit RankKey, and materialize a `RankReceipt` only
+/// when the candidate enters the top-`ctx.limit` slice (skipping `DisplayRow` allocation otherwise).
+priv fn res_rank_candidate(
+    ranked: Vec<DisplayRow>,
+    usage: UsageStore,
+    uri_key: str,
+    q_low: str,
+    cand: RankCandidate,
+    ctx: RootQueryContext,
+) -> Option<RankReceipt> {
+    let frec = if cand.sensitive { 0 } else { UsageStore.frecency_cb(usage, uri_key, ctx.now_s) }
+    let (aff, latched): (i64, bool) = if cand.sensitive {
+        (0, false)
+    } else {
+        UsageStore.affinity_cb_and_latch(usage, uri_key, q_low, ctx.now_s)
+    }
+    let tier = std.num.max(cand.alias_tier, cand.kw_tier)
+    let stratum: u64 = if tier >= 2 { 6 } else if tier == 1 { 5 } else if latched { 4 } else { 3 }
+    let lex = if cand.mr.lexical_cb > 0 { cand.mr.lexical_cb } else { 2000 }
+    let post = cand.prior_cb + cand.health_cb + frec + lex + aff - cand.len_pen
+    let rk = pack_rank_key(stratum, post, lex, cand.health_cb, cand.tie)
+    let enters = match cand.entry_id {
+        .Some(eid) => res_would_enter_entry(ranked, rk, eid, ctx.limit)
+        .None => res_would_enter(ranked, rk, ctx.limit)
+    }
+    if !enters { return .None }
+    .Some(RankReceipt {
+            rank_key: rk,
+            stratum,
+            prior_cb: cand.prior_cb,
+            health_cb: cand.health_cb,
+            frecency_cb: frec,
+            lexical_cb: lex,
+            affinity_cb: aff,
+            hl_mask64: cand.mr.hl_mask64,
+            class: cand.mr.class,
+        })
+}
+
+/// Check contiguous keyword matches scaled by `weight_pct / 100`, clearing title highlights when a keyword wins.
+@budget(max_heap_allocs: 0)
+priv fn res_score_keywords(
+    kws_lower: Vec<str>,
+    kws_ws: Vec<u64>,
+    term: str,
+    weight_pct: i64,
+    mut best_cb: i64,
+    mut best_hl: u64,
+    mut t_cls: MatchClass,
+) {
+    for ki: u64 in 0..kws_lower.len() {
+        let kw = kws_lower[ki]
+        let km = match_contiguous(kw, kw, kws_ws[ki], term)
+        if km.lexical_cb > 0 {
+            let scaled = (km.lexical_cb * weight_pct) / 100
+            if scaled > best_cb {
+                best_cb = scaled
+                best_hl = 0
+                t_cls = km.class
+            }
+        }
+    }
+}
+
+/// Shared title + 62%-weighted keyword multi-term scorer for Commands, Scripts, and Settings Panes.
+priv fn res_score_titled_keywords(
+    title: str,
+    title_lower: str,
+    ws_mask: u64,
+    kws_lower: Vec<str>,
+    kws_ws: Vec<u64>,
+    terms: Vec<str>,
+) -> MatchReceipt {
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let best_cls = MatchClass.None
+    let ok: bool = terms.len() > 0
+    for t in terms {
+        let mr = match_sw_full(title, title_lower, ws_mask, t, false)
+        let best_cb = mr.lexical_cb
+        let best_hl = mr.hl_mask64
+        let t_cls = mr.class
+        res_score_keywords(kws_lower, kws_ws, t, 62, mut best_cb, mut best_hl, mut t_cls)
+        if best_cb <= 0 { ok = false; break () }
+        tot = tot + best_cb
+        hl = hl | best_hl
+        best_cls = t_cls
+    }
+    if ok { MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl } } else { MatchReceipt {} }
+}
+
+priv fn res_score_app(a: AppRecord, terms: Vec<str>, explicit_file: bool) -> MatchReceipt {
+    let tot: i64 = 0
+    let hl: u64 = 0
+    let best_cls = MatchClass.None
+    let single_term = terms.len() == 1
+    let ok: bool = terms.len() > 0
+    for t in terms {
+        let mr = match_sw_full(a.title, a.title_lower, a.ws_mask, t, false)
+        let best_cb = mr.lexical_cb
+        let best_hl = mr.hl_mask64
+        let t_cls = mr.class
+        if best_cb == 0 && single_term && !explicit_file {
+            let sw = match_typo_swap(a.title_lower, t)
+            if sw.lexical_cb > best_cb {
+                best_cb = sw.lexical_cb; best_hl = sw.hl_mask64; t_cls = sw.class
+            }
+        }
+        for ai: u64 in 0..a.alts.len() {
+            let am = match_sw_full(a.alts[ai], a.alts_lower[ai], a.alts_ws[ai], t, false)
+            if am.lexical_cb > 0 {
+                let scaled = if match_class_is_contiguous(am.class) { (am.lexical_cb * 88) / 100 } else { (am.lexical_cb * 60) / 100 }
+                if scaled > best_cb {
+                    best_cb = scaled; best_hl = 0; t_cls = am.class
+                }
+            }
+        }
+        res_score_keywords(a.kws_lower, a.kws_ws, t, 62, mut best_cb, mut best_hl, mut t_cls)
+        if best_cb <= 0 { ok = false; break () }
+        tot = tot + best_cb
+        hl = hl | best_hl
+        best_cls = t_cls
+    }
+    if ok { MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl } } else { MatchReceipt {} }
+}
+
+priv struct FileRecentGroup {
+    key: str
+    sug: u64
+    rank_ts: f64
+    entry_raw: u32
+}
+
+priv fn res_cmp_recent_file_group(a: FileRecentGroup, b: FileRecentGroup) -> std.Ordering {
+    if a.rank_ts > b.rank_ts { return std.Ordering.Less }
+    if a.rank_ts < b.rank_ts { return std.Ordering.Greater }
+    if a.entry_raw < b.entry_raw { return std.Ordering.Less }
+    if a.entry_raw > b.entry_raw { return std.Ordering.Greater }
+    a.key.cmp(b.key)
+}
+
+/// File usage groups ordered by exact last-open rank timestamp descending, reusing indexed entries only.
+priv fn res_recent_file_groups(usage: UsageStore, idx: SearchIndex, now_s: i64) -> Vec<FileRecentGroup> {
+    let out: Vec<FileRecentGroup> = []
+    let seen: Map<str, bool> = Map.new()
+    let groups = usage.stat_keys.values_view()
+    for gi: u64 in 0..groups.len() {
+        let ids = groups[gi]
+        if ids.len() == 0 { continue }
+        let uk = usage.stats[ids[0]].key
+        if !std.text.starts_with(uk, "file:") || seen.contains_str(uk) { continue }
+        seen.insert(uk.clone(), true)
+        let rank_ts = usage.stats[ids[0]].rank_ts
+        for k: u64 in 1..ids.len() {
+            if usage.stats[ids[k]].rank_ts > rank_ts { rank_ts = usage.stats[ids[k]].rank_ts }
+        }
+        let entry_raw: u32 = match SearchIndex.find_path(idx, uk[5..uk.len()]) {
+            .Some(id) => id.raw,
+            .None => 0xffff_ffff,
+        }
+        out.push(FileRecentGroup { key: uk.clone(), sug: UsageStore.suggestion_group(usage, ids, now_s), rank_ts, entry_raw })
+    }
+    out.sort_by(|a: FileRecentGroup, b: FileRecentGroup| -> std.Ordering { res_cmp_recent_file_group(a, b) })
+    out
+}
+
+/// Materialize only competitive rows; the usage key index also deduplicates migrated TSV rows.
+priv fn res_add_file_suggestion(mut out: Vec<DisplayRow>, idx: SearchIndex, overrides: OverrideStore, uk: str, sug: u64, tie: u64, ctx: RootQueryContext) {
+    if OverrideStore.is_hidden(overrides, uk) { return () }
+    let pin_i = OverrideStore.pin_index(overrides, uk)
+    let is_pin = pin_i is .Some
+    if !is_pin && sug == 0 { return () }
+    let stratum: u64 = if is_pin { 6 } else { 4 }
+    let post: i64 = if pin_i is .Some(pi) { 10000 - pi.to_i64() }
+        else { 2000 + std.num.min(sug / 10, 20000).to_i64() }
+    let rk = pack_rank_key(stratum, post, 0, 0, if is_pin { 0 } else { tie })
+    if ctx.limit == 0 || (out.len() >= ctx.limit && rk < out[ctx.limit - 1].rank_key) { return () }
+    if SearchIndex.find_path(idx, uk[5..uk.len()]) is .Some(id) {
+        let slot = id.raw.to_u64()
+        if (idx.name_masks[slot] & APP_MASK_BIT) != 0 { return () }
+        if !res_would_enter_entry(out, rk, id, ctx.limit) { return () }
+        let e = idx.entries[slot]
+        res_insert_ranked(mut out, row_from_entry_rc(e, id, uk.clone(), is_pin, RankReceipt { rank_key: rk, stratum }), ctx.limit)
+    }
+}
+
+/// Blank-query suggestion receipt for `uk`: skips hidden, unpinned/unused, or non-competitive items.
+priv fn res_suggestion_receipt(out: Vec<DisplayRow>, usage: UsageStore, overrides: OverrideStore, uk: str, ctx: RootQueryContext) -> Option<RankReceipt> {
+    if OverrideStore.is_hidden(overrides, uk) { return .None }
+    let (stratum, post): (u64, i64) = if OverrideStore.pin_index(overrides, uk) is .Some(pi) {
+        (6, 10000 - pi.to_i64())
+    } else {
+        let sug = UsageStore.suggestion_score(usage, uk, ctx.now_s)
+        if sug == 0 { return .None }
+        (4, 2000 + std.num.min(sug / 10, 20000).to_i64())
+    }
+    let rk = pack_rank_key(stratum, post, 0, 0, 0)
+    if !res_would_enter(out, rk, ctx.limit) { return .None }
+    .Some(RankReceipt { rank_key: rk, stratum })
+}

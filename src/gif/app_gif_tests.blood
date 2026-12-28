@@ -1,0 +1,350 @@
+/// GIF mode against a real temporary library folder and the demo panel: loading flat and repo
+/// layouts, importing with `gifs.tsv` rows, stale results, and the convert/copy keyboard paths.
+namespace switchblade
+
+priv fn gif_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "a flat GIF library loads, imports with unique names and never gets an index" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-flat-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let lib = "$tmp/lib"
+        std.sys.Fs.make_dir_all(lib)?
+        gif_test_write("$lib/ship-it.gif", "GIF89a-one")?
+        gif_test_write("$lib/notes.txt", "x")?
+        assert host_write_config_text(home, GIF_CONFIG_FILE, "library\t$lib/\nmax_kb\t512\n")
+        let g = GifState {}
+        gif_load_library(mut g, home, "/Users/demo")
+        assert g.loaded && g.root == lib && !g.repo_layout && g.config.max_bytes == 524_288
+        assert g.items.len() == 1 && g.items[0].path == "$lib/ship-it.gif"
+        gif_test_write("$tmp/out.gif", "GIF89a-two")?
+        let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: "ship-it", src: "$tmp/out.gif", tags: "launch", source: "https://x.com/a/status/1" }, GifImportHow.Move)
+        assert err == "" && dest == "$lib/ship-it-2.gif"
+        assert std.sys.Fs.read_text(dest)? == "GIF89a-two" && !(std.sys.Fs.exists("$tmp/out.gif")?)
+        assert !(std.sys.Fs.exists("$lib/$GIF_INDEX_FILE")?)
+        // Importing a user's own GIF copies it and leaves the original in place.
+        gif_test_write("$tmp/mine.gif", "GIF89a-mine")?
+        let (kept, _) = gif_import_file(g.root, false, GifImportSpec { base: "mine", src: "$tmp/mine.gif", tags: "", source: "" }, GifImportHow.Copy)
+        assert kept == "$lib/mine.gif" && std.sys.Fs.exists("$tmp/mine.gif")?
+        gif_load_library(mut g, home, "/Users/demo")
+        assert g.items.len() == 3
+        // The default library lives in Switchblade's config folder.
+        assert gif_library_root(GifConfig {}, home, "/Users/demo") == host_config_path(home, "gifs")
+        assert gif_library_root(GifConfig { library: "~/code/gifs/" }, home, "/Users/demo") == "/Users/demo/code/gifs"
+    }
+}
+
+test "a repo-style GIF library reads gifs.tsv tags and appends a row for each import" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-repo-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let lib = host_config_path(home, "gifs")
+        std.sys.Fs.make_dir_all("$lib/gifs")?
+        gif_test_write("$lib/gifs/this-is-fine.gif", "GIF89a")?
+        gif_test_write("$lib/$GIF_INDEX_FILE", "file\ttags\tsource\ngifs/this-is-fine.gif\tfire calm\thttps://x.com/a/status/1")?
+        let g = GifState {}
+        gif_load_library(mut g, home, "/Users/demo")
+        assert g.repo_layout && g.items.len() == 1 && g.items[0].tags == "fire calm"
+        assert gif_library_filter(g.items, "calm").len() == 1
+        gif_test_write("$tmp/out.gif", "GIF89a-new")?
+        let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: "when-it-builds", src: "$tmp/out.gif", tags: "when it builds", source: "https://x.com/b/status/2" }, GifImportHow.Move)
+        assert err == "" && dest == "$lib/gifs/when-it-builds.gif"
+        let index = std.sys.Fs.read_text("$lib/$GIF_INDEX_FILE")?
+        assert index == "file\ttags\tsource\ngifs/this-is-fine.gif\tfire calm\thttps://x.com/a/status/1\ngifs/when-it-builds.gif\twhen it builds\thttps://x.com/b/status/2\n"
+        gif_load_library(mut g, home, "/Users/demo")
+        assert g.items.len() == 2 && g.items[1].tags == "when it builds"
+        // A `gifs/` folder without an index still counts as the repo layout; the first import writes the header.
+        let tmp2 = "$tmp/two"
+        std.sys.Fs.make_dir_all("$tmp2/gifs")?
+        gif_test_write("$tmp/b.gif", "GIF89a")?
+        let (d2, _) = gif_import_file(tmp2, true, GifImportSpec { base: "b", src: "$tmp/b.gif", tags: "", source: "" }, GifImportHow.Move)
+        assert d2 == "$tmp2/gifs/b.gif" && std.sys.Fs.read_text("$tmp2/$GIF_INDEX_FILE")? == "file\ttags\tsource\ngifs/b.gif\t\t\n"
+    }
+}
+
+test "a local GIF that already fits is imported as it is; anything else is converted" {
+    let small = gif_parse_request("/m/a.GIF") ?? return ()
+    assert gif_import_as_is(small, 1000, GIF_DEFAULT_MAX_BYTES)
+    assert !gif_import_as_is(small, GIF_DEFAULT_MAX_BYTES + 1, GIF_DEFAULT_MAX_BYTES)
+    assert !gif_import_as_is(small, 0, GIF_DEFAULT_MAX_BYTES)
+    let trimmed = gif_parse_request("/m/a.gif 1-2") ?? return ()
+    assert !gif_import_as_is(trimmed, 1000, GIF_DEFAULT_MAX_BYTES)
+    let video = gif_parse_request("/m/a.mp4") ?? return ()
+    assert !gif_import_as_is(video, 1000, GIF_DEFAULT_MAX_BYTES)
+    let remote = gif_parse_request("https://cdn.example.com/a.gif") ?? return ()
+    assert !gif_import_as_is(remote, 1000, GIF_DEFAULT_MAX_BYTES)
+    let x = gif_parse_request("https://x.com/a/status/1/video/3") ?? return ()
+    assert gif_source_link(x) == "https://x.com/a/status/1/video/3" && gif_source_link(video) == ""
+}
+
+test "an unquoted local path with spaces counts as one file only when it exists" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-space-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all("$tmp/My Movies")?
+        gif_test_write("$tmp/My Movies/a clip.mov", "x")?
+        let r = gif_request_for("$tmp/My Movies/a clip.mov", "/Users/demo") ?? return ()
+        assert r.source == GifSource.Local { path: "$tmp/My Movies/a clip.mov" } && r.caption == ""
+        let missing = gif_request_for("$tmp/My Movies/b clip.mov", "/Users/demo") ?? return ()
+        assert missing.source == GifSource.Local { path: "$tmp/My" } && missing.caption == "Movies/b clip.mov"
+    }
+}
+
+test "GIF mode in demo: the grid filters, a pasted link turns ↵ into Convert, and ↵ copies a GIF" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Gif, true)
+        let host = HostHandle { raw: 0 }
+        app_gif_on_enter(mut st)
+        app_gif_rebuild(mut st)
+        assert st.live.gif.items.len() == 12 && st.live.gif.hits.len() == 12 && st.live.gif.request is .None
+        st.query = "celebrate"
+        app_gif_rebuild(mut st)
+        assert st.live.gif.hits.len() == 2
+        let acts = build_gif_actions(st)
+        assert acts[0].kind is RowActionKind.CopyFile && acts[0].title == "Copy GIF"
+        app_gif_action(mut st, host, RowActionKind.CopyFile, 10)
+        assert st.overlay.toast == "Copied ship it"
+        st.query = "https://x.com/vishalvinjapuri/status/2132360215660220769 2-5 ship"
+        app_gif_rebuild(mut st)
+        assert st.live.gif.hits.len() == 0 && st.live.gif.request is .Some
+        let convert = build_gif_actions(st)
+        assert convert[0].kind is RowActionKind.GifConvert && convert[0].title == "Convert to GIF · @vishalvinjapuri"
+        app_gif_action(mut st, host, RowActionKind.CopyFile, 20)
+        assert st.overlay.toast == "Preview: would convert @vishalvinjapuri into a GIF" && !st.live.gif.job.busy()
+        assert gif_empty_state(st.live.gif).headline == "Convert @vishalvinjapuri · 2–5 s · “ship”"
+    }
+}
+
+test "GIF step results under a stale or foreign tag never advance the running job" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Gif, true)
+        let host = HostHandle { raw: 0 }
+        let req = gif_parse_request("https://x.com/a/status/1") ?? return ()
+        let _ = GifJob.begin(mut st.live.gif.job, req, "/nonexistent", GIF_DEFAULT_MAX_BYTES, "", "")
+        st.live.gif.gen = 4
+        st.live.gif.running = "gif:4"
+        let old = ScriptRunResult { path: "gif:3", exit_code: 0, mode: ScriptMode.Silent, output: "" }
+        assert app_gif_result(mut st, host, old, 1) && st.live.gif.job.stage is GifStage.Fetching && st.live.gif.running == "gif:4"
+        let other = ScriptRunResult { path: "speedtest:1:1", exit_code: 0, mode: ScriptMode.Silent, output: "" }
+        assert !app_gif_result(mut st, host, other, 2)
+        // The live tag advances: the fetch answer is unreadable here, so the job explains instead of hanging.
+        let cur = ScriptRunResult { path: "gif:4", exit_code: 0, mode: ScriptMode.Silent, output: "" }
+        assert app_gif_result(mut st, host, cur, 3)
+        assert st.live.gif.job.stage is GifStage.Failed && st.live.gif.job.error == "fxtwitter couldn’t read that post. It may be deleted or private." && st.live.gif.running == ""
+    }
+}
+
+test "GIF proofs stage empty, long, converting and failed panels from demo data" {
+    let st = test_launcher(ViewMode.Gif, true)
+    app_gif_proof(mut st, "gif-long")
+    assert st.live.gif.hits.len() == 40
+    app_gif_proof(mut st, "gif-converting")
+    assert st.live.gif.job.busy() && st.live.gif.job.encodes == 2 && st.live.gif.job.note == "video 1 of 2"
+    let failed = test_launcher(ViewMode.Gif, true)
+    app_gif_proof(mut failed, "gif-failed")
+    assert failed.query == "~/Movies/standup.mov" && failed.live.gif.job.stage is GifStage.Failed
+    assert gif_empty_state(failed.live.gif).message.starts_with("ffmpeg isn’t installed.")
+    let empty = test_launcher(ViewMode.Gif, true)
+    app_gif_proof(mut empty, "gif-empty")
+    assert gif_empty_state(empty.live.gif).headline == "No GIFs yet"
+}
+
+test "both hosts give gif: steps a 10-minute budget instead of the 15 s default" {
+    provide { std.sys.Host } {
+        assert GIF_TAG_PREFIX == "gif:"
+        let mac = std.sys.Fs.read_text("libs/switchblade_host/mac/ext_mac.m")?
+        assert mac.contains("#define EXT_GIF_TIMEOUT_S   600.0\n") && mac.contains("[tag_str hasPrefix:@\"gif:\"] ? EXT_GIF_TIMEOUT_S")
+        let linux = std.sys.Fs.read_text("libs/gui2/linux/os_linux_scripts.c")?
+        assert linux.contains(".timeout_ms = strncmp(j->tag, \"gif:\", 4) == 0 ? 600000 : 15000,")
+    }
+}
+
+priv fn gif_test_root_has_gif(mut st: LauncherState, host: HostHandle) -> bool needs { AppServices, std.sys.Clock } {
+    st.query = "gif"
+    app_rebuild_rows(mut st, host)
+    for r in st.rows { if r.uri_key == CMD_SLUG_GIF { return true } }
+    false
+}
+
+test "GIF Mode is a Lab that is off by default and round-trips through overrides" {
+    assert !OverrideStore.new().labs_gif_mode && !settings_snapshot(test_launcher(ViewMode.Settings, true)).labs_gif_mode
+    assert OverrideStore.lab_off(OverrideStore.new(), CMD_SLUG_GIF) && !OverrideStore.lab_off(OverrideStore.new(), "cmd:emoji")
+    assert !OverrideStore.encode_tsv(OverrideStore.new()).contains("GM\t")
+    let on = OverrideStore.new()
+    on.labs_gif_mode = true
+    on.labs_gif_mode_set = true
+    assert OverrideStore.encode_tsv(on).contains("GM\t1\n")
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(on))
+    assert back.labs_gif_mode && !OverrideStore.lab_off(back, CMD_SLUG_GIF)
+    // Hiding the command by hand still works and survives the lab being switched off.
+    assert OverrideStore.hide(mut back, CMD_SLUG_GIF) && OverrideStore.is_hidden(back, CMD_SLUG_GIF)
+    for p in [Platform.MacOS, Platform.Linux] {
+        let labs = settings_active_rows(SettingsSection.Labs, "", p)
+        assert labs[labs.len() - 1] == SettingRow.LabsGifMode && SettingRow.LabsGifMode.title() == "GIF Mode"
+    }
+}
+
+test "Root offers the GIF command only while the GIF Mode lab is on" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for p in [Platform.MacOS, Platform.Linux] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = p
+            st.catalog.cmds = builtin_commands_for(p)
+            assert !gif_test_root_has_gif(mut st, host)
+            st.overrides.labs_gif_mode = true
+            assert gif_test_root_has_gif(mut st, host)
+        }
+    }
+}
+
+test "with the lab off, the GIF view and a bound cmd:gif hotkey explain where to turn it on" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cmds = builtin_commands()
+        app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        assert st.mode is ViewMode.Root && st.overlay.toast == GIF_LAB_OFF_TOAST
+        OverrideStore.set_hotkey(mut st.overrides, CMD_SLUG_GIF, 5, MOD_ALT, "⌥G")
+        app_clear_toast(mut st)
+        app_run_custom_hotkey(mut st, mut vs, host, 0, 100)
+        assert st.visible && st.mode is ViewMode.Root && st.overlay.toast == GIF_LAB_OFF_TOAST
+        app_run_system_action(mut st, mut vs, host, SystemAction.OpenGif, 150)
+        assert st.mode is ViewMode.Root
+        assert ctl_enter_named_mode(mut st, mut vs, host, "gif", false, 160) == Option<str>.Some("root")
+    }
+}
+
+test "GIF is a Root command with its own bindable shortcut that toggles the view" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.overrides.labs_gif_mode = true
+        st.catalog.cmds = builtin_commands()
+        assert cmd_slug(SystemAction.OpenGif) == "cmd:gif" && cmd_support(SystemAction.OpenGif) is PlatformSupport.All
+        assert ViewMode.parse("gifs") is .Some(ViewMode.Gif) && ctl_mode_name(ViewMode.Gif) == "gif"
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:gif", 5, MOD_ALT, "⌥G")
+        app_run_custom_hotkey(mut st, mut vs, host, 0, 100)
+        assert st.mode is ViewMode.Gif && st.visible && st.live.gif.hits.len() == 12
+        app_run_custom_hotkey(mut st, mut vs, host, 0, 200)
+        assert !st.visible
+        assert summon_grace_ns(ViewMode.Gif) == SUMMON_GRACE_ACTIVE_NS
+    }
+}
+
+test "proofs turn the GIF lab on with --lab-gif or --mode gif, never by default" {
+    assert !parse_cli(["switchblade", "--demo"]).proof_lab_gif
+    assert parse_cli(["switchblade", "--demo", "--lab-gif"]).proof_lab_gif
+}
+
+test "editing a failed GIF request to another link clears the error and shows the new preview" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Gif, true)
+        st.rt.user_home = "/Users/demo"
+        let host = HostHandle { raw: 0 }
+        app_set_query_plain(mut st, "~/Movies/a.mov")
+        app_gif_rebuild(mut st)
+        let req_a = gif_parse_request("/Users/demo/Movies/a.mov") ?? return ()
+        let _ = GifJob.begin(mut st.live.gif.job, req_a, "/demo", GIF_DEFAULT_MAX_BYTES, "", "")
+        let _ = GifJob.advance(mut st.live.gif.job, 127, "", "", 0, st.platform)
+        // Rebuilding with the same request (unexpanded ~/) preserves the failure.
+        app_gif_rebuild(mut st)
+        assert st.live.gif.job.stage is GifStage.Failed
+        assert gif_empty_state(st.live.gif).headline == "Couldn’t make the GIF"
+
+        // Editing to link B clears link A's failure and reveals link B's Convert preview.
+        app_set_query_plain(mut st, "https://x.com/b/status/2")
+        app_gif_rebuild(mut st)
+        assert st.live.gif.job.stage is GifStage.Idle
+        assert gif_empty_state(st.live.gif).headline == "Convert @b"
+
+        // If link A fails while the user has already edited the query to link B, B's preview stays visible.
+        let req_x = gif_parse_request("https://x.com/a/status/1") ?? return ()
+        let _ = GifJob.begin(mut st.live.gif.job, req_x, "/nonexistent", GIF_DEFAULT_MAX_BYTES, "", "")
+        st.live.gif.gen = 1
+        st.live.gif.running = "gif:1"
+        app_set_query_plain(mut st, "https://x.com/b/status/2")
+        app_gif_rebuild(mut st)
+        assert app_gif_result(mut st, host, ScriptRunResult { path: "gif:1", exit_code: 0, mode: ScriptMode.Silent, output: "" }, 10)
+        assert st.live.gif.job.stage is GifStage.Idle
+        assert gif_empty_state(st.live.gif).headline == "Convert @b"
+        assert st.overlay.toast.starts_with("Couldn’t make the GIF:")
+    }
+}
+
+test "app_gif_tick resolves unquoted existing local paths with spaces in live mode" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-tick-space-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        std.sys.Fs.make_dir_all("$tmp/Movies")?
+        let clip_path = "$tmp/Movies/my clip.mov"
+        gif_test_write(clip_path, "video-bytes")?
+
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        app_gif_tick(mut st)
+        assert st.live.gif.loaded
+
+        app_set_query_plain(mut st, clip_path)
+        app_gif_rebuild(mut st)
+        assert gif_empty_state(st.live.gif).headline == "Convert my · “clip.mov”"
+        st.dirty = false
+        app_gif_tick(mut st)
+        assert st.dirty
+        assert gif_empty_state(st.live.gif).headline == "Convert my clip.mov"
+        assert build_gif_actions(st)[0].title == "Convert to GIF · my clip.mov"
+    }
+}
+
+test "app_gif_imported only clears the query and selects the import when the request still matches" {
+    provide { std.sys.Host, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-imported-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let lib = host_config_path(home, "gifs")
+        std.sys.Fs.make_dir_all(lib)?
+        gif_test_write("$lib/zeta.gif", "GIF89a-z")?
+        gif_test_write("$lib/alpha.gif", "GIF89a-a")?
+        let host = HostHandle { raw: 0 }
+
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        app_gif_tick(mut st)
+
+        let req_a = gif_parse_request("https://x.com/a/status/1") ?? return ()
+        let req_b_str = "https://x.com/b/status/2"
+        app_set_query_plain(mut st, req_b_str)
+        app_gif_rebuild(mut st)
+        app_gif_imported(mut st, host, req_a, "$lib/alpha.gif", "", "1 KB", 10)
+        assert st.query == req_b_str
+        assert gif_empty_state(st.live.gif).headline == "Convert @b"
+
+        // Switching to a library search keeps the query and the previously selected GIF.
+        app_set_query_plain(mut st, "")
+        app_gif_rebuild(mut st)
+        let zeta_i = for i: u64 in 0..st.live.gif.hits.len() { if st.live.gif.items[st.live.gif.hits[i]].path == "$lib/zeta.gif" { break i } } else { 99 }
+        assert zeta_i < st.live.gif.hits.len()
+        st.selected = zeta_i
+        gif_test_write("$lib/aaa.gif", "GIF89a-0")?
+        app_gif_imported(mut st, host, req_a, "$lib/aaa.gif", "", "1 KB", 20)
+        assert st.live.gif.items[st.live.gif.hits[st.selected]].path == "$lib/zeta.gif"
+
+        // Matching request (including ~/ expansion) clears the query and selects the imported GIF.
+        let req_local = gif_parse_request("$tmp/clip.mov") ?? return ()
+        app_set_query_plain(mut st, "~/clip.mov")
+        app_gif_rebuild(mut st)
+        app_gif_imported(mut st, host, req_local, "$lib/aaa.gif", "", "1 KB", 30)
+        assert st.query == ""
+        assert st.live.gif.items[st.live.gif.hits[st.selected]].path == "$lib/aaa.gif"
+    }
+}

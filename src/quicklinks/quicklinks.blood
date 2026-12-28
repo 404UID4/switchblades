@@ -1,0 +1,484 @@
+/// User-defined quicklinks: `{query}` URLs, prefix and Tab matching, ranked search, and TSV persistence.
+namespace switchblade
+
+priv const QUICKLINK_QUERY_TOKEN: str = "{query}"
+priv const QUICKLINK_DEFAULT_SYMBOL: str = "globe"
+
+@derive(Eq, Copy)
+pub struct QuicklinkId {
+    pub raw: u32
+}
+
+@derive(Eq)
+pub struct Quicklink {
+    pub id: QuicklinkId
+    pub keyword: str
+    pub keyword_lower: str
+    pub name: str
+    pub name_lower: str
+    pub url: str
+    pub symbol: str
+    pub app: str = ""
+}
+
+pub struct QuicklinkMatch {
+    pub key: str = ""
+    pub id: QuicklinkId
+    pub title: str
+    pub subtitle: str
+    pub url: str
+    pub symbol: str
+    pub arg: str
+    pub is_fallback: bool
+}
+
+/// How to open a quicklink URL in a named app: `open -a` on macOS, the app's desktop file on Linux.
+pub struct QuicklinkLaunchCmd {
+    pub prog: str
+    pub args: Vec<str>
+}
+
+pub struct QuicklinkInput { pub keyword: str, pub name: str, pub url: str, pub symbol: str = "", pub app: str = "" }
+
+priv fn quicklink_make(raw: u32, input: QuicklinkInput) -> Quicklink {
+    Quicklink {
+        id: QuicklinkId { raw },
+        keyword: input.keyword.clone(),
+        keyword_lower: std.text.lower(input.keyword),
+        name: input.name.clone(),
+        name_lower: std.text.lower(input.name),
+        url: input.url.clone(),
+        symbol: input.symbol.clone(),
+        app: input.app.clone(),
+    }
+}
+
+/// True when the link's URL holds a `{query}` token.
+@budget(max_heap_allocs: 0)
+priv fn quicklink_takes_query(link: Quicklink) -> bool {
+    std.text.contains(link.url, QUICKLINK_QUERY_TOKEN)
+}
+
+/// RFC 3986 percent-encoding: ASCII alnum and `-` `_` `.` `~` stay, every other UTF-8 byte
+/// becomes uppercase `%XX`.
+priv fn quicklink_percent_encode(input: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, input, std.enc.PercentSet.Component)
+    out
+}
+
+/// True when the link's URL holds at least one named `{argument ...}` field.
+priv fn quicklink_has_args(link: Quicklink) -> bool {
+    tpl_has_args(link.url)
+}
+
+/// The link's URL with every `{query}` replaced by the trimmed, percent-encoded argument.
+priv fn quicklink_url_for(link: Quicklink, arg: str) -> str {
+    std.text.replace(link.url, QUICKLINK_QUERY_TOKEN, quicklink_percent_encode(std.text.trim(arg)))
+}
+
+/// Single-pass URL expansion for `{query}` and named `{argument ...}` fields, percent-encoded.
+priv fn quicklink_url_with_args(link: Quicklink, arg: str, fields: Vec<TemplateField>, values: Vec<str>) -> str {
+    tpl_expand_quicklink(link.url, arg, fields, values)
+}
+
+/// The row title for a search: `Search GitHub for "switchblade"`, or the bare name for a blank argument.
+priv fn quicklink_search_title(link: Quicklink, arg: str) -> str {
+    let trimmed: str = std.text.trim(arg)
+    if trimmed.len() == 0 { link.name.clone() } else { "Search ${link.name} for \"$trimmed\"" }
+}
+
+priv fn quicklink_key(link: Quicklink) -> str {
+    "ql:${link.keyword_lower}"
+}
+
+/// Ten everyday search shortcuts; every builtin takes a query.
+priv fn builtin_quicklinks() -> Vec<Quicklink> {
+    [
+        quicklink_make(0, QuicklinkInput { keyword: "g", name: "Google", url: "https://www.google.com/search?q={query}", symbol: "magnifyingglass" }),
+        quicklink_make(1, QuicklinkInput { keyword: "gh", name: "GitHub", url: "https://github.com/search?q={query}", symbol: "chevron.left.forwardslash.chevron.right" }),
+        quicklink_make(2, QuicklinkInput { keyword: "yt", name: "YouTube", url: "https://www.youtube.com/results?search_query={query}", symbol: "play.rectangle" }),
+        quicklink_make(3, QuicklinkInput { keyword: "map", name: "Maps", url: "https://maps.apple.com/?q={query}", symbol: "map" }),
+        quicklink_make(4, QuicklinkInput { keyword: "wiki", name: "Wikipedia", url: "https://en.wikipedia.org/w/index.php?search={query}", symbol: "book" }),
+        quicklink_make(5, QuicklinkInput { keyword: "mdn", name: "MDN", url: "https://developer.mozilla.org/en-US/search?q={query}", symbol: "doc.text.magnifyingglass" }),
+        quicklink_make(6, QuicklinkInput { keyword: "npm", name: "npm", url: "https://www.npmjs.com/search?q={query}", symbol: "shippingbox" }),
+        quicklink_make(7, QuicklinkInput { keyword: "rs", name: "docs.rs", url: "https://docs.rs/releases/search?query={query}", symbol: "wrench.and.screwdriver" }),
+        quicklink_make(8, QuicklinkInput { keyword: "so", name: "Stack Overflow", url: "https://stackoverflow.com/search?q={query}", symbol: "questionmark.bubble" }),
+        quicklink_make(9, QuicklinkInput { keyword: "x", name: "X", url: "https://x.com/search?q={query}", symbol: "bubble.left" }),
+    ]
+}
+
+priv fn quicklink_at(links: Vec<Quicklink>, id: QuicklinkId) -> Quicklink {
+    links[id.raw.to_u64()].clone()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quicklink_find_idx(links: Vec<Quicklink>, keyword_lower: str) -> Option<u64> {
+    for i: u64 in 0..links.len() {
+        if links[i].keyword_lower == keyword_lower { return .Some(i) }
+    }
+    .None
+}
+
+priv fn quicklink_match_static(link: Quicklink) -> QuicklinkMatch {
+    QuicklinkMatch {
+        key: quicklink_key(link),
+        id: link.id,
+        title: link.name.clone(),
+        subtitle: link.url.clone(),
+        url: link.url.clone(),
+        symbol: link.symbol.clone(),
+        arg: "",
+        is_fallback: false,
+    }
+}
+
+priv fn quicklink_match_query(link: Quicklink, arg: str, is_fallback: bool) -> QuicklinkMatch {
+    QuicklinkMatch {
+        key: quicklink_key(link),
+        id: link.id,
+        title: quicklink_search_title(link, arg),
+        subtitle: link.name.clone(),
+        url: quicklink_url_for(link, arg),
+        symbol: link.symbol.clone(),
+        arg: arg.clone(),
+        is_fallback,
+    }
+}
+
+/// Splits `"gh switchblade"` into the keyword `gh` and trimmed argument `switchblade`, or matches a static
+/// quicklink (URL without `{query}`) on an exact bare keyword so Enter opens it directly.
+priv fn match_quicklink_prefix(links: Vec<Quicklink>, raw_query: str) -> Option<QuicklinkMatch> {
+    let q: str = std.text.trim(raw_query)
+    if q.len() == 0 || std.text.contains(raw_query, "\n") || std.text.contains(raw_query, "\r") {
+        return .None
+    }
+    match std.text.find_byte_from(q, 0, |b: u8| -> bool { b == ' ' || b == '\t' }) {
+        .None => {
+            let idx = quicklink_find_idx(links, std.text.lower(q)) ?? return .None
+            if quicklink_takes_query(links[idx]) { .None } else { .Some(quicklink_match_static(links[idx])) }
+        }
+        .Some(sep) => {
+            let arg = std.text.trim(q[sep..q.len()])
+            if sep == 0 || arg.len() == 0 { return .None }
+            let idx = quicklink_find_idx(links, std.text.lower(q[0..sep])) ?? return .None
+            if !quicklink_takes_query(links[idx]) { return .None }
+            .Some(quicklink_match_query(links[idx], arg, false))
+        }
+    }
+}
+
+/// Exact case-insensitive keyword for Tab-into-argument mode; requires `{query}` and no argument.
+priv fn match_quicklink_keyword(links: Vec<Quicklink>, raw_query: str) -> Option<Quicklink> {
+    let q: str = std.text.trim(raw_query)
+    if q.len() == 0 || std.text.contains(raw_query, "\n") || std.text.contains(raw_query, "\r") {
+        return .None
+    }
+    if std.text.find_byte_from(q, 0, |b: u8| -> bool { b == ' ' || b == '\t' }) is .Some {
+        return .None
+    }
+    let idx = quicklink_find_idx(links, std.text.lower(q)) ?? return .None
+    if quicklink_takes_query(links[idx]) || quicklink_has_args(links[idx]) { .Some(links[idx].clone()) } else { .None }
+}
+
+/// Quicklink `keyword_lower` as a fallback for a non-blank single-line query: a search for the trimmed
+/// query, or the link itself when its URL takes none.
+priv fn quicklink_fallback_match(links: Vec<Quicklink>, keyword_lower: str, query: str) -> Option<QuicklinkMatch> {
+    let q: str = std.text.trim(query)
+    if q.len() == 0 || std.text.contains(query, "\n") || std.text.contains(query, "\r") { return .None }
+    let idx = quicklink_find_idx(links, keyword_lower) ?? return .None
+    if quicklink_takes_query(links[idx]) {
+        .Some(quicklink_match_query(links[idx], q, true))
+    } else {
+        .Some(QuicklinkMatch { is_fallback: true, ..quicklink_match_static(links[idx]) })
+    }
+}
+
+/// Allow only http:// or https:// quicklink URLs (case-insensitive).
+priv fn quicklink_url_allowed(url: str) -> bool {
+    let low: str = std.text.lower(url)
+    std.text.starts_with(low, "https://") || std.text.starts_with(low, "http://")
+}
+
+/// An app to open with: empty (default browser) or a name/path that can't be read as a command-line flag.
+priv fn quicklink_app_allowed(app: str) -> bool {
+    app.len() == 0 || app.byte(0) != '-'
+}
+
+/// Linux desktop-file id for an app name: `firefox.desktop` and `org.gnome.Epiphany` stay as typed,
+/// a display name like `Google Chrome` (or `Dr. Web`) becomes `google-chrome` (`dr.-web`).
+priv fn quicklink_desktop_id(app: str) -> str {
+    if std.text.contains(app, ".") && !std.text.contains(app, " ") {
+        app.clone()
+    } else {
+        std.text.replace(std.text.lower(app), " ", "-")
+    }
+}
+
+/// The final component of a path that may use Windows `\` or POSIX `/` separators.
+priv fn quicklink_path_base_any(path: str) -> str {
+    let start: u64 = path.len()
+    while start > 0 && path.byte(start - 1) != '/' && path.byte(start - 1) != '\\' { start = start - 1 }
+    path[start..path.len()].clone()
+}
+
+/// A launchable Windows executable: a fully-qualified `.exe` path with no embedded quote, which
+/// is what the scanner's canonical target column holds for a Start Menu `.lnk` or an AppsFolder
+/// entry. A drive-rooted `\foo` is not enough: ShellExecute would resolve it against the current
+/// drive instead of the file the catalog scanned.
+priv fn quicklink_windows_exe(path: str) -> bool {
+    let p = std.text.trim(path).clone()
+    if p.len() < 5 || !std.text.lower(p).ends_with(".exe") { return false }
+    if std.text.contains(p, "\"") { return false }
+    std.path.is_fully_qualified_win(p)
+}
+
+/// The lowercased file-name stem of a Windows executable (`chrome.exe` → `chrome`), used only to
+/// resolve a bare browser name against a unique catalog target.
+priv fn quicklink_windows_exe_stem(path: str) -> str {
+    let base = std.text.lower(quicklink_path_base_any(path))
+    if std.text.ends_with(base, ".exe") && base.len() > 4 { base[0..(base.len() - 4)].clone() } else { base }
+}
+
+/// The executable a scanned Windows app row can pass a URL to: its canonical target when that is a
+/// real `.exe`, else the row's own path when it is one. A `.lnk`, Store AUMID, script, or launcher
+/// with arguments is not safe for CreateProcess-style URL handoff, so it resolves to "".
+priv fn quicklink_windows_target(cat: CatalogIndex, i: u64) -> str {
+    let canon = cat.apps[i].canon_path.clone()
+    if quicklink_windows_exe(canon) { return canon }
+    let own = cat.apps[i].path.clone()
+    if quicklink_windows_exe(own) { own } else { "" }
+}
+
+/// Resolve a quicklink's Open With app against the Windows catalog without guessing: an exact
+/// catalog match first (path, canonical target, bundle id, title, or alternate name via
+/// [[CatalogIndex.resolve_app]]), then for a bare browser name a unique executable stem, then a
+/// case-insensitive exact path/base match when it names exactly one executable. A resolved catalog
+/// row that cannot take a URL (Store app, script, launcher) fails closed; anything else falls back
+/// to the default browser.
+priv fn quicklink_resolve_windows_app(link_app: str, cat: CatalogIndex) -> str {
+    let app = quicklink_tsv_clean(link_app)
+    if app.len() == 0 || !quicklink_app_allowed(app) { return "" }
+    let resolved = CatalogIndex.resolve_app(cat, app)
+    if resolved.len() > 0 {
+        for i in 0..cat.apps.len() {
+            if cat.apps[i].path == resolved || cat.apps[i].canon_path == resolved {
+                let target = quicklink_windows_target(cat, i)
+                if target.len() > 0 { return target }
+            }
+        }
+        // The name resolved to a catalog row that cannot receive a URL (Store, script, launcher):
+        // never continue into a base-name guess for a different app.
+        return ""
+    }
+    let trimmed = std.text.trim(app).clone()
+    let low = std.text.lower(trimmed)
+    let base = std.text.lower(quicklink_path_base_any(trimmed))
+    let bare = low == base
+    // A bare browser name (no path separator) may name an executable whose catalog title is
+    // ambiguous: `Chrome` with both Google Chrome and Chrome Remote Desktop installed. Match the
+    // exe stem only when every stem hit resolves to the same target; two different chrome.exe
+    // builds (stable/beta) remain ambiguous and fall back instead of guessing.
+    if bare && !std.text.contains(trimmed, "/") && !std.text.contains(trimmed, "\\") {
+        let want = if std.text.ends_with(low, ".exe") && low.len() > 4 { low[0..(low.len() - 4)].clone() } else { low.clone() }
+        let targets: Vec<str> = []
+        for i in 0..cat.apps.len() {
+            let target = quicklink_windows_target(cat, i)
+            if target.len() > 0 && quicklink_windows_exe_stem(target) == want {
+                let duplicate = for k in 0..targets.len() {
+                    if targets[k] == target { break true }
+                } else {
+                    false
+                }
+                if !duplicate { targets.push(target) }
+            }
+        }
+        if targets.len() == 1 { return targets[0].clone() }
+        if targets.len() > 1 { return "" }
+    }
+    let hits: Vec<u64> = []
+    for i in 0..cat.apps.len() {
+        let own = cat.apps[i].path.clone()
+        let canon = cat.apps[i].canon_path.clone()
+        if low == std.text.lower(own) || low == std.text.lower(canon)
+            || (bare && base == std.text.lower(quicklink_path_base_any(own)))
+            || (bare && base == std.text.lower(quicklink_path_base_any(canon)))
+        {
+            hits.push(i)
+        }
+    }
+    if hits.len() == 0 { return "" }
+    let target = quicklink_windows_target(cat, hits[0])
+    for k in 1..hits.len() {
+        if quicklink_windows_target(cat, hits[k]) != target { return "" }
+    }
+    target
+}
+
+/// The app to launch for `link_app`: the scanned app's path when the catalog knows it (`Chrome` →
+/// `/Applications/Google Chrome.app`, `Firefox` → its `.desktop` file), else the name as typed with
+/// a leading `~/` expanded against `home`.
+priv fn quicklink_resolve_app(link_app: str, cat: CatalogIndex, home: str) -> str {
+    let app = quicklink_tsv_clean(link_app)
+    if app.len() == 0 || !quicklink_app_allowed(app) { return "" }
+    let found = CatalogIndex.resolve_app(cat, app)
+    if found.len() > 0 { found } else { script_expand_cwd(app, home) }
+}
+
+/// The command that opens `url` with `link_app`, or None for the default browser (blank app) and
+/// unsafe input. macOS uses `open -a`; Linux launches the app's desktop file with the URL (`gio
+/// launch` for a resolved `.desktop` path, `gtk-launch` for a bare desktop id); Windows passes the
+/// URL to the catalog-resolved browser executable directly (`host_desktop` runs it through the
+/// native shell, so no command string is built).
+priv fn quicklink_launch_cmd(url: str, link_app: str, platform: Platform, cat: CatalogIndex, home: str) -> Option<QuicklinkLaunchCmd> {
+    let target = std.text.trim(url)
+    if !quicklink_url_allowed(target) { return .None }
+    if platform.is_windows() {
+        let app = quicklink_resolve_windows_app(link_app, cat)
+        if app.len() == 0 { return .None }
+        return .Some(QuicklinkLaunchCmd { prog: app, args: [target] })
+    }
+    let app = quicklink_resolve_app(link_app, cat, home)
+    if app.len() == 0 || !quicklink_app_allowed(app) { return .None }
+    let cmd = if platform.is_linux() {
+        if app.byte(0) == '/' {
+            QuicklinkLaunchCmd { prog: "gio", args: ["launch", app, target] }
+        } else {
+            QuicklinkLaunchCmd { prog: "gtk-launch", args: [quicklink_desktop_id(app), target] }
+        }
+    } else {
+        QuicklinkLaunchCmd { prog: "/usr/bin/open", args: ["-a", app, target] }
+    }
+    .Some(cmd)
+}
+
+/// Demo-mode toast after opening a link: names the app when the link has one.
+priv fn quicklink_opened_toast(link: Quicklink) -> str {
+    let app = std.text.trim(link.app)
+    if app.len() == 0 { "Opened ${link.name}" } else { "Opened ${link.name} in $app" }
+}
+
+/// The built-in quicklinks plus made-up custom links that open in a named app, for `--demo`.
+priv fn demo_quicklinks() -> Vec<Quicklink> {
+    merge_quicklinks_tsv("docs\tBlood Docs\thttps://docs.example.com/search?q={query}\tbook\tSafari\nboard\tTeam Board\thttps://board.example.com/sprint\tsquare.grid.2x2\tFirefox\n")
+}
+
+/// Filter `links` for the Quicklinks view: exact keyword match first, then keyword/name/url matches.
+priv fn quicklinks_filter(links: Vec<Quicklink>, query: str) -> Vec<u64> {
+    let q = std.text.lower(std.text.trim(query))
+    let exact: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i: u64 in 0..links.len() {
+        let link = links[i]
+        if q.len() == 0 {
+            rest.push(i)
+        } else if link.keyword_lower == q {
+            exact.push(i)
+        } else if std.text.contains(link.keyword_lower, q)
+            || std.text.contains(link.name_lower, q)
+            || std.text.contains(std.text.lower(link.url), q)
+        {
+            rest.push(i)
+        }
+    }
+    exact.append_move(move rest)
+    exact
+}
+
+priv fn quicklink_strip_browser_suffix(title: str) -> str {
+    let suffixes: Vec<str> = [
+        " - Brave", " — Brave", " - Google Chrome", " — Safari", " - Safari",
+        " - Arc", " - Microsoft Edge", " - Vivaldi", " - Orion", " - Chromium", " - Dia",
+    ]
+    let cur = std.text.trim(title)
+    for suf in suffixes {
+        if std.text.ends_with(cur, suf) && cur.len() > suf.len() {
+            return std.text.trim(cur[0..(cur.len() - suf.len())])
+        }
+    }
+    cur
+}
+
+/// Lowercase hostname extracted from a quicklink URL (without `www.`), empty when absent.
+priv fn quicklink_host(url: str) -> str {
+    let start: u64 = match find_sub_from(url, "://", 0) {
+        .Some(p) => p + 3
+        .None => 0
+    }
+    let end = std.text.skip_bytes(url, start, |b: u8| -> bool { b != '/' && b != '?' && b != '#' && b != ':' })
+    let host = std.text.lower(url[start..end])
+    if std.text.starts_with(host, "www.") && host.len() > 4 { host[4..host.len()].clone() } else { host }
+}
+
+priv fn quicklink_extract_last_segment(url: str) -> str {
+    let start: u64 = match find_sub_from(url, "://", 0) {
+        .Some(p) => p + 3
+        .None => 0
+    }
+    let s = find_sub_from(url, "/", start) ?? return ""
+    let end = std.text.skip_bytes(url, s, |b: u8| -> bool { b != '?' && b != '#' })
+    let seg = ""
+    for p in std.text.split(url[s..end].clone(), "/") {
+        if p.len() >= 2 && p.len() <= 20 { seg = p.clone() }
+    }
+    seg
+}
+
+priv fn quicklink_slug_word(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i: u64 in 0..raw.len() {
+        let low = std.text.ascii_lower(raw.byte(i))
+        if std.text.is_ascii_alnum(low) { out.push_byte(low) }
+        if out.len() >= 14 { break () }
+    }
+    bytes_into_str(out)
+}
+
+/// Suggest `(keyword, name, url, symbol)` from an active browser page, avoiding keyword collisions.
+priv fn quicklink_suggest_from_page(url: str, raw_title: str, existing: Vec<Quicklink>) -> (str, str, str, str) {
+    let clean_url = quicklink_tsv_clean(url)
+    let host = quicklink_host(clean_url)
+    let clean_title = quicklink_strip_browser_suffix(quicklink_tsv_clean(raw_title))
+    let name: str = if clean_title.len() > 0 {
+        if clean_title.len() <= 48 { clean_title.clone() } else { "${clean_title[0..utf8_floor(clean_title, 47)]}…" }
+    } else if host.len() > 0 {
+        host.clone()
+    } else {
+        "Quicklink"
+    }
+    let host_parts = std.text.split(host, ".")
+    let host_root: str = if host_parts.len() >= 2 {
+        let p0 = host_parts[0]
+        if (p0 == "docs" || p0 == "app" || p0 == "mail" || p0 == "news" || p0 == "m") && host_parts.len() >= 3 {
+            host_parts[1].clone()
+        } else {
+            p0.clone()
+        }
+    } else if host_parts.len() == 1 {
+        host_parts[0].clone()
+    } else {
+        ""
+    }
+    let seg = quicklink_slug_word(quicklink_extract_last_segment(clean_url))
+    let base_kw: str = if (host == "github.com" || host == "linear.app" || host == "notion.so") && seg.len() >= 2 {
+        seg
+    } else if host_root.len() >= 2 {
+        quicklink_slug_word(host_root)
+    } else {
+        let tslug = quicklink_slug_word(clean_title)
+        if tslug.len() >= 2 { tslug } else { "link" }
+    }
+    let kw = if base_kw.len() > 0 { base_kw } else { "link" }
+    if quicklink_find_idx(existing, kw) is .Some {
+        let n: u64 = 2
+        while n < 99 {
+            let cand = "$kw$n"
+            if quicklink_find_idx(existing, cand) is .None {
+                kw = cand
+                break ()
+            }
+            n = n + 1
+        }
+    }
+    (kw, name, clean_url, QUICKLINK_DEFAULT_SYMBOL)
+}

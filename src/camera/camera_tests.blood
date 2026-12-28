@@ -1,0 +1,361 @@
+/// Unit tests for camera status mapping, mirror, shutter flash timing and save paths.
+namespace switchblade
+
+test "camera host access is off for demo runs and on for live or headless synthetic runs" {
+    let demo_run = LauncherState { demo: true, headless: false, ..test_launcher(ViewMode.Camera, true) }
+    assert !demo_run.uses_camera_host()
+    let demo_headless = LauncherState { demo: true, headless: true, ..test_launcher(ViewMode.Camera, true) }
+    assert demo_headless.uses_camera_host()
+    let live_run = LauncherState { demo: false, headless: false, ..test_launcher(ViewMode.Camera, true) }
+    assert live_run.uses_camera_host()
+    let live_headless = LauncherState { demo: false, headless: true, ..test_launcher(ViewMode.Camera, true) }
+    assert live_headless.uses_camera_host()
+}
+
+test "a new camera is idle, mirrored, and without a device or photo" {
+    let c = CameraState.new()
+    assert c.status is CameraStatus.Idle
+    assert c.mirrored
+    assert c.device_name == ""
+    assert c.last_photo_path == ""
+    assert c.shutter_flash == 0.0
+    assert c.flash_start_ns == 0
+    assert c.photos_taken == 0
+}
+
+test "status codes map each camera outcome and unknown codes fall back to idle" {
+    assert camera_status_from_code(0) is CameraStatus.Idle
+    assert camera_status_from_code(1) is CameraStatus.Live
+    assert camera_status_from_code(2) is CameraStatus.PermissionNeeded
+    assert camera_status_from_code(3) is CameraStatus.Denied
+    assert camera_status_from_code(4) is CameraStatus.NoCamera
+    assert camera_status_from_code(5) is CameraStatus.Starting
+    assert camera_status_from_code(CAMERA_CODE_NEEDS_PERMISSION) is CameraStatus.NeedsPermission
+    assert camera_status_from_code(7) is CameraStatus.Idle
+    assert camera_status_from_code(99) is CameraStatus.Idle
+}
+
+test "toggling the mirror flips it off and back on without touching the photo" {
+    let c = CameraState.new()
+    CameraState.toggle_mirror(mut c)
+    assert !c.mirrored
+    CameraState.toggle_mirror(mut c)
+    assert c.mirrored
+    assert c.photos_taken == 0
+}
+
+test "setting status stores the device name and leaves the mirror alone" {
+    let c = CameraState.new()
+    CameraState.toggle_mirror(mut c)
+    CameraState.set_status(mut c, CameraStatus.Live, "FaceTime HD Camera")
+    assert c.status is CameraStatus.Live
+    assert c.device_name == "FaceTime HD Camera"
+    assert !c.mirrored
+}
+
+test "the shutter records the saved path, a full flash and the new count" {
+    let c = CameraState.new()
+    CameraState.trigger_shutter(mut c, "/tmp/switchblade-photo.png", 1_000_000u64)
+    assert c.last_photo_path == "/tmp/switchblade-photo.png"
+    assert c.shutter_flash == 1.0
+    assert c.flash_start_ns == 1_000_000u64
+    assert c.photos_taken == 1
+}
+
+test "the flash decays linearly from one to zero across 220 milliseconds" {
+    let c = CameraState.new()
+    CameraState.trigger_shutter(mut c, "/tmp/a.png", 0)
+    assert CameraState.advance_flash(mut c, 0)
+    assert c.shutter_flash == 1.0
+    assert CameraState.advance_flash(mut c, CAMERA_FLASH_NS / 4)
+    assert c.shutter_flash == 0.75
+    assert CameraState.advance_flash(mut c, CAMERA_FLASH_NS / 2)
+    assert c.shutter_flash == 0.5
+    assert CameraState.advance_flash(mut c, (CAMERA_FLASH_NS / 4) * 3)
+    assert c.shutter_flash == 0.25
+}
+
+test "the flash is gone and the display link idle once 220 milliseconds pass" {
+    let c = CameraState.new()
+    CameraState.trigger_shutter(mut c, "/tmp/a.png", 5_000u64)
+    assert !CameraState.advance_flash(mut c, 5_000u64 + CAMERA_FLASH_NS)
+    assert c.shutter_flash == 0.0
+    assert !CameraState.advance_flash(mut c, 5_000u64 + CAMERA_FLASH_NS * 4)
+    assert c.shutter_flash == 0.0
+}
+
+test "the flash is still animating one nanosecond before it finishes" {
+    let c = CameraState.new()
+    CameraState.trigger_shutter(mut c, "/tmp/a.png", 0)
+    assert CameraState.advance_flash(mut c, CAMERA_FLASH_NS - 1)
+    assert c.shutter_flash > 0.0
+    assert c.shutter_flash < 0.001
+}
+
+test "an idle camera reports no animation even when time advances" {
+    let c = CameraState.new()
+    assert !CameraState.advance_flash(mut c, 1_000_000_000u64)
+    assert c.shutter_flash == 0.0
+}
+
+test "a second shutter restarts the flash from full" {
+    let c = CameraState.new()
+    CameraState.trigger_shutter(mut c, "/tmp/first.png", 0)
+    assert CameraState.advance_flash(mut c, CAMERA_FLASH_NS / 2)
+    CameraState.trigger_shutter(mut c, "/tmp/second.png", CAMERA_FLASH_NS / 2)
+    assert CameraState.advance_flash(mut c, CAMERA_FLASH_NS / 2)
+    assert c.shutter_flash == 1.0
+    assert c.last_photo_path == "/tmp/second.png"
+    assert c.photos_taken == 2
+}
+
+test "a clock that steps behind the shutter start keeps the flash full" {
+    let c = CameraState.new()
+    CameraState.trigger_shutter(mut c, "/tmp/a.png", 10_000u64)
+    assert CameraState.advance_flash(mut c, 9_999u64)
+    assert c.shutter_flash == 1.0
+}
+
+test "reset clears session state while preserving mirror preference" {
+    let c = CameraState.new()
+    CameraState.toggle_mirror(mut c)
+    CameraState.set_status(mut c, CameraStatus.Denied, "FaceTime HD Camera")
+    CameraState.set_devices(mut c, ["Studio Display", "iPhone Camera"])
+    CameraState.trigger_shutter(mut c, "/tmp/a.png", 42)
+    CameraState.reset(mut c)
+    assert c.status is CameraStatus.Idle
+    assert !c.mirrored
+    assert c.devices.len() == 2
+    assert c.device_name == ""
+    assert c.last_photo_path == ""
+    assert c.shutter_flash == 0.0
+    assert c.flash_start_ns == 0
+    assert c.photos_taken == 0
+}
+
+test "the mirror label reads mirrored when on and true when off" {
+    assert camera_mirror_label(true) == "Mirrored"
+    assert camera_mirror_label(false) == "True"
+}
+
+test "each status has its own headline and hint" {
+    assert camera_status_headline(CameraStatus.Idle) == "Camera ready"
+    assert camera_status_headline(CameraStatus.Live) == "Camera live"
+    assert camera_status_headline(CameraStatus.PermissionNeeded) == "Camera access needed"
+    assert camera_status_headline(CameraStatus.Denied) == "Camera access denied"
+    assert camera_status_headline(CameraStatus.NoCamera) == "No camera found"
+    assert camera_status_hint(CameraStatus.Idle, Platform.MacOS) == "Press ↩ to start the camera"
+    assert camera_status_hint(CameraStatus.Live, Platform.MacOS) == "Press ↩ to take a photo"
+    assert camera_status_headline(CameraStatus.Starting) == "Starting camera…"
+    assert camera_status_hint(CameraStatus.Starting, Platform.MacOS) == "Waiting for video feed"
+    assert camera_status_hint(CameraStatus.PermissionNeeded, Platform.MacOS) == "Allow Switchblade in the macOS camera prompt"
+    assert camera_status_hint(CameraStatus.Denied, Platform.MacOS) == "Enable Switchblade under Privacy & Security → Camera"
+    assert camera_status_hint(CameraStatus.NoCamera, Platform.MacOS) == "Connect a camera and press ⌘K to switch"
+    assert camera_status_hint(CameraStatus.Idle, Platform.Windows) == "Press Enter to start the camera"
+    assert camera_status_hint(CameraStatus.Live, Platform.Windows) == "Press Enter to take a photo"
+    assert camera_status_hint(CameraStatus.Denied, Platform.Windows).contains("Windows Settings")
+    assert camera_status_hint(CameraStatus.NoCamera, Platform.Windows) == "Connect a camera and press Ctrl+K to switch"
+    assert !camera_status_hint(CameraStatus.Live, Platform.Windows).contains("QR")
+    assert !camera_status_hint(CameraStatus.Live, Platform.Windows).contains("scan")
+}
+
+test "photos save under the home pictures folder" {
+    assert camera_save_dir("/Users/alex", Platform.MacOS) == "/Users/alex/Pictures/Switchblade"
+    assert camera_save_dir("C:\\Users\\alex", Platform.Windows) == "C:\\Users\\alex\\Pictures\\Switchblade"
+}
+
+test "an empty home has no save directory" {
+    assert camera_save_dir("", Platform.MacOS) == ""
+    assert camera_save_dir("", Platform.Windows) == ""
+}
+
+test "only the undetermined and denied states show the permission primer" {
+    assert camera_shows_primer(CameraStatus.NeedsPermission)
+    assert camera_shows_primer(CameraStatus.Denied)
+    assert !camera_shows_primer(CameraStatus.Live)
+    assert !camera_shows_primer(CameraStatus.PermissionNeeded)
+    assert !camera_shows_primer(CameraStatus.Starting)
+    assert (CameraStatus.NeedsPermission == CameraStatus.NeedsPermission)
+    assert (CameraStatus.NeedsPermission != CameraStatus.Denied)
+}
+
+test "the camera primer names the next step for each permission state" {
+    let (head, _, btn) = camera_perm_copy(false, Platform.MacOS)
+    assert head == "Camera Access Needed"
+    assert btn == "Continue  ↵"
+    let (dhead, _, dbtn) = camera_perm_copy(true, Platform.MacOS)
+    assert dhead == "Camera Access Denied"
+    assert dbtn == "Open Camera Settings  ↵"
+    let (whead, wsub, wbtn) = camera_perm_copy(true, Platform.Windows)
+    assert whead == "Camera Access Denied"
+    assert wsub.contains("Windows Settings") && wbtn == "Open Camera Settings  ↵"
+}
+
+test "camera_scan_parse_tsv decodes escaped payloads, clamps unit bounds, and rejects malformed rows" {
+    assert camera_scan_parse_tsv("") is .None
+    assert camera_scan_parse_tsv("QR\tonly_two") is .None
+    assert camera_scan_parse_tsv("QR\t   \t0.1\t0.2\t0.3\t0.4") is .None
+    assert camera_scan_parse_tsv("QR\thttps://anoma.ly\tbad\t0.2\t0.3\t0.4") is .None
+
+    if camera_scan_parse_tsv("QR\tWIFI:S:Lab;\\nP:sec\\tret;;\t-0.25\t0.20\t1.40\t0.35\r") is .Some(hit) {
+        assert hit.kind == "QR"
+        assert hit.payload == "WIFI:S:Lab;\nP:sec\tret;;"
+        assert hit.x == 0.0 && hit.y == 0.2 && hit.w == 1.0 && (hit.h - 0.35).abs() < 0.001
+    } else {
+        assert false
+    }
+}
+
+test "camera URL detection, action hints, preview truncation, and staleness expiry" {
+    assert camera_scan_is_http_url("https://github.com/anomalyco/switchblade")
+    assert camera_scan_is_http_url("  HTTP://localhost:4096/status ")
+    assert !camera_scan_is_http_url("javascript:alert(1)")
+    assert !camera_scan_is_http_url("9780201616224")
+    assert camera_scan_hint("https://anoma.ly", Platform.MacOS) == "↵ Open URL · ⌘C Copy"
+    assert camera_scan_hint("https://anoma.ly", Platform.Linux) == "↵ Open URL · Ctrl+C Copy"
+    assert camera_scan_hint("https://anoma.ly", Platform.Windows) == "↵ Open URL · Ctrl+C Copy"
+    assert camera_scan_hint("9780201616224", Platform.MacOS) == "↵ Copy"
+    assert camera_scan_hint("9780201616224", Platform.Linux) == "↵ Copy"
+    assert camera_scan_preview("  line 1\n\tline 2  ", 40) == "line 1 line 2"
+    assert camera_scan_preview("https://github.com/anomalyco/switchblade/pull/62", 24) == "https://github.com/anoma…"
+
+    let c = CameraState.new()
+    assert CameraState.apply_scan_tsv(mut c, "EAN-13\t9780201616224\t0.30\t0.35\t0.40\t0.20", 1000) == CameraScanUpdate { changed: true, payload_changed: true }
+    assert CameraState.apply_scan_tsv(mut c, "EAN-13\t9780201616224\t0.301\t0.351\t0.40\t0.20", 1400) == CameraScanUpdate {}
+    assert CameraState.apply_scan_tsv(mut c, "EAN-13\t9780201616224\t0.34\t0.35\t0.40\t0.20", 1500) == CameraScanUpdate { changed: true, payload_changed: false }
+    assert CameraState.apply_scan_tsv(mut c, "QR\thttps://anoma.ly\t0.34\t0.35\t0.40\t0.20", 1600) == CameraScanUpdate { changed: true, payload_changed: true }
+    assert !CameraState.expire_stale_scan(mut c, 3099)
+    assert CameraState.has_scan(c)
+    assert CameraState.expire_stale_scan(mut c, 3100)
+    assert !CameraState.has_scan(c)
+    assert CameraState.apply_scan_tsv(mut c, "", 3200) == CameraScanUpdate {}
+}
+
+priv fn app_handle_dict_scroll(mut st: LauncherState, dy: f32, now_ns: u64) needs { TextMeasure } {
+    let max_s = dict_max_scroll(st.dict)
+    app_apply_dict_scroll(mut st, dy, max_s, now_ns)
+}
+
+test "app_handle_dict_scroll clamps Dictionary trackpad flings between zero and dict_max_scroll" {
+    provide { TextMeasure.Fixed } {
+        let st = test_launcher(ViewMode.Dictionary, true)
+        st.dict = DictState { entry: dict_demo_lookup("zzqxx") }
+        app_handle_dict_scroll(mut st, -400.0, 1000)
+        assert st.scroll_y == 0.0
+        assert st.input.scroll_last_ns == 0
+
+        let tall = DictEntry { status: DictStatus.Ready, headword: "ample" }
+        for _ in 0..16 {
+            let g = DictPosGroup { pos: "noun" }
+            for _ in 0..4 {
+                g.senses.push(DictSense { num: "1", definition: "a long definition repeated several times to wrap across the body's measure" })
+            }
+            tall.pos_groups.push(g)
+        }
+        st.dict = DictState { tab: DictTab.Definitions, entry: tall }
+        let max_s = dict_max_scroll(st.dict)
+        assert max_s > 0.0
+
+        app_handle_dict_scroll(mut st, -50.0, 2000)
+        assert st.scroll_y == 50.0
+        assert st.input.scroll_last_ns == 2000
+
+        app_handle_dict_scroll(mut st, -99999.0, 3000)
+        assert st.scroll_y == max_s
+        assert st.input.scroll_last_ns == 3000
+
+        app_handle_dict_scroll(mut st, 99999.0, 4000)
+        assert st.scroll_y == 0.0
+    }
+}
+
+test "camera_scan_panel_rect mirrors horizontal sensor bounds and clamps inside viewfinder margins" {
+    let vp = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    let c = CameraState { status: CameraStatus.Live, mirrored: false, frame_w: 1280, frame_h: 720, ..CameraState.new() }
+    let _ = CameraState.apply_scan_tsv(mut c, "QR\thttps://anoma.ly\t0.15\t0.30\t0.20\t0.30", 100)
+    let r_true = camera_scan_panel_rect(c, vp)
+    CameraState.toggle_mirror(mut c)
+    let r_mir = camera_scan_panel_rect(c, vp)
+    assert r_true.x < PANEL_W * 0.5 && r_mir.x > PANEL_W * 0.5
+    assert (r_true.w - r_mir.w).abs() < 1.0 && (r_true.y - r_mir.y).abs() < 1.0
+
+    let _ = CameraState.apply_scan_tsv(mut c, "QR\thttps://anoma.ly\t0.0\t0.0\t1.0\t1.0", 200)
+    let clamped = camera_scan_panel_rect(c, vp)
+    assert clamped.x >= 20.0 && clamped.right() <= PANEL_W - 20.0
+    assert clamped.y >= 52.0 && clamped.bottom() <= PANEL_H - 94.0
+}
+
+test "Windows live camera view advertises no unavailable QR scanner" {
+    let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    let cam = CameraState { status: CameraStatus.Live, ..CameraState.new() }
+    let vs = LauncherViewState.new()
+    render_camera_view(mut vs, cam, ActionsMenuState {}, "", full, Platform.Windows)
+    let text = bytes_into_str(vs.text)
+    assert !text.contains("QR") && !text.contains("Scan") && !text.contains("scan")
+    assert text.contains("Snap")
+    let acts = build_camera_actions(cam)
+    let has_scan_action = for a in acts {
+        if a.kind is RowActionKind.CameraOpenScanUrl || a.kind is RowActionKind.CameraCopyScan { break true }
+    } else { false }
+    assert !has_scan_action
+}
+
+test "Windows camera view uses Ctrl+K and native idle copy" {
+    let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    let vs = LauncherViewState.new()
+    render_camera_view(mut vs, CameraState { status: CameraStatus.Idle, ..CameraState.new() }, ActionsMenuState {}, "", full, Platform.Windows)
+    let idle_text = bytes_into_str(vs.text)
+    assert idle_text.contains("Press Enter to start the camera")
+    assert !idle_text.contains("Press ↩ to start the camera")
+
+    let live_vs = LauncherViewState.new()
+    render_camera_view(mut live_vs, CameraState { status: CameraStatus.Live, ..CameraState.new() }, ActionsMenuState {}, "", full, Platform.Windows)
+    let live_text = bytes_into_str(live_vs.text)
+    assert live_text.contains("Ctrl") && live_text.contains("K")
+}
+
+test "camera live QR/barcode overlay renders frosted pill and wires Enter, Cmd+C, and Space" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Camera, true)
+            st.live.cam.status = CameraStatus.Live
+            CameraState.apply_demo_scan(mut st.live.cam, "qr", 500)
+            let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+            render_camera_view(mut vs, st.live.cam, ActionsMenuState {}, "", full, Platform.MacOS)
+            let sp = cam_scan_pill_rect()
+            assert hit_test_camera_scan_pill(sp.x + 20.0, sp.y + 15.0)
+            assert !hit_test_camera_scan_pill(sp.x - 10.0, sp.y + 15.0)
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0u32, 1000)
+            assert st.overlay.toast == "Opened scanned URL"
+
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 2000)
+            assert st.overlay.toast == "Copied QR"
+            assert st.live.cam.scan_last_copied == "https://github.com/anomalyco/switchblade"
+
+            CameraState.apply_demo_scan(mut st.live.cam, "barcode", 600)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0u32, 3000)
+            assert st.overlay.toast == "Copied EAN-13"
+            assert st.live.cam.scan_last_copied == "9780201616224"
+
+            app_handle_text(mut st, mut vs, host, ' ', 4000)
+            assert st.overlay.toast == "Camera disabled in demo"
+        }
+    }
+}
+
+test "apply_scan_tsv skips reparsing identical raw TSV, refreshes scan_seen_ms, and resets on clear_scan" {
+    let raw = "QR\thttps://anoma.ly\t0.25\t0.30\t0.40\t0.40"
+    let c = CameraState.new()
+    assert CameraState.apply_scan_tsv(mut c, raw, 1000) == CameraScanUpdate { changed: true, payload_changed: true }
+    assert c.scan_raw == raw && c.scan_seen_ms == 1000
+    assert CameraState.apply_scan_tsv(mut c, raw, 2500) == CameraScanUpdate {}
+    assert c.scan_raw == raw && c.scan_seen_ms == 2500
+    assert !CameraState.expire_stale_scan(mut c, 3999)
+    CameraState.clear_scan(mut c)
+    assert !CameraState.has_scan(c) && c.scan_raw == "" && c.scan_seen_ms == 0
+    assert CameraState.apply_scan_tsv(mut c, raw, 4000) == CameraScanUpdate { changed: true, payload_changed: true }
+    assert c.scan_raw == raw && c.scan_seen_ms == 4000
+}

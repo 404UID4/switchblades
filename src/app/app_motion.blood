@@ -1,0 +1,13 @@
+/// Reduced-motion preference synced from the OS on summon, show, and focus.
+namespace switchblade
+
+/// Read the OS Reduce Motion setting on a live summon so changes apply without a relaunch.
+/// Demo and headless runs do not call the host.
+priv fn app_refresh_reduced_motion(mut st: LauncherState) needs { System } {
+    if !st.is_live() { return () }
+    let reduced = host_should_reduce_motion()
+    if reduced != st.panel.reduced_motion {
+        st.panel.reduced_motion = reduced
+        st.dirty = true
+    }
+}

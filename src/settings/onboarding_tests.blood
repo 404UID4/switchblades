@@ -1,0 +1,222 @@
+/// Unit tests for the first-run walkthrough: its steps, the first-run rule, live try-it answers,
+/// the key and click actions, the Accessibility hand-off, and the rects drawing and hit-testing share.
+namespace switchblade
+
+priv fn onb_test_center(r: ui.Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+test "macOS walks four steps, Linux skips Permissions, and the footer names each page's action" {
+    assert onb_step_count(false) == 4 && onb_step_count(true) == 3
+    assert onb_steps(false).len() == 4 && onb_steps(true).len() == 3
+    assert onb_step_at(2, false) is OnbStep.Permissions
+    assert onb_step_at(2, true) is OnbStep.Personalize
+    assert onb_step_at(9, false) is OnbStep.Personalize
+    assert onb_step_label(0, false) == "Step 1 of 4"
+    assert onb_step_label(2, true) == "Step 3 of 3"
+    assert onb_primary_label(OnbStep.Deploy, OnbPagePos.Step, false) == "Continue"
+    assert onb_primary_label(OnbStep.Permissions, OnbPagePos.Step, false) == "Skip for Now"
+    assert onb_primary_label(OnbStep.Permissions, OnbPagePos.Step, true) == "Continue"
+    assert onb_primary_label(OnbStep.Personalize, OnbPagePos.Final, false) == "Open Switchblade"
+}
+
+test "only a brand-new interactive install opens the walkthrough by itself" {
+    assert onboarding_first_run(FirstRunCheck {})
+    assert !onboarding_first_run(FirstRunCheck { overrides_raw_len: 120 })
+    assert !onboarding_first_run(FirstRunCheck { usage_raw_len: 80 })
+    assert !onboarding_first_run(FirstRunCheck { done: true })
+    assert !onboarding_first_run(FirstRunCheck { offscreen: true })
+    assert !onboarding_first_run(FirstRunCheck { dev_mode: true })
+    assert !onboarding_first_run(FirstRunCheck { explicit_mode: true })
+}
+
+test "ctl and --mode names open the walkthrough, optionally on a page" {
+    assert onb_parse_mode_step("onboarding-1") == Option<u64>.Some(0)
+    assert onb_parse_mode_step(" Onboarding-4 ") == Option<u64>.Some(3)
+    assert onb_parse_mode_step("welcome-2") == Option<u64>.Some(1)
+    assert onb_parse_mode_step("onboarding-0") is .None
+    assert onb_parse_mode_step("onboarding-5") is .None
+    assert onb_parse_mode_step("onboarding") is .None
+    assert ViewMode.parse("onboarding") == Option<ViewMode>.Some(ViewMode.Onboarding)
+    assert ViewMode.parse("Welcome") == Option<ViewMode>.Some(ViewMode.Onboarding)
+    assert ctl_mode_name(ViewMode.Onboarding) == "onboarding"
+}
+
+test "every try-it chip answers live through Root's own engines" {
+    let emojis = builtin_emojis()
+    let usage = UsageStore.new()
+    let now: i64 = 1795608000
+    let span = onb_eval(onb_sample(0), emojis, usage, now, 0)
+    assert span.title.len() > 0 && span.kind.len() > 0 && span.kind != "Emoji"
+    let pct = onb_eval(onb_sample(1), emojis, usage, now, 0)
+    assert pct.kind == "Calculator" && std.text.contains(pct.title, "36")
+    let feel = onb_eval(onb_sample(2), emojis, usage, now, 0)
+    assert feel.kind == "Emoji" && feel.emoji.len() > 0 && feel.emoji.len() <= ONB_EMOJI_MAX
+    let hex = onb_eval(onb_sample(3), emojis, usage, now, 0)
+    assert std.text.contains(std.text.lower(hex.title), "ff")
+    assert onb_eval("   ", emojis, usage, now, 0).title.len() == 0
+    assert onb_sample(99) == onb_sample(0)
+    assert onb_latency_label(400_000) == "< 1 ms"
+    assert onb_latency_label(3_200_000) == "3 ms"
+}
+
+test "walking, typing, going back, and skipping the walkthrough" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.catalog.emojis = builtin_emojis()
+            app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding)
+            assert st.mode is ViewMode.Onboarding && st.onboarding.ix == 0
+            assert !app_should_hide_on_blur(BlurCheck { mode: st.mode })
+            assert app_onboarding_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            assert st.onb_step() is OnbStep.TryIt
+            assert st.onboarding.query == onb_sample(0) && st.onboarding.answer.title.len() > 0
+            app_onboarding_text(mut st, host, '7')
+            assert st.onboarding.query == "7" && st.onboarding.sample is .None
+            app_onboarding_text(mut st, host, '*')
+            app_onboarding_text(mut st, host, '6')
+            assert st.onboarding.query == "7*6" && st.onboarding.answer.title == "42"
+            assert app_onboarding_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 1000)
+            assert st.onboarding.query == "7*"
+            assert app_onboarding_key(mut st, mut vs, host, KEY_LEFT, 0, 1000)
+            assert st.onb_step() is OnbStep.TryIt && st.onboarding.query == "7*"
+            app_onboarding_go(mut st, 1)
+            assert st.onboarding.sample is .None
+            app_onboarding_set_query(mut st, onb_sample(1), .Some(1))
+            assert app_onboarding_key(mut st, mut vs, host, KEY_RIGHT, 0, 1000)
+            assert st.onb_step() is OnbStep.TryIt && st.onboarding.sample is .None
+            app_onboarding_text(mut st, host, '!')
+            assert st.onboarding.query == "${onb_sample(1)}!"
+            assert app_onboarding_key(mut st, mut vs, host, KEY_TAB, MOD_SHIFT, 1000)
+            assert st.onb_step() is OnbStep.Deploy
+            assert app_onboarding_key(mut st, mut vs, host, KEY_RIGHT, 0, 1000)
+            assert st.onb_step() is OnbStep.TryIt
+            assert app_onboarding_key(mut st, mut vs, host, '[', MOD_CMD, 1000)
+            assert st.onb_step() is OnbStep.Deploy
+            app_onboarding_text(mut st, host, ' ')
+            assert !app_onboarding_key(mut st, mut vs, host, 'q', MOD_CMD, 1000)
+            assert app_onboarding_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1000)
+            assert st.mode is ViewMode.Root
+            assert st.overrides.onboarding_done && st.overrides.onboarding_done_set
+            assert st.overlay.toast.len() == 0
+        }
+    }
+}
+
+test "finishing from the last page lands on Root with a calm confirmation, on Linux in three steps" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.Linux
+            app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding)
+            app_onboarding_go(mut st, 7)
+            assert st.onboarding.ix == 2 && st.onb_step() is OnbStep.Personalize
+            app_onboarding_next(mut st, mut vs, host, 1000)
+            assert st.mode is ViewMode.Root && st.overrides.onboarding_done
+            assert st.overlay.toast == "All set"
+        }
+    }
+}
+
+test "Accessibility arriving on the Permissions page confirms it and moves on, and nowhere else" {
+    let st = test_launcher(ViewMode.Onboarding, true)
+    st.onboarding.ix = 1
+    onb_on_ax_granted(mut st, 5)
+    assert st.onboarding.ix == 1 && !st.onboarding.haptic_pending && st.overlay.toast.len() == 0
+    st.onboarding.ix = 2
+    onb_on_ax_granted(mut st, 5)
+    assert st.onboarding.ix == 3 && st.onboarding.haptic_pending
+    assert st.overlay.toast == "Accessibility enabled"
+    let root = test_launcher(ViewMode.Root, true)
+    onb_on_ax_granted(mut root, 5)
+    assert root.onboarding.ix == 0 && root.overlay.toast.len() == 0
+}
+
+test "the walkthrough's controls hit-test on the rects they draw at, clear of the blade's stage" {
+    let stage = onb_stage_rect()
+    assert stage.right() < ONB_COL_X - 12.0
+    assert stage.bottom() < FOOTER_CAP_Y
+    let (dx, dy) = onb_test_center(onb_dot_rect(2, 4))
+    assert hit_test_onb_dot(dx, dy, 4) == Option<u64>.Some(2)
+    let (sx, sy) = onb_test_center(onb_skip_rect())
+    assert hit_test_onb_skip(sx, sy)
+    let (hx, hy) = onb_test_center(onb_hotkey_rect(1))
+    assert hit_test_onb_hotkey(hx, hy, false) == Option<u64>.Some(1)
+    assert hit_test_onb_hotkey(hx, hy, true) is .None
+    assert onb_hotkey_rect(0).right() <= PANEL_W - INSET_OUTER
+    let (ax, ay) = onb_test_center(onb_ax_btn_rect())
+    assert hit_test_onb_ax_btn(ax, ay)
+    let (cx, cy) = onb_test_center(onb_seg_rect(1, 3, UI_SCALE_COUNT))
+    assert hit_test_onb_feel(cx, cy, false) is .Some(OnbFeelHit.Size { ix: 3 })
+    let (px, py) = onb_test_center(onb_seg_rect(2, 1, 2))
+    assert hit_test_onb_feel(px, py, false) is .Some(OnbFeelHit.Panel { compact: true })
+    let (wx, wy) = onb_test_center(onb_swatch_rect(2))
+    assert hit_test_onb_feel(wx, wy, false) is .Some(OnbFeelHit.Accent { ix: 2 })
+    assert onb_finish_rect(APP_ICON_COUNT - 1).right() <= ONB_COL_R
+    let (fx, fy) = onb_test_center(onb_finish_rect(APP_ICON_COUNT - 1))
+    assert hit_test_onb_feel(fx, fy, false) is .Some(OnbFeelHit.Finish { ix: 1 })
+    let (ix, iy) = onb_test_center(onb_import_rect())
+    assert hit_test_onb_import(ix, iy) && onb_import_rect().bottom() < FOOTER_CAP_Y
+    assert hit_test_onb_feel(fx, fy, true) is .None
+    assert onb_seg_rect(1, 3, UI_SCALE_COUNT).right() <= ONB_COL_R + 0.01
+    provide { TextMeasure.Fixed } {
+        let chips = onb_chip_rects()
+        assert chips.len() == ONB_SAMPLE_COUNT
+        for i: u64 in 0..chips.len() {
+            assert chips[i].x >= ONB_COL_X && chips[i].right() <= ONB_COL_R
+            assert chips[i].bottom() < 294.0
+            let (kx, ky) = onb_test_center(chips[i])
+            assert hit_test_onb_chip(kx, ky) == Option<u64>.Some(i)
+        }
+        let lines = onb_wrap("one two three four five", TYPE_LABEL, 0, 70.0)
+        assert lines.len() == 3 && lines[0] == "one two"
+        assert onb_fit_segments("766 days · 109 weeks · 2024-11-01 → 2026-12-07", TYPE_UI, 200.0) == "766 days  ·  109 weeks"
+        assert onb_fit_segments("just one long fact that never fits", TYPE_UI, 20.0) == "just one long fact that never fits"
+    }
+}
+
+test "each page renders text, a footer and its semantic elements on both platforms" {
+    provide { TextMeasure.Fixed } {
+        for linux in [false, true] {
+            let n = onb_step_count(linux)
+            for ix: u64 in 0..n {
+                let st = test_launcher(ViewMode.Onboarding, true)
+                st.catalog.emojis = builtin_emojis()
+                if linux { st.platform = Platform.Linux }
+                st.onboarding.ix = ix
+                st.onboarding.query = onb_sample(2)
+                st.onboarding.answer = onb_eval(onb_sample(2), st.catalog.emojis, st.catalog.usage, 1795608000, 0)
+                let vs = LauncherViewState.new()
+                vs.linux_keys = linux
+                let _ = render_onboarding_view(mut vs, st, FrameOptions { mode: ViewMode.Onboarding, headless: true }, ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H })
+                assert vs.buffers.runs.len() > 4
+                assert vs.footer_hits.len() == (if ix > 0 { 2 } else { 1 })
+                let els: Vec<UiElement> = []
+                ui_onboarding_elements(st, mut els)
+                assert els.len() >= n + 1
+            }
+        }
+    }
+}
+
+test "first-run defaults turn on the menu bar icon only on fresh macOS installs" {
+    let mac = OverrideStore.new()
+    apply_first_run_defaults(mut mac, Platform.MacOS, true)
+    assert mac.show_menu_bar_icon && mac.show_menu_bar_icon_set
+
+    let existing = OverrideStore.new()
+    apply_first_run_defaults(mut existing, Platform.MacOS, false)
+    assert !existing.show_menu_bar_icon && !existing.show_menu_bar_icon_set
+
+    let opted_out = OverrideStore { show_menu_bar_icon: false, show_menu_bar_icon_set: true, ..OverrideStore.new() }
+    apply_first_run_defaults(mut opted_out, Platform.MacOS, true)
+    assert !opted_out.show_menu_bar_icon && opted_out.show_menu_bar_icon_set
+
+    let linux = OverrideStore.new()
+    apply_first_run_defaults(mut linux, Platform.Linux, true)
+    assert !linux.show_menu_bar_icon && !linux.show_menu_bar_icon_set
+}

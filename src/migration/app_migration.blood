@@ -1,0 +1,90 @@
+/// One explicit import per file, with an in-memory undo until the next import or quit.
+namespace switchblade
+
+priv fn import_actions(st: LauncherState, mut acts: Vec<RowAction>) {
+    if !st.platform.is_macos() || st.overlay.ql_editor.editing { return () }
+    let snippets = st.mode is ViewMode.Snippets
+    let label = if snippets { "Import Snippets…" } else { "Import Quicklinks…" }
+    acts.push(act_make_kw(RowActionKind.ImportExport, ActionSpec { title: label.clone(), symbol: "square.and.arrow.down", shortcut: "", keywords: "raycast alfred json migrate" }))
+    let file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+    if st.catalog.last_import.file == file {
+        acts.push(act_make(RowActionKind.UndoImport, "Undo Last Import", "arrow.uturn.backward", ""))
+    }
+}
+
+
+priv fn app_import(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, undo: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let any_kind = st.mode is ViewMode.Root | ViewMode.Settings | ViewMode.Onboarding
+    if !st.is_live() || !st.platform.is_macos() || st.home.len() == 0 ||
+        (!any_kind && !(st.mode is ViewMode.Snippets | ViewMode.Quicklinks)) || st.overlay.ql_editor.editing || snip_editor_open(st) {
+        return ()
+    }
+    let snippets = st.mode is ViewMode.Snippets
+    let file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+    let failed = "Couldn't save. Check for changes to $file"
+    if undo {
+        if st.catalog.last_import.file != file { return () }
+        let expected = Option<str>.Some(st.catalog.last_import.after.clone())
+        if !save_config_if_unchanged(st.home, file, expected, st.catalog.last_import.before) {
+            return app_set_toast(mut st, failed, now_ns)
+        }
+        st.catalog.last_import = ImportUndo {}
+        app_reload_user_config(mut st, host)
+        return app_set_toast(mut st, "Import undone", now_ns)
+    }
+    let raw = host_pick_import(host)
+    if raw.len() == 0 { return () }
+    if raw == "ERROR" { return app_set_toast(mut st, "Couldn't read this export. Check its format and size.", std.sys.Clock.now()) }
+    let batch = import_items(raw)
+    if batch.issue.len() > 0 { return app_set_toast(mut st, batch.issue, std.sys.Clock.now()) }
+    if batch.items.len() == 0 && batch.rejected == 0 {
+        let hint = if any_kind { "Choose a Raycast JSON export or an Alfred collection" }
+            else if snippets { "Choose a Raycast snippet JSON or an Alfred collection" }
+            else { "Choose a Raycast Quicklinks JSON export" }
+        return app_set_toast(mut st, hint, std.sys.Clock.now())
+    }
+    if any_kind && batch.items.len() > 0 {
+        snippets = batch.items[0].kind is MigrationKind.Snippet
+        file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+        failed = "Couldn't save. Check for changes to $file"
+    }
+    let expected = match host_read_config(st.home, file) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return app_set_toast(mut st, "Couldn't read $file", std.sys.Clock.now())
+    }
+    let before = expected.clone() ?? if snippets && st.catalog.snippets.source is .None && !st.catalog.snippets.read_failed {
+        SnippetStore.encode_tsv(st.catalog.snippets)
+    } else { "" }
+    let plan = import_plan(batch.items, snippets, before)
+    if batch.rejected > 0 {
+        plan.skipped += batch.rejected
+        let details = batch.skips.clone()
+        if batch.rejected > details.len() {
+            let other = batch.rejected - details.len()
+            details.push("Skipped $other with missing or invalid fields.")
+        }
+        if plan.review.len() > 0 { plan.review = "${plan.review}\n\n" }
+        plan.review = "${plan.review}${std.text.join(details, "\n\n")}"
+    }
+    let expanding = plan.triggers > 0 && snippet_auto_expand_enabled(st.platform, st.overrides)
+    if !host_review_import(host, plan, expanding) || plan.ready == 0 { return () }
+    if !save_config_if_unchanged(st.home, file, expected, plan.after) {
+        return app_set_toast(mut st, failed, std.sys.Clock.now())
+    }
+    let count = plan.ready
+    st.catalog.last_import = ImportUndo { file, before, after: plan.after }
+    let stayed = st.mode is ViewMode.Settings | ViewMode.Onboarding
+    if st.mode is ViewMode.Root {
+        app_enter_mode(mut st, mut vs, host, if snippets { ViewMode.Snippets } else { ViewMode.Quicklinks })
+    }
+    if !stayed { app_set_query_plain(mut st, "") }
+    app_reload_user_config(mut st, host)
+    let toast = if stayed {
+        let noun = if snippets { if count == 1 { "snippet" } else { "snippets" } } else if count == 1 { "quicklink" } else { "quicklinks" }
+        "Imported $count $noun"
+    } else {
+        "Imported $count · ⌘K to undo"
+    }
+    app_set_toast(mut st, toast, std.sys.Clock.now())
+}

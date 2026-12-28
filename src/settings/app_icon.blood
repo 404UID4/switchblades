@@ -1,0 +1,60 @@
+namespace switchblade
+
+priv const DEFAULT_APP_ICON: str = "vamp"
+priv const APP_ICON_COUNT: u64 = 2
+
+priv const APP_ICON_META: [(str, str); 2] = [
+    (DEFAULT_APP_ICON, "Vamp"),
+    ("velvet", "Velvet"),
+]
+
+/// The first finish is the bundle default.
+@budget(max_heap_allocs: 0)
+priv fn app_icon_slug(i: u64) -> str {
+    APP_ICON_META[if i < APP_ICON_COUNT { i } else { 0 }].0
+}
+
+/// Index of a trimmed lowercase base App Icon slug, or `.None` when unknown.
+priv fn app_icon_ix(raw: str) -> Option<u64> {
+    let s = std.text.lower(std.text.trim(raw))
+    for i: u64 in 0..APP_ICON_COUNT {
+        if APP_ICON_META[i].0 == s { return .Some(i) }
+    }
+    .None
+}
+
+/// Normalize any saved or legacy App Icon slug (including retired metallic finishes) to Vamp or Velvet.
+priv fn normalize_app_icon(raw: str) -> str {
+    let s = std.text.lower(std.text.trim(raw))
+    let base = if s.len() > 6 && s.ends_with("-blood") { s[0..s.len() - 6].clone() } else { s }
+    app_icon_slug(app_icon_ix(base) ?? 0)
+}
+
+/// Resolved asset slug combining a base edition with the orthogonal Thread flag.
+priv fn app_icon_variant_slug(edition: str, blood: bool) -> str {
+    let base = normalize_app_icon(edition)
+    if blood { "$base-blood" } else { base }
+}
+
+/// Human-readable display label for a base App Icon edition slug.
+priv fn app_icon_label(raw: str) -> str {
+    APP_ICON_META[app_icon_ix(normalize_app_icon(raw)) ?? 0].1
+}
+
+/// Compact row summary shown on the Settings drill-in row.
+priv fn app_icon_summary_label(edition: str, blood: bool) -> str {
+    let name = app_icon_label(edition)
+    if blood { "$name · Thread" } else { name }
+}
+
+/// Toast summary for the active App Icon edition.
+priv fn app_icon_toast_label(edition: str, blood: bool) -> str {
+    app_icon_summary_label(edition, blood)
+}
+
+/// Step to the next or previous base App Icon edition slug, wrapping across finishes.
+priv fn app_icon_step(cur: str, forward: bool) -> str {
+    let ix = app_icon_ix(normalize_app_icon(cur)) ?? 0
+    let n = APP_ICON_COUNT
+    app_icon_slug(if forward { (ix + 1) % n } else { (ix + n - 1) % n })
+}

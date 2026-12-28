@@ -1,0 +1,70 @@
+/// Unit tests for Paste Stack FIFO, contextual clipboard transforms, provenance persistence, and Root clip OCR hits.
+namespace switchblade
+
+test "Paste Stack enqueues uniquely, pops FIFO, tracks position, and prunes deleted clips" {
+    let h = ClipboardHistory.new()
+    h.recording = true
+    assert ClipboardHistory.record(mut h, "first", 100)
+    assert ClipboardHistory.record(mut h, "second", 101)
+    let id1 = h.items[1].id
+    let id2 = h.items[0].id
+    assert clip_stack_push(mut h, id1) == 1
+    assert clip_stack_push(mut h, id2) == 2
+    assert clip_stack_push(mut h, id1) == 2
+    assert clip_stack_pos(h, id1) == 1
+    assert clip_stack_pos(h, id2) == 2
+    assert clip_stack_pop_front(mut h) is .Some(v) && v == id1
+    assert clip_stack_pos(h, id2) == 1
+    clip_stack_remove(mut h, id2)
+    assert h.paste_stack.len() == 0
+}
+
+test "clipboard text transforms strip tracking URLs, pretty-print JSON, join lines, and title case" {
+    let clean = clip_strip_tracking_url("https://example.com/post?utm_source=x&id=42&fbclid=abc#top")
+    assert clean is .Some("https://example.com/post?id=42#top")
+    let bare = clip_strip_tracking_url("https://example.com/post?utm_medium=email")
+    assert bare is .Some("https://example.com/post")
+    assert clip_strip_tracking_url("https://example.com/post?id=42") is .None
+    let pj = clip_pretty_json("{\"a\":1,\"b\":[2,3]}")
+    assert pj is .Some(s) && s.contains("\n  \"a\": 1,\n")
+    assert clip_pretty_json("not json") is .None
+    assert clip_pretty_json("{unquoted: 1}") is .None
+    assert clip_pretty_json("[1, 2,") is .None
+    assert clip_single_line("  hello\n  world\t! ") == "hello world !"
+    assert clip_trim_clean("\n  foo  \n  bar \n") == "foo\nbar"
+    assert clip_title_case("hello WORLD from switchblade") == "Hello World From Switchblade"
+    assert clip_upper("switchblade") == "SWITCHBLADE"
+}
+
+test "clipboard TSV preserves source-app provenance and Root search surfaces clipboard OCR hits" {
+    let h = ClipboardHistory.new()
+    h.recording = true
+    assert ClipboardHistory.record(mut h, "deployment token alpha-99", 1000)
+    clip_set_top_source(mut h, "com.apple.Terminal", "Terminal")
+    assert ClipboardHistory.record_image(mut h, "/tmp/shot.png", 800, 600, 1005)
+    assert ClipboardHistory.set_image_ocr(mut h, "/tmp/shot.png", "Error 418 Teapot")
+    let decoded = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(h))
+    assert decoded.items.len() == 2
+    assert decoded.items[1].src_bundle == "com.apple.Terminal"
+    assert decoded.items[1].src_name == "Terminal"
+
+    let rows: Vec<DisplayRow> = []
+    inject_root_clipboard_hits(mut rows, decoded, false, "teapot", 1010, 12)
+    assert rows.len() == 0
+    inject_root_clipboard_hits(mut rows, decoded, true, "teapot", 1010, 12)
+    assert rows.len() == 1
+    assert rows[0].kind is DisplayRowKind.Clipboard
+    assert rows[0].kind_label == "Clip OCR"
+    assert rows[0].title == "Error 418 Teapot"
+}
+
+test "inject_root_clipboard_hits clamps tie-breaker past 15000 items without underflow" {
+    let h = ClipboardHistory.new()
+    for i: u64 in 0..15001 {
+        h.items.push(ClipEntry { id: ClipId { raw: i.to_u32() }, text: "x", preview: "x", lower: "x", copied_at_s: 0, char_count: 1, line_count: 1 })
+    }
+    h.items.push(ClipEntry { id: ClipId { raw: 15001 }, text: "needle", preview: "needle", lower: "needle", copied_at_s: 0, char_count: 6, line_count: 1 })
+    let rows: Vec<DisplayRow> = []
+    inject_root_clipboard_hits(mut rows, h, true, "needle", 10, 12)
+    assert rows.len() == 1 && rows[0].uri_key == "clip:15001"
+}

@@ -1,0 +1,270 @@
+/// TSV parsing, validation, merging, mutation, and encoding for user-defined quicklinks.
+namespace switchblade
+
+priv struct QuicklinkTsvRow {
+    remove: bool
+    keyword: str
+    name: str
+    url: str
+    symbol: str
+    app: str
+}
+
+/// One TSV line as a row; `#` comments, blanks, unsafe schemes, and short rows give None.
+priv fn quicklink_parse_line(line: str) -> Option<QuicklinkTsvRow> {
+    let trimmed: str = std.text.trim(line)
+    if trimmed.len() == 0 || trimmed.byte(0) == '#' { return .None }
+    let fields: Vec<str> = std.text.split(line, "\t")
+    let raw_key: str = std.text.trim(fields[0])
+    if raw_key.len() > 0 && raw_key.byte(0) == '-' {
+        let keyword: str = std.text.trim(raw_key[1..raw_key.len()])
+        return if keyword.len() == 0 {
+            .None
+        } else {
+            .Some(QuicklinkTsvRow { remove: true, keyword, name: "", url: "", symbol: "", app: "" })
+        }
+    }
+    if fields.len() < 3 { return .None }
+    let name: str = std.text.trim(fields[1])
+    let url: str = std.text.trim(fields[2])
+    let symbol: str = if fields.len() >= 4 && std.text.trim(fields[3]).len() > 0 {
+        std.text.trim(fields[3])
+    } else {
+        QUICKLINK_DEFAULT_SYMBOL
+    }
+    let app: str = if fields.len() >= 5 && quicklink_app_allowed(std.text.trim(fields[4])) { std.text.trim(fields[4]) } else { "" }
+    if raw_key.len() == 0 || name.len() == 0 || !quicklink_url_allowed(url) {
+        .None
+    } else {
+        .Some(QuicklinkTsvRow { remove: false, keyword: raw_key, name, url, symbol, app })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quicklink_reindex(mut links: Vec<Quicklink>) {
+    for i: u64 in 0..links.len() {
+        links[i].id = QuicklinkId { raw: i.to_u32() }
+    }
+}
+
+/// Starts from [[builtin_quicklinks]] and applies overrides, additions and `-keyword` removals in place.
+priv fn merge_quicklinks_tsv(raw: str) -> Vec<Quicklink> {
+    let links: Vec<Quicklink> = builtin_quicklinks()
+    for line in std.text.split(raw, "\n") {
+        if quicklink_parse_line(line) is .Some(row) {
+            let kw: str = std.text.lower(row.keyword)
+            match quicklink_find_idx(links, kw) {
+                .Some(at) => {
+                    if row.remove {
+                        let _ = (try links.remove(at)).ok()
+                    } else {
+                        links[at] = quicklink_make(links[at].id.raw, QuicklinkInput { keyword: row.keyword.clone(), name: row.name.clone(), url: row.url.clone(), symbol: row.symbol.clone(), app: row.app.clone() })
+                    }
+                }
+                .None => {
+                    if !row.remove {
+                        links.push(quicklink_make(links.len().to_u32(), QuicklinkInput { keyword: row.keyword.clone(), name: row.name.clone(), url: row.url.clone(), symbol: row.symbol.clone(), app: row.app.clone() }))
+                    }
+                }
+            }
+        }
+    }
+    quicklink_reindex(mut links)
+    links
+}
+
+/// True when `keyword_lower` is one of the 10 built-in search quicklinks.
+@budget(max_heap_allocs: 0)
+priv fn quicklink_is_builtin(keyword_lower: str) -> bool {
+    match keyword_lower {
+        "g" | "gh" | "yt" | "map" | "wiki" | "mdn" | "npm" | "rs" | "so" | "x" => true
+        _ => false
+    }
+}
+
+priv fn quicklink_tsv_clean(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b })
+    }
+    std.text.trim(bytes_into_str(out))
+}
+
+/// Normalize a user-entered quicklink URL: auto-prefixes `https://` for bare `host.tld/...` inputs.
+priv fn quicklinks_normalize_url(raw: str) -> str {
+    let trimmed = quicklink_tsv_clean(raw)
+    if trimmed.len() == 0 || quicklink_url_allowed(trimmed) || std.text.contains(trimmed, "://") {
+        trimmed
+    } else if std.text.contains(trimmed, ".") && !std.text.contains(trimmed, " ") {
+        "https://$trimmed"
+    } else {
+        trimmed
+    }
+}
+
+/// Validate a quicklink's keyword, name, and URL; returns "" when valid or a concise error message.
+priv fn quicklink_validate(input: QuicklinkInput) -> str {
+    let kw = quicklink_tsv_clean(input.keyword)
+    let nm = quicklink_tsv_clean(input.name)
+    let url = quicklinks_normalize_url(input.url)
+    if kw.len() == 0 {
+        "Enter a keyword (e.g. docs)"
+    } else if std.text.contains(kw, " ") {
+        "Keyword cannot contain spaces"
+    } else if kw.byte(0) == '-' || kw.byte(0) == '#' {
+        "Keyword cannot start with - or #"
+    } else if nm.len() == 0 {
+        "Enter a name"
+    } else if !quicklink_url_allowed(url) {
+        "URL must start with https:// or http://"
+    } else if !quicklink_app_allowed(quicklink_tsv_clean(input.app)) {
+        "App name cannot start with -"
+    } else {
+        ""
+    }
+}
+
+/// Insert or update a quicklink (replacing `orig_keyword` when renamed); returns updated list or error.
+priv fn quicklinks_upsert(links: Vec<Quicklink>, orig_keyword: str, input: QuicklinkInput) -> (Vec<Quicklink>, str) {
+    let err = quicklink_validate(input)
+    if err.len() > 0 { return (links.clone(), err) }
+    let kw = quicklink_tsv_clean(input.keyword)
+    let kw_low = std.text.lower(kw)
+    let orig_low = std.text.lower(quicklink_tsv_clean(orig_keyword))
+    if kw_low != orig_low {
+        if quicklink_find_idx(links, kw_low) is .Some(idx) {
+            return (links.clone(), "Keyword \"$kw\" is already used by \"${links[idx].name}\"")
+        }
+    }
+    let nm = quicklink_tsv_clean(input.name)
+    let url = quicklinks_normalize_url(input.url)
+    let sym_clean = quicklink_tsv_clean(input.symbol)
+    let sym = if sym_clean.len() > 0 { sym_clean } else { QUICKLINK_DEFAULT_SYMBOL }
+    let app_clean = quicklink_tsv_clean(input.app)
+    let out = links.clone()
+    if orig_low.len() > 0 && orig_low != kw_low {
+        if quicklink_find_idx(out, orig_low) is .Some(oi) {
+            let _ = (try out.remove(oi)).ok()
+        }
+    }
+    if quicklink_find_idx(out, kw_low) is .Some(ki) {
+        out[ki] = quicklink_make(0, QuicklinkInput { keyword: kw, name: nm, url, symbol: sym, app: app_clean })
+    } else {
+        out.push(quicklink_make(0, QuicklinkInput { keyword: kw, name: nm, url, symbol: sym, app: app_clean }))
+    }
+    quicklink_reindex(mut out)
+    (out, "")
+}
+
+/// Remove the quicklink matching `keyword` (case-insensitive) and reindex in place.
+priv fn quicklinks_delete(links: Vec<Quicklink>, keyword: str) -> Vec<Quicklink> {
+    let kw_low = std.text.lower(quicklink_tsv_clean(keyword))
+    let out = links.clone()
+    out.retain(|l: Quicklink| -> bool { l.keyword_lower != kw_low })
+    quicklink_reindex(mut out)
+    out
+}
+
+priv fn quicklink_row_text(link: Quicklink) -> str {
+    let app = if link.app.len() > 0 { "\t${link.app}" } else { "" }
+    "${link.keyword}\t${link.name}\t${link.url}\t${link.symbol}$app"
+}
+
+priv fn same_quicklink(a: Quicklink, b: Quicklink) -> bool {
+    a.keyword == b.keyword && a.url == b.url && a.name == b.name && a.app == b.app && a.symbol == b.symbol
+}
+
+/// Keep other rows and comments byte-for-byte. Rewrite an edit in place so that its
+/// position and id survive the next reload. Drop shadowed definitions on deletion.
+priv fn quicklinks_changed_tsv(raw: str, before: Vec<Quicklink>, next: Vec<Quicklink>) -> str {
+    let pending: Vec<str> = []
+    for link in next {
+        if quicklink_find_idx(before, link.keyword_lower) is .Some(idx) {
+            if same_quicklink(before[idx], link) { continue }
+        }
+        pending.push(link.keyword_lower.clone())
+    }
+    // The last definition supplies the value, but earlier definitions and -keyword rows
+    // determine list order. Preserve the history of an edited key so reloading keeps its id.
+    let last: Map<str, u64> = Map.new()
+    let offset: u64 = 0
+    for line in std.text.split(raw, "\n") {
+        if quicklink_parse_line(line) is .Some(row) {
+            last.insert(std.text.lower(row.keyword), offset)
+        }
+        offset += line.len() + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let start: u64 = 0
+    while start < raw.len() {
+        let stop = for i: u64 in start..raw.len() { if raw.byte(i) == '\n' { break i + 1 } } else { raw.len() }
+        let line = raw[start..stop]
+        start = stop
+        if quicklink_parse_line(line) is .Some(row) {
+            let key = std.text.lower(row.keyword)
+            if quicklink_find_idx(before, key) is .Some(old) {
+                let j = quicklink_find_idx(next, key) ?? continue
+                if !same_quicklink(before[old], next[j]) && (last.get(key) ?? raw.len()) == stop - line.len() {
+                    if !row.remove {
+                        for k: u64 in 0..pending.len() {
+                            if pending[k] == key {
+                                out.push_str(quicklink_row_text(next[j]))
+                                out.push_str(eol)
+                                pending[k] = ""
+                                break ()
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+        out.push_str(line)
+    }
+    let patch: Vec<str> = []
+    for link in before {
+        if quicklink_is_builtin(link.keyword_lower) && quicklink_find_idx(next, link.keyword_lower) is .None {
+            patch.push("-${link.keyword}")
+        }
+    }
+    for key in pending {
+        if quicklink_find_idx(next, key) is .Some(idx) { patch.push(quicklink_row_text(next[idx])) }
+    }
+    let keep = bytes_into_str(out)
+    if patch.len() == 0 { return keep }
+    let sep = if keep.len() > 0 && !keep.ends_with("\n") { eol } else { "" }
+    "$keep$sep${std.text.join(patch, eol)}$eol"
+}
+
+/// Encode `links` as a minimal `quicklinks.tsv` diff over [[builtin_quicklinks]] so
+/// `merge_quicklinks_tsv(quicklinks_encode_tsv(links))` round-trips identically.
+priv fn quicklinks_encode_tsv(links: Vec<Quicklink>) -> str {
+    let builtins = builtin_quicklinks()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("# Switchblade quicklinks: keyword<TAB>name<TAB>url<TAB>optional SF Symbol<TAB>optional app, one per line.\n")
+    out.push_str("# {query} in a URL takes what you type after the keyword; a line \"-keyword\" removes a built-in.\n")
+    out.push_str("# The app (e.g. Safari, Firefox, Arc) opens the link instead of the default browser.\n")
+    for b in builtins {
+        if quicklink_find_idx(links, b.keyword_lower) is .None {
+            out.push_str("-${b.keyword}\n")
+        }
+    }
+    for link in links {
+        let same_builtin = match quicklink_find_idx(builtins, link.keyword_lower) {
+            .Some(bi) => {
+                let b = builtins[bi]
+                b.keyword == link.keyword && b.name == link.name && b.url == link.url && b.symbol == link.symbol && link.app.len() == 0
+            }
+            .None => false
+        }
+        if !same_builtin {
+            out.push_str("${quicklink_tsv_clean(link.keyword)}\t${quicklink_tsv_clean(link.name)}\t${quicklink_tsv_clean(link.url)}\t${quicklink_tsv_clean(link.symbol)}")
+            let app = quicklink_tsv_clean(link.app)
+            if app.len() > 0 { out.push_str("\t$app") }
+            out.push_str("\n")
+        }
+    }
+    bytes_into_str(out)
+}

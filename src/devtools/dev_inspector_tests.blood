@@ -1,0 +1,290 @@
+/// Unit tests for Wave 1D Dev Inspector split-pane: all 8 payload kinds (JWT, JSON, URL, Cron,
+/// Base64, CIDR, Timestamp, Color), `RootTabTarget.DevInspect` routing, keyboard/pointer
+/// interactions, auto-close invariants, and zero `ui.audit_frame` layout warnings.
+namespace switchblade
+
+priv const DI_TEST_NOW_S: i64 = 1700000000
+
+priv fn di_find_field(m: DevInspectModel, label: str) -> Option<DevInspectField> {
+    for f in m.fields {
+        if f.label == label { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn di_test_launcher(query: str) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.live.last_clock_s = DI_TEST_NOW_S
+    st.catalog.cmds = builtin_commands()
+    st.catalog.quicklinks = builtin_quicklinks()
+    st.query = query.clone()
+    st.input.query_cursor = query.len()
+    st.input.query_anchor = query.len()
+    let ctx = RootQueryContext { now_s: DI_TEST_NOW_S, tz_offset_s: 0, limit: MAX_RESULTS }
+    st.rows = build_root_rows(st.catalog.cat, st.idx, st.catalog.cmds, [], st.catalog.quicklinks, [], [], [], st.catalog.usage, st.overrides, query, SearchScope.Root, ctx)
+    st
+}
+
+test "Dev Inspector decodes JWT header, claims, expiry tone, and pretty payload" {
+    let hdr = base64_encode_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    let pay = base64_encode_str("{\"sub\":\"user_42\",\"iss\":\"auth.example.com\",\"exp\":1700010800,\"role\":\"admin\"}")
+    let tok = "$hdr.$pay.sig_bytes_xyz"
+    let m_opt = dev_inspect_build(tok, DI_TEST_NOW_S)
+    assert m_opt is .Some(DevInspectModel { kind_badge: "JWT", status_tone: 1, .. })
+    if m_opt is .Some(m) {
+        assert m.title == "JWT · user_42"
+        assert m.status_pill.contains("Valid · Expires in 3h")
+        assert di_find_field(m, "alg") is .Some(DevInspectField { copy_value: "HS256", section: "Header", .. })
+        assert di_find_field(m, "sub") is .Some(DevInspectField { copy_value: "user_42", section: "Claims", .. })
+        assert di_find_field(m, "role") is .Some(DevInspectField { copy_value: "admin", section: "Claims", .. })
+        assert di_find_field(m, "sig") is .Some(DevInspectField { copy_value: "sig_bytes_xyz", section: "Signature", .. })
+        assert m.copy_all.contains("  \"sub\": \"user_42\"")
+    }
+
+    let exp_pay = base64_encode_str("{\"sub\":\"stale\",\"exp\":1699996400}")
+    let exp_m = dev_inspect_build("$hdr.$exp_pay.sig", DI_TEST_NOW_S)
+    assert exp_m is .Some(DevInspectModel { kind_badge: "JWT", status_tone: 3, .. })
+    if exp_m is .Some(m) {
+        assert m.status_pill.contains("Expired 1h ago")
+    }
+}
+
+test "Dev Inspector and eval_devtools handle JSON objects and arrays offline" {
+    let raw_obj = "{\"id\":7,\"name\":\"blade\",\"ok\":true,\"tags\":[\"ui\",\"gpu\"]}"
+    let dt = provide { std.sys.Random.Live } { eval_devtools(raw_obj, DI_TEST_NOW_S) }
+    assert dt is .Some(DevToolAnswer { category: "JSON", source: "JSON Object · 4 keys", .. })
+
+    let m_opt = dev_inspect_build(raw_obj, DI_TEST_NOW_S)
+    assert m_opt is .Some(DevInspectModel { kind_badge: "JSON", title: "JSON Object", status_tone: 1, .. })
+    if m_opt is .Some(m) {
+        assert m.fields.len() == 4
+        assert di_find_field(m, "name") is .Some(DevInspectField { copy_value: "blade", .. })
+        assert di_find_field(m, "tags") is .Some(DevInspectField { value: "[2 items]", .. })
+        assert m.copy_all.contains("\n  \"name\": \"blade\"")
+    }
+
+    let arr_opt = dev_inspect_build("[10, 20, 30]", DI_TEST_NOW_S)
+    assert arr_opt is .Some(DevInspectModel { kind_badge: "JSON", title: "JSON Array", .. })
+}
+
+test "Dev Inspector parses HTTP(S) query/fragment URLs, strips tracking, and leaves Quicklinks and bare domains alone" {
+    let url = "https://shop.example.com/items/view?q=liquid+glass&utm_source=newsletter&fbclid=abc123#specs"
+    let dt = provide { std.sys.Random.Live } { eval_devtools(url, DI_TEST_NOW_S) }
+    assert dt is .Some(DevToolAnswer { category: "URL", copy_text: "https://shop.example.com/items/view?q=liquid+glass#specs", .. })
+
+    let m_opt = dev_inspect_build(url, DI_TEST_NOW_S)
+    assert m_opt is .Some(DevInspectModel { kind_badge: "URL", title: "shop.example.com", status_tone: 2, .. })
+    if m_opt is .Some(m) {
+        assert m.status_pill == "3 params · 2 tracking"
+        assert m.copy_all == "https://shop.example.com/items/view?q=liquid+glass#specs"
+        assert di_find_field(m, "q") is .Some(DevInspectField { copy_value: "liquid glass", section: "Query Params", .. })
+        assert di_find_field(m, "utm_source") is .Some(DevInspectField { copy_value: "newsletter", section: "Tracking Params", .. })
+        assert di_find_field(m, "Fragment") is .Some(DevInspectField { copy_value: "specs", .. })
+    }
+
+    assert dev_inspect_build("example.com", DI_TEST_NOW_S) is .None
+    assert dev_inspect_build("https://example.com", DI_TEST_NOW_S) is .None
+    assert dev_inspect_build("https://example.com/docs/intro", DI_TEST_NOW_S) is .None
+    assert dev_inspect_build("https://example.com/?", DI_TEST_NOW_S) is .Some(DevInspectModel { status_pill: "", .. })
+    assert dev_inspect_build("https://example.com/#", DI_TEST_NOW_S) is .Some(DevInspectModel { status_pill: "", .. })
+    assert dev_inspect_build("gh", DI_TEST_NOW_S) is .None
+    assert dev_inspect_build("gh switchblade", DI_TEST_NOW_S) is .None
+}
+
+test "Dev Inspector schedules next 5 Cron runs accurately including weekday and leap-day masks" {
+    let m_opt = dev_inspect_build("*/15 9-17 * * 1-5", DI_TEST_NOW_S)
+    assert m_opt is .Some(DevInspectModel { kind_badge: "CRON", status_tone: 1, .. })
+    if m_opt is .Some(m) {
+        assert m.fields.len() == 6
+        assert m.body_lines.len() == 5
+        assert di_find_field(m, "Weekday") is .Some(DevInspectField { copy_value: "1-5", .. })
+    }
+    if dev_inspect_build("*/1 */1 * * *", DI_TEST_NOW_S) is .Some(step1) {
+        assert di_find_field(step1, "Minute") is .Some(DevInspectField { value: "*/1 · every min", .. })
+        assert di_find_field(step1, "Hour") is .Some(DevInspectField { value: "*/1 · every hr", .. })
+    } else {
+        assert false
+    }
+    let runs = cron_next_runs(CronFields { minute: "0", hour: "9", dom: "*", month: "*", dow: "1-5" }, 1700000000, 0, 5)
+    assert runs.len() == 5
+    assert runs[0] == 1700038800
+    assert runs[1] == 1700125200
+    assert runs[2] == 1700211600
+    assert runs[3] == 1700470800
+    assert runs[4] == 1700557200
+
+    let leap = cron_next_runs(CronFields { minute: "0", hour: "0", dom: "29", month: "2", dow: "*" }, 1700000000, 0, 2)
+    assert leap.len() == 2
+    assert dt_ymd(dt_floor_div(leap[0], DT_DAY_S)) == "2024-02-29"
+    assert dt_ymd(dt_floor_div(leap[1], DT_DAY_S)) == "2028-02-29"
+}
+
+test "Dev Inspector inspects Base64, CIDR, Timestamps/ISO-8601, and Colors with WCAG contrast" {
+    let b1 = dev_inspect_build("b64 hello?", DI_TEST_NOW_S)
+    assert b1 is .Some(DevInspectModel { kind_badge: "BASE64", copy_all: "hello?", .. })
+    let b2 = dev_inspect_build("aGVsbG8gd29ybGQ=", DI_TEST_NOW_S)
+    assert b2 is .Some(DevInspectModel { kind_badge: "BASE64", copy_all: "hello world", .. })
+    assert dev_inspect_build("2+2=", DI_TEST_NOW_S) is .None
+    assert dev_inspect_build("12+34+5=", DI_TEST_NOW_S) is .None
+
+    let cidr = dev_inspect_build("192.168.1.42/24", DI_TEST_NOW_S)
+    assert cidr is .Some(DevInspectModel { kind_badge: "CIDR", title: "192.168.1.0/24", status_pill: "254 hosts", .. })
+    if cidr is .Some(m) {
+        assert di_find_field(m, "First Host") is .Some(DevInspectField { copy_value: "192.168.1.1", .. })
+        assert di_find_field(m, "Last Host") is .Some(DevInspectField { copy_value: "192.168.1.254", .. })
+        assert di_find_field(m, "Broadcast") is .Some(DevInspectField { copy_value: "192.168.1.255", .. })
+    }
+
+    let ts_sec = dev_inspect_build("1700000000", DI_TEST_NOW_S)
+    assert ts_sec is .Some(DevInspectModel { kind_badge: "TIMESTAMP", title: "2023-11-14T22:13:20Z", .. })
+    let ts_ms = dev_inspect_build("1700000000250", DI_TEST_NOW_S)
+    assert ts_ms is .Some(DevInspectModel { kind_badge: "TIMESTAMP", title: "2023-11-14T22:13:20.250Z", .. })
+    let ts_iso = dev_inspect_build("2026-12-03T18:30:00Z", DI_TEST_NOW_S)
+    assert ts_iso is .Some(DevInspectModel { kind_badge: "TIMESTAMP", title: "2026-12-03T18:30:00Z", .. })
+    assert eval_datetime("2026-12-03T18:30:00Z", DI_TEST_NOW_S, 0) is .Some(DateTimeAnswer { category: "Timestamp", .. })
+    assert dt_parse_iso_datetime("2026-12-03T18:30.5Z") is .None
+    assert dt_parse_iso_datetime("2026-12-03T18:30.500") is .None
+    assert dt_parse_iso_datetime("2026-12-03T18:30Z") is .Some((_, ms0)) && ms0 == 0
+    assert dt_parse_iso_datetime("2026-12-03T18:30:00.5Z") is .Some((_, ms1)) && ms1 == 500
+
+    let col = dev_inspect_build("#ff5500", DI_TEST_NOW_S)
+    assert col is .Some(DevInspectModel { kind_badge: "COLOR", status_pill: "AA ✓", status_tone: 1, has_swatch: true, .. })
+    if col is .Some(m) {
+        assert di_find_field(m, "HEX") is .Some(DevInspectField { copy_value: "#FF5500", .. })
+        assert di_find_field(m, "OKLCH") is .Some
+        assert di_find_field(m, "vs Dark") is .Some
+        assert di_find_field(m, "vs Light") is .Some
+    }
+}
+
+test "RootTabTarget.DevInspect toggles split-pane, copies fields, closes on Esc without clearing query, and passes ui.audit_frame across all 8 kinds" {
+    provide { std.sys.Host } {
+        provide { AppTest } { provide { TextMeasure.Proportional, Clipboard.None, Windows.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            LauncherViewState.settle_motion(mut vs)
+
+            let gh_st = di_test_launcher("gh")
+            assert app_root_tab_target(gh_st) is RootTabTarget.QuicklinkEnterArg { .. }
+
+            let st = di_test_launcher("#ff5500")
+            assert app_root_tab_target(st) == RootTabTarget.DevInspect
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, DI_TEST_NOW_S, 1_000_000_000)
+            let root_txt = bytes_into_str(vs.text)
+            assert std.text.contains(root_txt, "Inspect")
+            assert std.text.contains(root_txt, "⇥")
+
+            app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 1_000_000_100)
+            assert st.overlay.dev_inspect.open
+            assert st.overlay.dev_inspect.selected == 0
+
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_000_000_200)
+            assert st.overlay.dev_inspect.selected == 1
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1_000_000_300)
+            assert st.overlay.toast == "Copied RGB"
+
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD | MOD_SHIFT, 1_000_000_400)
+            assert st.overlay.toast == "Copied Swatch & Channels"
+
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1_000_000_500)
+            assert !st.overlay.dev_inspect.open
+            assert st.query == "#ff5500"
+
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Inspect", 1_000_000_550)
+            assert st.overlay.dev_inspect.open
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Copy All", 1_000_000_560)
+            assert st.overlay.toast == "Copied Swatch & Channels"
+            assert app_handle_footer_hint_click(mut st, mut vs, host, "Back", 1_000_000_570)
+            assert !st.overlay.dev_inspect.open
+
+            app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 1_000_000_600)
+            assert st.overlay.dev_inspect.open
+            app_set_query_plain(mut st, "safari")
+            app_refresh_results(mut st, mut vs, host)
+            assert !st.overlay.dev_inspect.open
+
+            let hdr = base64_encode_str("{\"alg\":\"HS256\"}")
+            let pay = base64_encode_str("{\"sub\":\"kit\",\"exp\":1700010800}")
+            let samples: Vec<str> = [
+                "$hdr.$pay.sig",
+                "{\"alpha\":1,\"beta\":\"two\",\"gamma\":[true,false]}",
+                "https://example.com/api/v1/search?q=glass&utm_medium=social#top",
+                "*/15 * * * *",
+                "aGVsbG8gd29ybGQ=",
+                "10.0.0.0/24",
+                "1700000000",
+                "#ff5500",
+            ]
+            for q in samples {
+                let qst = di_test_launcher(q)
+                qst.overlay.dev_inspect.open = true
+                let qvs = LauncherViewState.new()
+                LauncherViewState.settle_motion(mut qvs)
+                render_launcher(mut qvs, qst, FrameOptions { mode: ViewMode.Root, headless: true }, DI_TEST_NOW_S, 2_000_000_000)
+                let snap = build_ui_snapshot(qst, qvs)
+                assert snap.audit_warnings.len() == 0
+                let split_txt = bytes_into_str(qvs.text)
+                assert std.text.contains(split_txt, "Copy Field")
+                assert std.text.contains(split_txt, "Copy All")
+                assert std.text.contains(split_txt, "Back")
+            }
+        } }
+    }
+}
+
+test "Dev Inspector caches model and highlighted body across hover, scroll, key, and render" {
+    provide { std.sys.Host } {
+        provide { AppTest } { provide { TextMeasure.Proportional, Clipboard.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            LauncherViewState.settle_motion(mut vs)
+
+            let st = di_test_launcher("{\"alpha\":1,\"beta\":\"two\",\"gamma\":[true,false]}")
+            app_dev_inspect_toggle(mut st, mut vs, DI_TEST_NOW_S)
+            assert st.overlay.dev_inspect.open
+            assert st.overlay.dev_inspect.cache_valid
+            assert st.overlay.dev_inspect.cache_body.valid && st.overlay.dev_inspect.cache_body.is_code
+            let gen1 = st.overlay.dev_inspect.cache_gen
+            let bgen1 = st.overlay.dev_inspect.cache_body_gen
+            assert gen1 == 1 && bgen1 == 1
+
+            // Hover hit-testing, render, key navigation, scroll, and clock ticks on JSON reuse the cache.
+            let _ = app_hit_dev_inspect_row(st, SPINE_X + 20.0, DEV_INSPECT_TOP + 30.0)
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, DI_TEST_NOW_S, 1_000_000_000)
+            app_dev_inspect_key(mut st, mut vs, host, KEY_DOWN, KeyMods {}, 1_000_000_100)
+            vs.ptr_in = true
+            vs.ptr_x = CLIP_SPLIT_X + 20.0
+            app_dev_inspect_scroll(mut st, mut vs, -18.0, 1_000_000_200)
+            assert app_dev_inspect_ensure(mut st, DI_TEST_NOW_S + 120)
+            assert st.overlay.dev_inspect.cache_gen == gen1
+            assert st.overlay.dev_inspect.cache_body_gen == bgen1
+
+            // JWT rebuilds its model when time advances, but reuses highlighted body when copy_all is unchanged.
+            let hdr = base64_encode_str("{\"alg\":\"HS256\"}")
+            let pay = base64_encode_str("{\"sub\":\"kit\",\"exp\":1700010800}")
+            app_set_query_plain(mut st, "$hdr.$pay.sig")
+            assert app_dev_inspect_ensure(mut st, DI_TEST_NOW_S)
+            let jwt_gen = st.overlay.dev_inspect.cache_gen
+            let jwt_bgen = st.overlay.dev_inspect.cache_body_gen
+            assert jwt_gen == gen1 + 1 && jwt_bgen == bgen1 + 1
+            assert app_dev_inspect_ensure(mut st, DI_TEST_NOW_S)
+            assert st.overlay.dev_inspect.cache_gen == jwt_gen
+            assert app_dev_inspect_ensure(mut st, DI_TEST_NOW_S + 5)
+            assert st.overlay.dev_inspect.cache_gen == jwt_gen + 1
+            assert st.overlay.dev_inspect.cache_body_gen == jwt_bgen
+
+            // Timestamp cache invalidates on timezone change and close clears the cached payload.
+            app_set_query_plain(mut st, "1700000000")
+            assert app_dev_inspect_ensure(mut st, DI_TEST_NOW_S)
+            let ts_gen = st.overlay.dev_inspect.cache_gen
+            assert !st.overlay.dev_inspect.cache_body.is_code && st.overlay.dev_inspect.cache_body.line_count > 0
+            st.rt.tz_offset_s = -28800
+            assert app_dev_inspect_ensure(mut st, DI_TEST_NOW_S)
+            assert st.overlay.dev_inspect.cache_gen == ts_gen + 1
+
+            DevInspectState.close(mut st.overlay.dev_inspect)
+            assert !st.overlay.dev_inspect.cache_valid && st.overlay.dev_inspect.cache_model is .None
+            assert !st.overlay.dev_inspect.cache_body.valid
+        } }
+    }
+}

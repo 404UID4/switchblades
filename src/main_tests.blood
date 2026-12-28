@@ -1,0 +1,377 @@
+/// Unit tests for `parse_cli` (`main.blood`): help, unknown flags and missing values stop the
+/// parse before any panel opens, and the proof flags land in `CliOptions` exactly as `main` reads them.
+namespace switchblade
+
+test "--onboarding and --onboarding-step open the first-run walkthrough on a page" {
+    let a = parse_cli(["switchblade", "--onboarding"])
+    assert a.onboarding && a.initial_mode is ViewMode.Onboarding && a.has_explicit_mode
+    assert a.onboarding_step == 0 && a.problem is .None
+    let b = parse_cli(["switchblade", "--demo", "--onboarding-step", "3"])
+    assert b.onboarding_step == 2 && b.initial_mode is ViewMode.Onboarding && b.demo
+    assert parse_cli(["switchblade", "--onboarding-step"]).problem is .Some
+    assert parse_cli(["switchblade", "--mode", "onboarding"]).initial_mode is ViewMode.Onboarding
+    assert std.text.contains(CLI_USAGE, "--onboarding")
+}
+
+priv fn cli_test(a: str, b: str) -> CliOptions {
+    let args: Vec<str> = ["/x/switchblade"]
+    if a.len() > 0 { args.push(a.clone()) }
+    if b.len() > 0 { args.push(b.clone()) }
+    parse_cli(args)
+}
+
+test "--help and -h ask for usage and nothing else" {
+    let long = cli_test("--help", "")
+    assert long.show_help
+    assert long.problem is .None
+    assert !long.demo
+    let short = cli_test("-h", "--demo")
+    assert short.show_help
+    assert !short.demo
+}
+
+test "an unknown flag is a problem that names it" {
+    let o = cli_test("--definitely-unknown", "")
+    assert !o.show_help
+    if o.problem is .Some(p) {
+        assert cli_problem_text(p) == "switchblade: unknown flag --definitely-unknown (try --help)"
+    } else {
+        assert false
+    }
+}
+
+test "a value flag at the end of the line is missing its value" {
+    let o = cli_test("--demo", "--explain")
+    assert o.demo
+    if o.problem is .Some(p) {
+        assert cli_problem_text(p) == "switchblade: --explain needs a value (try --help)"
+    } else {
+        assert false
+    }
+}
+
+test "argv[0] and bare words are not flags" {
+    let o = cli_test("stray", "")
+    assert o.problem is .None
+    assert !o.show_help
+}
+
+test "--demo runs the live panel over demo data" {
+    let o = cli_test("--demo", "")
+    assert o.demo
+    assert !o.headless
+    assert o.problem is .None
+}
+
+test "--headless-daemon, --socket, and --allow-private configure agent control" {
+    let args: Vec<str> = ["--demo", "--headless-daemon", "--socket", "/tmp/sb.sock", "--allow-private"]
+    let o = parse_cli(args)
+    assert o.demo && o.headless && o.headless_daemon && o.allow_private
+    assert o.socket_path == "/tmp/sb.sock"
+    assert o.problem is .None
+    assert cli_test("--demo", "--socket").problem is .Some
+    assert std.text.contains(CLI_USAGE, "--headless-daemon")
+    assert std.text.contains(CLI_USAGE, "--socket PATH")
+    assert std.text.contains(CLI_USAGE, "--allow-private")
+}
+
+test "--headless-mode opens audio and snippets" {
+    assert cli_test("--headless-mode", "audio").initial_mode is ViewMode.Audio
+    assert cli_test("--headless-mode", "snippets").initial_mode is ViewMode.Snippets
+    assert cli_test("--headless-mode", "studio3d").initial_mode is ViewMode.AppIcon
+    assert parse_cli(["--demo", "--icon", "velvet", "--blood"]).proof_icon == "velvet"
+    assert cli_test("--mode", "volume").initial_mode is ViewMode.Audio
+    assert cli_test("--headless-mode", "nonsense").initial_mode is ViewMode.Root
+}
+
+test "--headless-strip asks for the first Root widget and takes no value" {
+    let o = cli_test("--headless-strip", "--demo")
+    assert o.proof_strip
+    assert o.demo
+    assert o.problem is .None
+    assert !cli_test("--demo", "").proof_strip
+}
+
+test "--accent and --light pick a proof accent and the light glass" {
+    assert cli_test("--accent", "copper").proof_accent == AccentPreset.Copper
+    assert cli_test("--accent", "Mono").proof_accent == AccentPreset.Monochrome
+    assert cli_test("--accent", "nonsense").proof_accent == AccentPreset.Sapphire
+    assert cli_test("--accent", "").problem is .Some
+    let o = cli_test("--light", "--demo")
+    assert o.proof_appearance is AppearanceMode.Light && o.demo && o.problem is .None
+    assert glass_theme(GlassConfig.for_preset_in(GlassPreset.Dusk, o.proof_appearance.theme(true))) == Theme.Light
+}
+
+test "--headless-confetti takes the frozen frame's milliseconds and --reduced-motion takes no value" {
+    let o = parse_cli(["switchblade", "--demo", "--headless-confetti", "180", "--reduced-motion", "--headless-render", "/tmp/x.png"])
+    assert o.problem is .None && o.demo && o.headless && o.proof_reduced_motion
+    assert (o.proof_confetti_ms ?? 0) == 180
+    let plain = cli_test("--demo", "")
+    assert plain.proof_confetti_ms is .None && !plain.proof_reduced_motion
+    assert (parse_cli(["switchblade", "--headless-confetti", "999999999"]).proof_confetti_ms ?? 0) == 60000
+    if parse_cli(["switchblade", "--demo", "--headless-confetti"]).problem is .Some(p) {
+        assert cli_problem_text(p) == "switchblade: --headless-confetti needs a value (try --help)"
+    } else {
+        assert false
+    }
+    assert CLI_USAGE.contains("--headless-confetti MS") && CLI_USAGE.contains("--reduced-motion")
+}
+
+test "shell-only flags pass through without a problem" {
+    assert cli_test("--perf", "--sheet").problem is .None
+    assert cli_test("--png-main", "/tmp/x.png").problem is .None
+    assert cli_test("--headless-render", "/tmp/x.png").headless
+    let o = cli_test("--headless-actions-query", "--demo")
+    assert o.problem is .None
+    assert !o.demo
+    assert cli_test("--headless-pin", "--demo").demo
+    let t = cli_test("--headless-ticks", "--demo")
+    assert t.problem is .None && !t.demo
+}
+
+test "--motion-trace takes an optional scenario, --explain its query, and --bench* flags combine cleanly" {
+    assert cli_test("--motion-trace", "").motion_trace_target == "all"
+    assert cli_test("--motion-trace", "scroll_down").motion_trace_target == "scroll_down"
+    assert cli_test("--motion-trace", "--demo").demo
+    let e = cli_test("--explain", "safari")
+    assert e.has_explain
+    assert e.explain_query == "safari"
+    let bj = cli_test("--bench-json", "")
+    assert bj.bench_json && !bj.bench && !bj.bench_summon && bj.problem is .None
+    let both = cli_test("--bench", "--bench-summon")
+    assert both.bench && both.bench_summon && both.problem is .None
+    assert std.text.contains(CLI_USAGE, "--bench-json")
+}
+
+test "summon hotkey defaults to Auto and rejects missing --hotkey value" {
+    let def = cli_test("", "")
+    assert def.cli_hotkey == SummonHotkey.Auto && def.problem is .None
+    assert cli_test("--hotkey", "CMD+SPACE").cli_hotkey == SummonHotkey.CmdSpace
+    assert cli_test("--hotkey", "").problem is .Some
+}
+
+test "app_should_hide_on_blur keeps Camera and --pin-dev panels open while dismissing other modes" {
+    assert !app_should_hide_on_blur(BlurCheck { mode: ViewMode.Camera })
+    assert app_should_hide_on_blur(BlurCheck { mode: ViewMode.Root })
+    assert app_should_hide_on_blur(BlurCheck { mode: ViewMode.Clipboard })
+    assert !app_should_hide_on_blur(BlurCheck { mode: ViewMode.Root, pin_dev: true })
+    assert !app_should_hide_on_blur(BlurCheck { mode: ViewMode.Clipboard, pin_dev: true })
+    assert !app_should_hide_on_blur(BlurCheck { mode: ViewMode.Root, visible: false })
+    assert !app_should_hide_on_blur(BlurCheck { mode: ViewMode.Root, headless: true })
+}
+
+test "Storage keeps the same scan across a macOS access sheet and restores normal blur after refocus" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Storage, true)
+            st.headless = false
+            st.storage.request = 7
+            st.storage.page = StoragePage { path: "/Fixture", title: "Fixture" }
+            let vs = LauncherViewState.new()
+            app_apply_blur(mut st, host, false)
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert st.visible && st.mode is ViewMode.Storage && st.storage.request == 7 && !st.panel.blur_deferred
+            app_storage_update(mut st, mut vs, "7\tscan\t650\t34\t0\t20\tMovies\nrow\t650\t1\tMovies\n")
+            assert st.storage.page.visited == 34 && st.storage.page.rows.len() == 1
+            // A second permission sheet can still own key focus when the walk finishes.
+            app_apply_blur(mut st, host, true)
+            app_storage_update(mut st, mut vs, "7\tdone\t750\t40\t1\t20\t1\nrow\t750\t1\tMovies\n")
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert st.visible && st.storage.page.status == StorageStatus.Ready && st.storage.page.skipped == 1
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: true)
+            assert st.visible && !st.panel.blur_deferred
+            app_apply_blur(mut st, host, false)
+            assert !st.visible
+
+            st.visible = true
+            st.storage.request = 8
+            app_apply_blur(mut st, host, false)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1000)
+            assert st.mode is ViewMode.Root && st.storage.request == 0
+        }
+    }
+}
+
+test "suppressed Blur sets blur_deferred, stays open while guarded or refocused, and hides once guard clears" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.headless = false
+            st.panel.cmd_held = true
+
+            app_apply_blur(mut st, host, true)
+            assert st.visible && st.panel.blur_deferred && !st.panel.cmd_held
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, 1000000) == 250
+
+            app_recheck_focus(mut st, host, suppressed: true, has_key_focus: false)
+            assert st.visible && st.panel.blur_deferred
+
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 13u32, ..host_event_zero() }, 2000)
+            assert st.visible && !st.panel.blur_deferred
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: true)
+            assert st.visible && !st.panel.blur_deferred
+
+            app_apply_blur(mut st, host, true)
+            assert st.visible && st.panel.blur_deferred
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: true)
+            assert !st.visible && !st.panel.blur_deferred
+
+            st.visible = true
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert !st.visible && !st.panel.blur_deferred
+
+            st.visible = true
+            st.mode = ViewMode.Camera
+            app_apply_blur(mut st, host, true)
+            assert st.visible && !st.panel.blur_deferred
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert st.visible
+
+            st.mode = ViewMode.Root
+            st.rt.pin_dev = true
+            app_apply_blur(mut st, host, true)
+            assert st.visible && !st.panel.blur_deferred
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert st.visible
+        }
+    }
+}
+
+test "battery wakeup ladder uses 10s hidden clip, 750ms visible clip, 250ms deferred blur and toast, and guards pending_show" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.headless = false
+            st.visible = false
+
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, 1000000) == 60000
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, 1000000) == 10000
+
+            app_summon(mut st, mut vs, host, 2000000)
+            assert st.visible && st.panel.pending_show && st.dirty
+            app_recheck_focus(mut st, host, suppressed: false, has_key_focus: false)
+            assert st.visible && st.panel.pending_show
+            app_apply_blur(mut st, host, false)
+            assert st.visible && st.panel.pending_show
+
+            st.panel.pending_show = false
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, 3000000) == 750
+            assert app_wait_ms_for(st, WaitActivity { has_toast: true }, 1000, 3000000) == 250
+            assert app_wait_ms_for(st, WaitActivity { any_active: true }, 1000, 3000000) == 8
+
+            app_summon(mut st, mut vs, host, 4000000)
+            assert st.panel.pending_show
+            app_hide(mut st, host)
+            assert !st.visible && !st.panel.pending_show && !st.panel.pending_summon_refresh
+        }
+    }
+}
+
+test "--hotkey parses cmd+space and opt+space and overrides startup_wants_cmd_space" {
+    assert cli_test("--demo", "").cli_hotkey == SummonHotkey.Auto
+    assert cli_test("--hotkey", "cmd+space").cli_hotkey == SummonHotkey.CmdSpace
+    assert cli_test("--hotkey", "opt+space").cli_hotkey == SummonHotkey.OptSpace
+    assert cli_test("--hotkey", "OPT+SPACE").cli_hotkey == SummonHotkey.OptSpace
+    if std.os.windows() {
+        assert cli_test("--hotkey", "ALT+SPACE").cli_hotkey == SummonHotkey.OptSpace
+        assert cli_test("--hotkey", "ctrl+space").cli_hotkey == SummonHotkey.CmdSpace
+    }
+    assert startup_wants_cmd_space(SummonHotkey.CmdSpace, SummonHotkey.OptSpace, true)
+    assert !startup_wants_cmd_space(SummonHotkey.OptSpace, SummonHotkey.CmdSpace, false)
+    assert startup_wants_cmd_space(SummonHotkey.Auto, SummonHotkey.Auto, false)
+    assert !startup_wants_cmd_space(SummonHotkey.Auto, SummonHotkey.Auto, true)
+}
+
+test "a blank Settings query lists the active tab and a filter lists every match from any tab" {
+    let all = settings_visible_rows_for("", Platform.MacOS)
+    assert all.len() == SETTING_ROW_COUNT && settings_visible_rows_for("   ", Platform.MacOS).len() == SETTING_ROW_COUNT
+    assert settings_query_is_blank("") && settings_query_is_blank("   ") && !settings_query_is_blank(" glass ")
+    let labs = settings_active_rows(SettingsSection.Labs, "   ", Platform.MacOS)
+    assert labs.len() == 3 && labs[0] == SettingRow.LabsExpandMotion && labs[1] == SettingRow.GlassKnobs && labs[2] == SettingRow.LabsGifMode
+    let filt = settings_visible_rows_for("glass", Platform.MacOS)
+    let from_labs = settings_active_rows(SettingsSection.Labs, "glass", Platform.MacOS)
+    assert filt.len() == 2 && from_labs.len() == filt.len() && from_labs[0] == SettingRow.Glass && from_labs[1] == SettingRow.GlassKnobs
+    let st = test_launcher(ViewMode.Settings, true)
+    st.panel.settings.tab = SettingsSection.Labs
+    assert settings_state_viewport(st).count == 3 && settings_state_viewport(st).sections.len() == 0
+    st.query = "glass"
+    assert settings_state_viewport(st).count == 2
+}
+
+test "⌘ alone waits 300 ms before Root swaps row badges for ⌘1..⌘9, waking exactly once when they appear" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            let t0: u64 = 5_000_000_000
+            let idle_ms = app_wait_ms_for(st, WaitActivity {}, 1000, t0)
+            st.dirty = false
+
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 14u32, mods: MOD_CMD, ..host_event_zero() }, t0)
+            assert st.panel.cmd_held && st.panel.cmd_held_since_ns == t0 && !st.dirty
+            assert !app_show_cmd_badges(st, t0)
+            assert !app_show_cmd_badges(st, t0 + 299_000_000)
+            assert app_show_cmd_badges(st, t0 + CMD_BADGE_DELAY_NS)
+            assert CMD_BADGE_DELAY_NS == 300_000_000
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, t0) == std.num.min(idle_ms, 300)
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, t0 + 299_000_000) == 1
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, t0 + CMD_BADGE_DELAY_NS) == idle_ms
+
+            app_sync_cmd_badges(mut st, t0 + 299_000_000)
+            assert !st.panel.cmd_badges_shown && !st.dirty
+            app_sync_cmd_badges(mut st, t0 + CMD_BADGE_DELAY_NS)
+            assert st.panel.cmd_badges_shown && st.dirty
+            st.dirty = false
+            app_sync_cmd_badges(mut st, t0 + 400_000_000)
+            assert st.panel.cmd_badges_shown && !st.dirty
+
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 14u32, mods: 0u32, ..host_event_zero() }, t0 + 500_000_000)
+            assert !st.panel.cmd_held && st.panel.cmd_held_since_ns == 0
+            app_sync_cmd_badges(mut st, t0 + 500_000_000)
+            assert !st.panel.cmd_badges_shown && st.dirty
+
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 14u32, mods: MOD_CMD, ..host_event_zero() }, t0 + 600_000_000)
+            st.overlay.actions.open = true
+            app_sync_cmd_badges(mut st, t0 + 1_000_000_000)
+            assert st.panel.cmd_held && st.panel.cmd_held_since_ns == 0 && !st.panel.cmd_badges_shown
+            assert !app_show_cmd_badges(st, t0 + 2_000_000_000)
+        }
+    }
+}
+
+test "--resident parses cleanly without implying headless or pin-dev and is documented" {
+    assert !cli_test("--demo", "").resident
+    let o = parse_cli(["switchblade", "--demo", "--resident"])
+    assert o.demo && o.resident && !o.headless && !o.pin_dev && !o.start_hidden
+    assert o.problem is .None
+
+    let full = parse_cli(["switchblade", "--demo", "--resident", "--pin-dev", "--hidden", "--socket", "/tmp/sb-res.sock"])
+    assert full.demo && full.resident && full.pin_dev && full.start_hidden
+    assert full.socket_path == "/tmp/sb-res.sock" && full.problem is .None
+
+    let as_val = parse_cli(["switchblade", "--socket", "--resident"])
+    assert as_val.socket_path == "--resident" && !as_val.resident && as_val.problem is .None
+    assert std.text.contains(CLI_USAGE, "--resident")
+}
+
+test "Linux shell splits single_instance socket ownership from resident daemon_mode" {
+    provide { std.sys.Host } {
+        let hdr: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux_internal.h")?
+        let daemon: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux_daemon.c")?
+        let shell: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux.c")?
+        assert hdr.contains("bool                 single_instance;")
+        assert hdr.contains("sb_sh_parse_argv(")
+        assert daemon.contains("strcmp(arg, \"--resident\") == 0")
+        assert daemon.contains("s->single_instance = single_instance && !s->headless;")
+        assert daemon.contains("s->daemon_mode = (single_instance || resident) && !s->headless;")
+        assert shell.contains("if (s->single_instance && !s->headless)")
+        assert !shell.contains("if (s->daemon_mode && !s->headless)")
+    }
+}

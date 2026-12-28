@@ -1,0 +1,174 @@
+/// Tests for Clipboard dedicated search: from:App, today/yesterday local days, type filters,
+/// quoting/escaping literals, AND semantics, unknown sources and pinned-first ordering.
+namespace switchblade
+
+priv const CF_TEST_NOW: i64 = 1_700_030_000
+
+priv fn cf_add_clip(mut h: ClipboardHistory, text: str, at_s: i64, name: str, bundle: str) {
+    let _ = ClipboardHistory.record(mut h, text, at_s)
+    h.items[0].src_name = name.clone()
+    h.items[0].src_bundle = bundle.clone()
+}
+
+priv fn cf_search_history() -> ClipboardHistory {
+    let h = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    cf_add_clip(mut h, "from:Slack today literal", CF_TEST_NOW - 90_000, "Notes", "")
+    cf_add_clip(mut h, "https://example.com/alpha-report/foo", CF_TEST_NOW - 86_400, "Google Chrome", "com.google.Chrome")
+    cf_add_clip(mut h, "Slack alpha code payload", CF_TEST_NOW - 3_600, "Slack", "com.tinyspeck.slackmacgap")
+    cf_add_clip(mut h, "Slack alpha note", CF_TEST_NOW - 1_800, "Slack", "com.tinyspeck.slackmacgap")
+    cf_add_clip(mut h, "#AABBCC", CF_TEST_NOW - 600, "Google Chrome", "com.google.Chrome")
+    h
+}
+
+priv fn cf_row_texts(h: ClipboardHistory, rows: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for idx in rows { out.push(h.items[idx].text.clone()) }
+    out
+}
+
+test "clipboard search parses AND tokens, quotes, escapes, type aliases and date conflicts" {
+    let q = clip_parse_search_query("  FROM:Slack TODAY hello \"from:quoted\" \\today \\from:GitHub")
+    assert q.sources.len() == 1 && q.sources[0] == "slack"
+    assert q.date == ClipDateFilter.Today && !q.date_conflict
+    assert q.terms.len() == 4
+    assert q.terms[0] == "hello"
+    assert q.terms[1] == "from:quoted"
+    assert q.terms[2] == "today"
+    assert q.terms[3] == "from:github"
+    assert q.kinds.len() == 0 && !q.unknown_kind
+
+    let q2 = clip_parse_search_query("from:\"Google Chrome\" type:link type:color")
+    assert q2.sources.len() == 1 && q2.sources[0] == "google chrome"
+    assert q2.kinds.len() == 2 && q2.kinds[0] == ClipKind.Link && q2.kinds[1] == ClipKind.Color
+    assert !q2.unknown_kind && !q2.date_conflict
+
+    let q3 = clip_parse_search_query("type:bogus today \\yesterday")
+    assert q3.unknown_kind && q3.date == ClipDateFilter.Today
+    assert q3.terms.len() == 1 && q3.terms[0] == "yesterday"
+    let q4 = clip_parse_search_query("today yesterday")
+    assert q4.date_conflict
+}
+
+test "clipboard search filters by source, kind, local day and free text with pinned order" {
+    let h = cf_search_history()
+    let tz: i64 = 7200
+    let now = CF_TEST_NOW
+    assert ClipboardHistory.filter_by_at(h, "", ClipFilter.All, now, tz).len() == 5
+    let slack = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "FROM:SLACK", ClipFilter.All, now, tz))
+    assert slack.len() == 2 && slack[0] == "Slack alpha note" && slack[1] == "Slack alpha code payload"
+    let chrome = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "from:chrome", ClipFilter.All, now, tz))
+    assert chrome.len() == 2 && chrome[0] == "#AABBCC" && chrome[1] == "https://example.com/alpha-report/foo"
+    let quoted = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "from:\"Google Chrome\" type:color", ClipFilter.All, now, tz))
+    assert quoted.len() == 1 && quoted[0] == "#AABBCC"
+    let link_rows = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "type:LINK alpha", ClipFilter.All, now, tz))
+    assert link_rows.len() == 1 && link_rows[0] == "https://example.com/alpha-report/foo"
+    let txt = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "type:text Slack alpha", ClipFilter.All, now, tz))
+    assert txt.len() == 2 && txt[0] == "Slack alpha note" && txt[1] == "Slack alpha code payload"
+    let today = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "today", ClipFilter.All, now, tz))
+    assert today.len() == 3 && today[0] == "#AABBCC" && today[1] == "Slack alpha note" && today[2] == "Slack alpha code payload"
+    let yest = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "YESTERDAY", ClipFilter.All, now, tz))
+    assert yest.len() == 2 && yest[0] == "https://example.com/alpha-report/foo" && yest[1] == "from:Slack today literal"
+    assert ClipboardHistory.filter_by_at(h, "yesterday from:slack", ClipFilter.All, now, tz).len() == 0
+    let combined = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "today from:slack type:text alpha", ClipFilter.All, now, tz))
+    assert combined.len() == 2
+    assert ClipboardHistory.filter_by_at(h, "from:MissingApp", ClipFilter.All, now, tz).len() == 0
+    assert ClipboardHistory.filter_by_at(h, "type:video", ClipFilter.All, now, tz).len() == 0
+    assert ClipboardHistory.filter_by_at(h, "today yesterday", ClipFilter.All, now, tz).len() == 0
+    assert ClipboardHistory.filter_by_at(h, "type:link", ClipFilter.Links, now, tz).len() == 1
+    assert ClipboardHistory.filter_by_at(h, "type:text", ClipFilter.Links, now, tz).len() == 0
+
+    assert ClipboardHistory.toggle_pin(mut h, h.items[2].id)
+    let pinned = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "from:slack", ClipFilter.All, now, tz))
+    assert pinned.len() == 2 && pinned[0] == "Slack alpha code payload" && pinned[1] == "Slack alpha note"
+}
+
+test "clipboard search escaping and quoting stay literal and preserve the old filter API" {
+    let h = cf_search_history()
+    let tz: i64 = 7200
+    let now = CF_TEST_NOW
+    let lit = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "\\from:Slack literal", ClipFilter.All, now, tz))
+    assert lit.len() == 1 && lit[0] == "from:Slack today literal"
+    let quoted = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "\"from:Slack\"", ClipFilter.All, now, tz))
+    assert quoted.len() == 1 && quoted[0] == "from:Slack today literal"
+    let lit_day = cf_row_texts(h, ClipboardHistory.filter_by_at(h, "\\today", ClipFilter.All, now, tz))
+    assert lit_day.len() == 1 && lit_day[0] == "from:Slack today literal"
+
+    let q = clip_parse_search_query("\\\"hello\\\"")
+    assert q.terms.len() == 1 && q.terms[0] == "\"hello\""
+    let hq: ClipboardHistory = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut hq, true)
+    let _ = ClipboardHistory.record(mut hq, "He said \"hello\"", now)
+    assert ClipboardHistory.filter_by_at(hq, "\\\"hello\\\"", ClipFilter.All, now, tz).len() == 1
+
+    assert ClipboardHistory.filter_by(h, "ALPHA", ClipFilter.All).len() == 3
+    assert ClipboardHistory.filter_by(h, "from:slack", ClipFilter.All).len() == 2
+}
+
+test "clipboard today and yesterday use the passed offset local calendar day" {
+    let h: ClipboardHistory = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    let _ = ClipboardHistory.record(mut h, "late utc clip", 1_700_000_000)
+    let now: i64 = 1_700_030_000
+    assert ClipboardHistory.filter_by_at(h, "today", ClipFilter.All, now, 7200).len() == 1
+    assert ClipboardHistory.filter_by_at(h, "yesterday", ClipFilter.All, now, 7200).len() == 0
+    assert ClipboardHistory.filter_by_at(h, "today", ClipFilter.All, now, 0).len() == 0
+    assert ClipboardHistory.filter_by_at(h, "yesterday", ClipFilter.All, now, 0).len() == 1
+    assert ClipboardHistory.filter_by_at(h, "yesterday", ClipFilter.All, now, -28800).len() == 0
+    assert ClipboardHistory.filter_by_at(h, "today", ClipFilter.All, now, -28800).len() == 1
+}
+
+priv fn cf_has_footer_hint(vs: LauncherViewState, label: str) -> bool {
+    for h in vs.footer_hits {
+        if h.label == label { return true }
+    }
+    false
+}
+
+test "clipboard footer hides Stack hint when paste stack is non-empty and zero clips match" {
+    provide { TextMeasure.Proportional } {
+        let h = cf_search_history()
+        h.paste_stack.push(h.items[0].id)
+        let full = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+        let options = FrameOptions { mode: ViewMode.Clipboard, headless: true, reduced_motion: true }
+
+        let vs_hit = LauncherViewState.new()
+        render_clipboard_view(mut vs_hit, h, CatalogIndex.new(), [0], options, "", 0.0, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", CF_TEST_NOW, full)
+        assert cf_has_footer_hint(vs_hit, "Paste Next") && cf_has_footer_hint(vs_hit, "Deck")
+        assert cf_has_footer_hint(vs_hit, "Stack") && cf_has_footer_hint(vs_hit, "Actions")
+
+        let vs_empty = LauncherViewState.new()
+        render_clipboard_view(mut vs_empty, h, CatalogIndex.new(), [], options, "no-such-clip", 40.0, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", CF_TEST_NOW, full)
+        assert cf_has_footer_hint(vs_empty, "Paste Next") && cf_has_footer_hint(vs_empty, "Deck")
+        assert !cf_has_footer_hint(vs_empty, "Stack") && cf_has_footer_hint(vs_empty, "Actions")
+    }
+}
+
+test "clip_preview_hidden_lines counts wrapped continuation rows beyond max_lines" {
+    assert clip_preview_hidden_lines("", 10, 52) == 0
+    assert clip_preview_hidden_lines("ends\n", 1, 20) == 0
+    assert clip_preview_hidden_lines("abcdefghij", 2, 4) == 1
+    assert clip_preview_hidden_lines("abcdefghij", 3, 4) == 0
+    assert clip_preview_hidden_lines("a\nabcdefghij\nc", 2, 4) == 3
+    assert clip_preview_hidden_lines("hello world again", 1, 8) == 2
+    let long = std.text.repeat("x", 600)
+    assert clip_preview_hidden_lines(long, 10, 52) == 2
+    assert clip_preview_hidden_lines("a\n\nb", 2, 20) == 1
+}
+
+test "clipboard empty state explains unknown type and conflicting date filters" {
+    let bad_type = clip_query_empty_state("type:foo")
+    assert bad_type.headline == "Unknown type filter"
+    assert bad_type.message.contains("type:text") && bad_type.message.contains("type:link")
+    assert bad_type.message.contains("type:code") && bad_type.message.contains("type:color") && bad_type.message.contains("type:image")
+
+    let bad_date = clip_query_empty_state("today yesterday")
+    assert bad_date.headline == "Conflicting date filters"
+    assert bad_date.message.contains("today") && bad_date.message.contains("yesterday")
+
+    let both = clip_query_empty_state("type:foo today yesterday")
+    assert both.headline == "Invalid search filters"
+
+    let plain = clip_query_empty_state("zzqqxx")
+    assert plain.headline == "No matching clips"
+}

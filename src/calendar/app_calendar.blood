@@ -1,0 +1,398 @@
+/// Calendar feature controller: Join Next Meeting, Create Event staging/submission, the menu bar
+/// meeting line, and actionable one-minute meeting notifications. Pure domain logic lives in
+/// schedule.blood and calendar_create.blood; the host seam calls stay minimal.
+namespace switchblade
+
+/// Inline answers open the editor; only the staged Save action writes.
+priv fn build_calendar_create_root_actions() -> Vec<RowAction> {
+    [act_make(RowActionKind.Open, "Review Event", "calendar.badge.plus", "↵")]
+}
+
+/// Push the next link-bearing meeting's title/clock to the menu bar status item (or clear it) and
+/// re-sync the host buffer only when it changes or when the icon is toggled off.
+priv fn app_sync_menu_bar_meeting(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Notify } {
+    let next = if st.overrides.show_menu_bar_icon {
+        ScheduleState.menu_bar_meeting_line(st.live.schedule, now_s, st.rt.tz_offset_s)
+    } else {
+        ""
+    }
+    if next != st.live.menu_bar_meeting {
+        st.live.menu_bar_meeting = next.clone()
+        host_set_menu_bar_meeting(host, next)
+    }
+}
+
+/// Plan, deduplicate, and post actionable meeting notifications (Join banners fire one minute
+/// before a link-bearing meeting), remembering which keys were already queued this refresh window.
+priv fn app_sync_meeting_notices(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Notify } {
+    if !st.overrides.meeting_notifications_on(st.platform) {
+        // Turning reminders off cancels any plan the host already holds. Clearing the dedupe keys
+        // lets a later opt-in plan the next meeting again.
+        if st.live.schedule.last_notices_tsv.len() > 0 {
+            st.live.schedule.last_notices_tsv = ""
+            st.live.schedule.scheduled_notice_keys = []
+            let _ = host_notify_meetings_sync(host, "")
+        }
+        return ()
+    }
+    let notices = ScheduleState.plan_meeting_notices(st.live.schedule, now_s, st.rt.tz_offset_s)
+    for n in notices {
+        let seen = for k in st.live.schedule.scheduled_notice_keys { if k == n.key { break true } } else { false }
+        if !seen { st.live.schedule.scheduled_notice_keys.push(n.key.clone()) }
+    }
+    let tsv = encode_meeting_notices_tsv(notices)
+    if tsv != st.live.schedule.last_notices_tsv {
+        st.live.schedule.last_notices_tsv = tsv.clone()
+        if st.is_live() {
+            if notices.len() > 0 && !st.live.asked_notify {
+                st.live.asked_notify = true
+                host_notify_ask(host)
+            }
+            if !host_notify_meetings_sync(host, tsv) && notices.len() > 0 {
+                host_log(mut st.logs, "switchblade: couldn't schedule meeting reminders")
+                app_set_toast(mut st, "Couldn't schedule meeting reminders", (now_s * 1_000_000_000).to_u64())
+            }
+        }
+    }
+}
+
+/// Open the next link-bearing meeting (Meet/Zoom/Teams/FaceTime). In demo/headless runs a synthetic
+/// schedule is seeded so the command always has meetings to choose from.
+priv fn app_join_next_meeting(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_linux() {
+        app_set_toast(mut st, st.platform.unavailable(), now_ns)
+        return ()
+    }
+    if !st.is_live() && !(st.live.schedule.status is ScheduleStatus.Ready) {
+        st.live.schedule = app_demo_schedule(st, now_epoch_s())
+    }
+    if st.live.schedule.status is ScheduleStatus.Denied {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
+        return ()
+    }
+    if st.live.schedule.status is ScheduleStatus.Unavailable {
+        app_set_toast(mut st, sched_unavailable_toast(st.platform), now_ns)
+        return ()
+    }
+    if !(st.live.schedule.status is ScheduleStatus.Ready) {
+        st.live.pending_join_next = true
+        app_request_schedule(mut st, host, ScheduleRequestOptions { ask_perm: true, allow_launch: true })
+        app_set_toast(mut st, "Checking Calendar…", now_ns)
+        return ()
+    }
+    let now_s = now_epoch_s()
+    match ScheduleState.next_meeting(st.live.schedule, now_s) {
+        .Some(ev) => {
+            if ScheduleState.join_ambiguous(st.live.schedule, ev, now_s) {
+                if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+                if !st.is_live() { st.live.schedule.fetched_s = now_s }
+                app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
+                if st.is_live() { st.live.schedule.preserve_pos = true }
+                for i: u64 in 0..st.live.schedule.rows.len() {
+                    let row = st.live.schedule.rows[i]
+                    let event = st.live.schedule.events[row.event_idx]
+                    if !event.all_day && event.video_url == ev.video_url && event.start_s == ev.start_s && event.end_s == ev.end_s {
+                        st.selected = i
+                        st.scroll_y = sched_viewport(st.live.schedule).reveal(st.scroll_y, i)
+                        break ()
+                    }
+                }
+                return app_set_toast(mut st, "Meetings overlap · Choose one to join", now_ns)
+            }
+            if st.is_live() {
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+                open_url(ev.video_url)
+            } else {
+                app_set_toast(mut st, "${video_provider_join_label(ev.video_provider)} · ${ev.title}", now_ns)
+            }
+        }
+        .None => app_set_toast(mut st, "No upcoming meetings with a link", now_ns),
+    }
+}
+
+/// Keep navigation with the draft: switching modes or dropping the chip also drops its origin.
+pub struct SchedulePosition {
+    pub query: str
+    pub selected: u64
+    pub scroll_y: f32
+}
+
+/// Stage natural-language Create Event in Root's scope pill.
+priv fn app_stage_create_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_linux() {
+        app_set_toast(mut st, st.platform.unavailable(), now_ns)
+        return ()
+    }
+    if st.is_live() && st.platform.is_windows() && st.live.schedule.status is ScheduleStatus.Unavailable {
+        app_set_toast(mut st, sched_unavailable_toast(st.platform), now_ns)
+        return ()
+    }
+    let origin: Option<SchedulePosition> = if st.mode is ViewMode.Schedule {
+        LauncherViewState.snap_selection(mut vs)
+        view_trigger_mode_transition(mut vs, true)
+        .Some(SchedulePosition { query: st.query.clone(), selected: st.selected, scroll_y: st.scroll_y })
+    } else { .None }
+    st.mode = ViewMode.Root
+    st.scope = SearchScope.Root
+    let text = if origin is .None && cal_trigger_len(std.text.lower(std.text.trim(st.query))) > 0 {
+        cal_strip_trigger(st.query)
+    } else { "" }
+    st.input.active_arg = .Some(StagedRootArg.CreateEvent { origin, preview: CalendarPreview {} })
+    app_set_query_plain(mut st, text)
+    app_refresh_results(mut st, mut vs, host)
+}
+
+/// Rebuild against the current agenda: a refresh may have arrived while editing.
+priv fn app_return_to_schedule(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) -> bool needs { AppServices, std.sys.Clock } {
+    let pos = match st.input.active_arg {
+        .Some(StagedRootArg.CreateEvent { origin: .Some(saved), .. }) => saved.clone()
+        _ => return false
+    }
+    app_clear_staged_root_args(mut st)
+    st.mode = ViewMode.Schedule
+    app_set_query_plain(mut st, pos.query)
+    st.selected = pos.selected
+    app_rebuild_rows(mut st, host)
+    st.scroll_y = sched_viewport(st.live.schedule).clamp(pos.scroll_y)
+    LauncherViewState.snap_selection(mut vs)
+    view_trigger_mode_transition(mut vs, false)
+    true
+}
+
+pub struct CalendarField {
+    pub id: str
+    pub label: str
+    pub symbol: str
+    pub value: str
+    pub span: CalSpan = CalSpan {}
+}
+
+pub struct CalendarPreview {
+    pub source: str = ""
+    pub draft: Option<CalendarDraft> = .None
+    pub fields: Vec<CalendarField> = []
+    pub invalid_date: bool = false
+    pub invalid_time: bool = false
+}
+
+priv fn calendar_time_label(d: CalendarDraft) -> str {
+    if d.all_day { return "All day" }
+    let start = (d.hour * 60 + d.minute).to_i64()
+    let end = start + d.duration_min.to_i64()
+    let range = "${dt_hm24(start * 60)}–${dt_hm24((end % 1440) * 60)}"
+    if end >= 1440 { "$range (+1 day)" } else { range }
+}
+
+priv fn calendar_fields(d: CalendarDraft, spans: CalSpans, platform: Platform) -> Vec<CalendarField> {
+    let z = days_from_civil(d.year, d.month, d.day)
+    let date = "${weekday_long_name(z)}, ${month_long_name(d.month)} ${d.day}, ${d.year}"
+    let duration = if d.all_day { "1 day" } else { cal_fmt_dur(d.duration_min) }
+    let calendar = if platform.is_windows() { "Default Outlook calendar" } else { "Default calendar" }
+    [
+        CalendarField { id: "title", label: "Title", symbol: "calendar.badge.plus", value: d.title.clone(), span: spans.title },
+        CalendarField { id: "date", label: "Date", symbol: "calendar", value: date, span: spans.date },
+        CalendarField { id: "time", label: "Local time", symbol: "clock", value: calendar_time_label(d), span: spans.time },
+        CalendarField { id: "duration", label: "Duration", symbol: "hourglass", value: duration, span: spans.duration },
+        CalendarField { id: "repeat", label: "Repeat", symbol: "repeat", value: d.repeat_label(), span: spans.repeats },
+        CalendarField { id: "calendar", label: "Calendar", symbol: "calendar.circle", value: calendar },
+    ]
+}
+
+/// Resolve once per edit. A tick or a save across midnight must not silently
+/// change the civil date the user reviewed.
+priv fn app_rebuild_calendar_preview(mut st: LauncherState, now_s: i64) {
+    let saved = match st.input.active_arg {
+        .Some(StagedRootArg.CreateEvent { origin, preview }) => {
+            if preview.source == st.query && st.query.len() > 0 { return () }
+            origin.clone()
+        }
+        _ => return ()
+    }
+    let spans = CalSpans {}
+    let draft = cal_parse_input(st.query, now_s, st.rt.tz_offset_s, mut spans)
+    let fields: Vec<CalendarField> = []
+    st.rows = []
+    if draft is .Some(d) {
+        fields = calendar_fields(d, spans, st.platform)
+        st.rows = [calendar_draft_row(d, now_s, st.rt.tz_offset_s, true)]
+    }
+    let preview = CalendarPreview { source: st.query.clone(), draft, fields, invalid_date: spans.invalid_date, invalid_time: spans.invalid_time }
+    st.input.active_arg = .Some(StagedRootArg.CreateEvent { origin: saved, preview })
+}
+
+priv fn calendar_preview_actions(st: LauncherState) -> Vec<RowAction> {
+    if st.rows.len() == 0 || st.live.creating_event { return [] }
+    [
+        act_make(RowActionKind.Open, "Save Event", "calendar.badge.plus", "↵"),
+        act_make(RowActionKind.CopyResult, "Copy Event Details", "doc.on.doc", "${st.platform.mod_symbol()}C"),
+    ]
+}
+
+priv fn calendar_select(mut st: LauncherState, host: HostHandle, span: CalSpan) needs { Panel } {
+    st.input.query_anchor = span.start
+    st.input.query_cursor = span.end
+    st.input.query_sel_all = false
+    app_sync_query_metrics(mut st, host)
+    st.dirty = true
+}
+
+priv fn app_calendar_step_field(mut st: LauncherState, host: HostHandle, reverse: bool) needs { Panel } {
+    if st.input.active_arg is .Some(StagedRootArg.CreateEvent { preview, .. }) {
+        let spans = [f.span for f in preview.fields if f.span.end > f.span.start]
+        let n = spans.len()
+        if n == 0 { return () }
+        let (lo, hi) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+        let next = for i: u64 in 0..n {
+            if spans[i].start == lo && spans[i].end == hi {
+                break if reverse { (i + n - 1) % n } else { (i + 1) % n }
+            }
+        } else { if reverse { n - 1 } else { 0 } }
+        calendar_select(mut st, host, spans[next])
+    }
+}
+
+priv fn app_calendar_click(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, px: f32, py: f32) needs { Panel } {
+    let r = calendar_input_rect(vs)
+    if hit_test_rect(r, 0.0, px, py) {
+        let x = px - r.x + ti_scroll_x(st.input.query_w, st.input.query_caret_x, r.w)
+        let lo: u64 = 0
+        let hi = st.query.len()
+        while lo < hi {
+            let mid = utf8_floor(st.query, (lo + hi) / 2)
+            let after = ti_next_char(st.query, mid)
+            let a = host_measure_pt(host, st.query[0..mid].clone(), 296)
+            let b = host_measure_pt(host, st.query[0..after].clone(), 296)
+            if x < (a + b) * 0.5 { hi = mid } else { lo = after }
+        }
+        calendar_select(mut st, host, CalSpan { start: lo, end: lo })
+    } else if st.input.active_arg is .Some(StagedRootArg.CreateEvent { preview, .. }) {
+        for i: u64 in 0..preview.fields.len() {
+            let span = preview.fields[i].span
+            if span.end > span.start && hit_test_rect(calendar_field_rect(i), 0.0, px, py) {
+                calendar_select(mut st, host, span)
+                return ()
+            }
+        }
+    }
+}
+
+/// A demo/headless ScheduleEvent backfilled from a parsed draft so a created event shows up instantly.
+priv fn calendar_demo_event(d: CalendarDraft, tz_offset_s: i64) -> ScheduleEvent {
+    let day_z = days_from_civil(d.year, d.month, d.day)
+    let start_min = d.hour.to_i64() * 60 + d.minute.to_i64()
+    let start_s = day_z * DT_DAY_S + start_min * 60 - tz_offset_s
+    let end_s = if d.all_day { start_s + DT_DAY_S } else { start_s + d.duration_min.to_i64() * 60 }
+    ScheduleEvent {
+        start_s, end_s, all_day: d.all_day,
+        has_tz_offset: true, tz_offset_s, end_tz_offset_s: tz_offset_s,
+        cal_r: 96, cal_g: 165, cal_b: 250, has_cal_color: true, cal_name: "Calendar",
+        title: d.title.clone(), location: "", url: "", notes: "",
+        video_provider: VideoProvider.None, video_url: "",
+    }
+}
+
+/// The demo schedule plus every event Create Event added this session, in start order and with
+/// rows built, so reseeding the demo (entering Schedule, refreshing) never drops a created event.
+priv fn app_demo_schedule(st: LauncherState, now_s: i64) -> ScheduleState {
+    let sc = ScheduleState.demo(now_s, st.rt.tz_offset_s)
+    for ev in st.live.demo_created.clone() { ScheduleState.insert_event(mut sc, ev.clone()) }
+    ScheduleState.rebuild_rows(mut sc, "", now_s, st.rt.tz_offset_s)
+    sc
+}
+
+/// Keep Calendar reconciled while the panel stays hidden: once a loaded schedule is 15 minutes old
+/// the tick loop re-requests it without prompting. The result re-plans meeting notifications and
+/// the menu bar line, and keeps the list position if Schedule happens to be open.
+priv fn app_refresh_stale_schedule(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Calendar } {
+    if !st.is_live() || st.mode is ViewMode.Onboarding || st.live.schedule.extending
+        || !ScheduleState.wants_background_refresh(st.live.schedule, now_s) { return () }
+    if !calendar_in_use(st) { return () }
+    st.live.schedule.refresh_asked_s = now_s
+    st.live.schedule.preserve_pos = true
+    let days = if st.live.schedule.horizon_days > 0 { st.live.schedule.horizon_days } else { SCHED_INITIAL_DAYS }
+    host_schedule_request(host, days, ScheduleRequestOptions {})
+}
+
+/// Submit a staged or inline Create Event draft. In demo/headless mode it appends a synthetic event;
+/// live it queues the local calendar write and waits for the done menu event.
+priv fn app_submit_create_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.creating_event { return () }
+    if st.is_live() && st.platform.is_windows() && st.live.schedule.status is ScheduleStatus.Unavailable {
+        app_set_toast(mut st, sched_unavailable_toast(st.platform), now_ns)
+        return ()
+    }
+    let now_s = now_epoch_s()
+    let draft = match st.input.active_arg {
+        .Some(StagedRootArg.CreateEvent { preview, .. }) => {
+            if preview.source != st.query { return () }
+            preview.draft.clone()
+        }
+        _ => parse_calendar_root_query(st.query, now_s, st.rt.tz_offset_s)
+    } ?? return ()
+    st.live.creating_event_title = draft.title.clone()
+    if !st.is_live() {
+        st.live.demo_created.push(calendar_demo_event(draft, st.rt.tz_offset_s))
+        st.live.schedule = app_demo_schedule(st, now_s)
+        app_merge_contacts_birthdays(mut st, now_s)
+        app_on_schedule_create_done(mut st, mut vs, host, 0, now_ns)
+    } else {
+        st.live.creating_event = true
+        st.live.creating_event_source = st.query.clone()
+        if !host_schedule_create(host, draft) {
+            st.live.creating_event_source = ""
+            st.live.creating_event = false
+            app_set_toast(mut st, "Couldn't create event", now_ns)
+        } else {
+            app_set_toast(mut st, "Creating “${draft.title}”…", now_ns)
+        }
+    }
+}
+
+/// Handle the Create Event result menu event (code: 0 created, 1 denied, 2 no default
+/// calendar, 3 invalid date, 4 save error, 5 no local provider, other error).
+priv fn app_on_schedule_create_done(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, code: i32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    // An asynchronous reply must not erase a later edit or a new search.
+    let same = !st.live.creating_event || (root_has_staged_create_event(st) && st.query == st.live.creating_event_source)
+    st.live.creating_event = false
+    st.live.creating_event_source = ""
+    let title = st.live.creating_event_title.clone()
+    if code == 0 {
+        if same && app_return_to_schedule(mut st, mut vs, host) {
+            // The provider follows a successful save with a fresh agenda.
+            st.live.schedule.preserve_pos = st.is_live()
+        } else if same && st.mode is ViewMode.Root {
+            app_clear_staged_root_args(mut st)
+            app_set_query_plain(mut st, "")
+            app_refresh_results(mut st, mut vs, host)
+        }
+        app_set_toast(mut st, "Created “${title}”", now_ns)
+        host_haptic(host, HapticKind.Alignment)
+    } else if code == 1 {
+        app_set_toast(mut st, "Allow Calendar access in Settings to save the event", now_ns)
+    } else if code == 2 {
+        app_set_toast(mut st, "No writable default calendar", now_ns)
+    } else if code == 3 {
+        app_set_toast(mut st, "Check the event date and local time", now_ns)
+    } else if code == 5 {
+        app_set_toast(mut st, sched_unavailable_toast(st.platform), now_ns)
+    } else {
+        app_set_toast(mut st, "Couldn't save “${title}”", now_ns)
+    }
+}
+
+priv fn app_toggle_meeting_notifications(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let next = !st.overrides.meeting_notifications_on(st.platform)
+    st.overrides.meeting_notifications = next
+    st.overrides.meeting_notifications_set = true
+    if !next {
+        // Empty plan cancels every pending native meeting banner and lets a later opt-in re-arm.
+        let _ = host_notify_meetings_sync(host, "")
+        st.live.schedule.last_notices_tsv = ""
+        st.live.schedule.scheduled_notice_keys = []
+    }
+    app_commit_override_toggle(mut st, host, next, "Meeting reminders on", "Meeting reminders off", now_ns)
+    if next && st.live.schedule.status is ScheduleStatus.Ready {
+        app_sync_meeting_notices(mut st, host, now_epoch_s())
+    }
+}

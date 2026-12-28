@@ -1,0 +1,213 @@
+/// How a clip reads on screen: the collapsed one-line row preview, its relative copy time, and the
+/// wrapped lines of the split-pane preview.
+namespace switchblade
+
+priv const CLIP_PREVIEW_MAX_BYTES: u64 = 96
+
+priv const CLIP_ELLIPSIS_BYTES: u64 = 3
+priv const CLIP_JUST_NOW_S: i64 = 5
+priv const CLIP_MINUTE_S: i64 = 60
+priv const CLIP_HOUR_S: i64 = 3600
+priv const CLIP_DAY_S: i64 = 86400
+
+priv const CLIP_TAB_SPACES: str = "  "
+
+priv fn clip_skip_spaces(text: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i < text.len() && std.text.is_ascii_space(text.byte(i)) {
+            continue(i + 1)
+        } else {
+            break i
+        }
+    }
+}
+
+priv fn clip_skip_word_bounded(text: str, from: u64, limit: u64) -> u64 {
+    let stop: u64 = std.num.min(limit, text.len())
+    loop (i: u64 = from) {
+        if i < stop && !std.text.is_ascii_space(text.byte(i)) {
+            continue(i + 1)
+        } else {
+            break i
+        }
+    }
+}
+
+priv fn clip_utf8_ceil(s: str, min_bytes: u64, limit: u64) -> u64 {
+    loop (at: u64 = min_bytes) {
+        if at >= limit || std.text.is_char_boundary(s, at) {
+            break at
+        } else {
+            continue(at + 1)
+        }
+    }
+}
+
+/// Collapse ASCII whitespace runs into single spaces, stopping once `max_bytes` are gathered.
+priv fn clip_collapse_whitespace(text: str, max_bytes: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(max_bytes + 8)
+    let n: u64 = text.len()
+    loop (i: u64 = 0, need_space: bool = false) {
+        if buf.len() >= max_bytes {
+            break
+        }
+        let start: u64 = clip_skip_spaces(text, i)
+        if start >= n {
+            break
+        }
+        if need_space {
+            buf.push_byte(' ')
+        }
+        if buf.len() >= max_bytes {
+            break
+        }
+        let room: u64 = max_bytes - buf.len()
+        let bound: u64 = start + room + 4
+        let end: u64 = clip_skip_word_bounded(text, start, bound)
+        let take_end: u64 = if end - start > room {
+            clip_utf8_ceil(text, start + room, n)
+        } else {
+            end
+        }
+        buf.push_str(text[start..take_end])
+        continue(take_end, true)
+    }
+    bytes_into_str(buf)
+}
+
+/// Single-line whitespace-collapsed preview, truncated on a UTF-8 boundary to at most 96 bytes.
+priv fn clip_make_preview(text: str) -> str {
+    let collapsed: str = clip_collapse_whitespace(text, CLIP_PREVIEW_MAX_BYTES + 1)
+    if collapsed.len() <= CLIP_PREVIEW_MAX_BYTES {
+        collapsed
+    } else {
+        let cut: u64 = utf8_floor(collapsed, CLIP_PREVIEW_MAX_BYTES - CLIP_ELLIPSIS_BYTES)
+        let head: str = std.text.trim_end(collapsed[0..cut])
+        "${head}…"
+    }
+}
+
+priv fn clip_relative_time(copied_at_s: i64, now_s: i64) -> str {
+    let diff: i64 = if now_s > copied_at_s { now_s - copied_at_s } else { 0 }
+    if diff < CLIP_JUST_NOW_S {
+        "just now"
+    } else if diff < CLIP_MINUTE_S {
+        "${diff}s ago"
+    } else if diff < CLIP_HOUR_S {
+        let mins: i64 = diff / CLIP_MINUTE_S
+        "${mins}m ago"
+    } else if diff < CLIP_DAY_S {
+        let hours: i64 = diff / CLIP_HOUR_S
+        "${hours}h ago"
+    } else {
+        let days: i64 = diff / CLIP_DAY_S
+        "${days}d ago"
+    }
+}
+
+/// Drops carriage returns and expands tabs in O(N) into one Bytes buffer so UTF-8 is never split.
+priv fn clip_normalize_line(line: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(line.len())
+    let run: u64 = 0
+    for i: u64 in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if b == '\r' || b == '\t' {
+            if i > run { buf.push_str(line[run..i]) }
+            if b == '\t' { buf.push_str(CLIP_TAB_SPACES) }
+            run = i + 1
+        }
+    }
+    if line.len() > run { buf.push_str(line[run..line.len()]) }
+    bytes_into_str(buf)
+}
+
+/// Byte offset after `n` scalars from `from`, clamped to the end of `s`.
+priv fn clip_advance_chars(s: str, from: u64, n: u64) -> u64 {
+    loop (at: u64 = from, left: u64 = n) {
+        if at >= s.len() || left == 0 {
+            break at
+        } else {
+            continue(clip_utf8_ceil(s, at + 1, s.len()), left - 1)
+        }
+    }
+}
+
+/// Last space in `(first non-space after start, cut]`, so a wrap never splits a word or drops indentation.
+priv fn clip_last_space(s: str, start: u64, cut: u64) -> Option<u64> {
+    let floor: u64 = clip_skip_spaces(s, start)
+    loop (k: u64 = cut) {
+        if k <= floor {
+            break Option<u64>.None
+        } else if s.byte(k) == ' ' {
+            break Option<u64>.Some(k)
+        } else {
+            continue(k - 1)
+        }
+    }
+}
+
+priv fn clip_wrap_into(mut out: Vec<str>, line: str, max_lines: u64, cols: u64) {
+    if line.len() == 0 {
+        if out.len() < max_lines {
+            out.push("")
+        }
+    } else {
+        loop (start: u64 = 0) {
+            if start >= line.len() || out.len() >= max_lines {
+                break
+            }
+            let cut: u64 = clip_advance_chars(line, start, cols)
+            if cut >= line.len() {
+                out.push(line[start..line.len()].clone())
+                break
+            }
+            let space: Option<u64> = clip_last_space(line, start, cut)
+            if space is .Some(sp) {
+                out.push(std.text.trim_end(line[start..sp]))
+                continue(clip_skip_spaces(line, sp))
+            } else {
+                out.push(line[start..cut].clone())
+                continue(cut)
+            }
+        }
+    }
+}
+
+/// Number of preview rows a single newline-free `piece` wraps into at `max_cols`, matching `clip_wrap_into`.
+priv fn clip_wrapped_line_count(piece: str, max_cols: u64) -> u64 {
+    let cols: u64 = std.num.max(max_cols, 1)
+    let line: str = clip_normalize_line(piece)
+    if line.len() == 0 { return 1 }
+    let rows: u64 = 0
+    loop (start: u64 = 0) {
+        if start >= line.len() { break }
+        rows = rows + 1
+        let cut: u64 = clip_advance_chars(line, start, cols)
+        if cut >= line.len() { break }
+        if clip_last_space(line, start, cut) is .Some(sp) {
+            continue(clip_skip_spaces(line, sp))
+        } else {
+            continue(cut)
+        }
+    }
+    rows
+}
+
+/// Preview-pane lines for `text`: split on newlines, carriage returns dropped, tabs as two spaces, and long lines
+/// wrapped at a space when one fits, else hard-cut on a UTF-8 boundary, to at most `max_cols` scalars
+/// per line and `max_lines` lines. One trailing newline adds no blank line.
+priv fn clip_preview_lines(text: str, max_lines: u64, max_cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cols: u64 = std.num.max(max_cols, 1)
+    if text.len() > 0 && max_lines > 0 {
+        let body: str = if std.text.ends_with(text, "\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
+        let pieces: Vec<str> = std.text.split(body, "\n")
+        for piece in pieces {
+            if out.len() < max_lines {
+                let line: str = clip_normalize_line(piece)
+                clip_wrap_into(mut out, line, max_lines, cols)
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,233 @@
+/// Persistence round-trip tests for `SWITCHBLADE_CLIP_V2` in `clipboard_store.blood`.
+namespace switchblade
+
+test "encode_tsv writes a header and one escaped line per clip" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "a\tb\\c\nd\re", 5)
+    let raw: str = ClipboardHistory.encode_tsv(h)
+    assert raw == "SWITCHBLADE_CLIP_V2\n0\t5\t0\t0\t0\t\ta\\tb\\\\c\\nd\\re\n"
+
+    let empty: str = ClipboardHistory.encode_tsv(ClipboardHistory.new())
+    assert empty == "SWITCHBLADE_CLIP_V2\n"
+}
+
+test "encode_tsv and decode_tsv round-trip text, pins, kinds and images with recording off" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record(mut h, "line one\n\tindented\r\nend", 100)
+    assert ClipboardHistory.record(mut h, "tab\there\\back", 200)
+    assert ClipboardHistory.record(mut h, "https://example.com/日本", 300)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/tab\tname.png", 640, 480, 400)
+    assert ClipboardHistory.record(mut h, "fn go() {\n}", 500)
+    let pin_a: ClipId = h.items[1].id
+    let pin_b: ClipId = h.items[4].id
+    assert ClipboardHistory.toggle_pin(mut h, pin_a)
+    assert ClipboardHistory.toggle_pin(mut h, pin_b)
+    assert h.items.len() == 5
+
+    let raw: str = ClipboardHistory.encode_tsv(h)
+    assert std.text.starts_with(raw, "SWITCHBLADE_CLIP_V2\n")
+    assert std.text.split(raw, "\n").len() == 7
+
+    let back: ClipboardHistory = ClipboardHistory.decode_tsv(raw)
+    assert h.recording
+    assert !back.recording
+    assert back.items.len() == 5
+    assert back.next_id == 6
+    for i: u64 in 0..5 {
+        assert back.items[i].id.raw == i.to_u32() + 1
+        assert back.items[i].text == h.items[i].text
+        assert back.items[i].preview == h.items[i].preview
+        assert back.items[i].lower == h.items[i].lower
+        assert back.items[i].copied_at_s == h.items[i].copied_at_s
+        assert back.items[i].pinned == h.items[i].pinned
+        assert back.items[i].char_count == h.items[i].char_count
+        assert back.items[i].line_count == h.items[i].line_count
+        assert back.items[i].kind == h.items[i].kind
+        assert back.items[i].image_path == h.items[i].image_path
+        assert back.items[i].img_w == h.items[i].img_w
+        assert back.items[i].img_h == h.items[i].img_h
+    }
+    assert back.items[0].text == "fn go() {\n}"
+    assert back.items[1].text == "/tmp/switchblade-demo/tab\tname.png"
+    assert (back.items[1].kind == ClipKind.Image)
+    assert back.items[1].pinned
+    assert back.items[3].text == "tab\there\\back"
+    assert !back.items[3].pinned
+    assert back.items[4].text == "line one\n\tindented\r\nend"
+    assert back.items[4].pinned
+    assert ClipboardHistory.encode_tsv(back) == raw
+
+    assert !ClipboardHistory.record(mut back, "not while paused", 600)
+    ClipboardHistory.set_recording(mut back, true)
+    assert ClipboardHistory.record(mut back, "after opt-in", 600)
+    assert back.items[0].id == ClipId { raw: 6 }
+}
+
+test "decode_tsv skips header, blank, corrupt, oversized and duplicate rows without trapping" {
+    let raw: str = ""
+    raw.push("SWITCHBLADE_CLIP_V2\n")
+    raw.push("\n")
+    raw.push("garbage\n")
+    raw.push("1\tnot-a-time\t0\t0\t0\t\thello\n")
+    raw.push("2\t5\t0\t0\t0\t\tbad pin\n")
+    raw.push("0\t5\t9\t0\t0\t\tbad kind\n")
+    raw.push("0\t5\t4\t0\t0\t\tno image path\n")
+    raw.push("0\t5\t4\t0\t7\t/tmp/switchblade-demo/zero.png\t/tmp/switchblade-demo/zero.png\n")
+    raw.push("0\t5\t4\t99999999999\t5\t/tmp/switchblade-demo/huge.png\t/tmp/switchblade-demo/huge.png\n")
+    raw.push("0\t5\t0\t0\t0\t\t   \n")
+    raw.push("1\t7\t1\t0\t0\t\thttps://ok.example\n")
+    raw.push("0\t-3\t0\t0\t0\t\tsecond ok\r\n")
+    raw.push("0\t9\t0\t0\t0\t\tsecond ok\n")
+    raw.push("0\t1\t0\t5\t5\t\ttoo\tmany\n")
+    raw.push("0\t1\t0\t0\n")
+    raw.push("0\t11\t4\t3\t2\t/tmp/switchblade-demo/ok.png\t/tmp/switchblade-demo/ok.png")
+
+    let h: ClipboardHistory = ClipboardHistory.decode_tsv(raw)
+    assert !h.recording
+    assert h.items.len() == 3
+    assert h.next_id == 4
+    assert h.items[0].id == ClipId { raw: 1 }
+    assert h.items[0].text == "https://ok.example"
+    assert h.items[0].pinned
+    assert h.items[0].copied_at_s == 7
+    assert (h.items[0].kind == ClipKind.Link)
+    assert h.items[1].id == ClipId { raw: 2 }
+    assert h.items[1].text == "second ok"
+    assert h.items[1].copied_at_s == -3
+    assert !h.items[1].pinned
+    assert h.items[1].char_count == 9
+    assert h.items[1].line_count == 1
+    assert h.items[1].preview == "second ok"
+    assert h.items[2].id == ClipId { raw: 3 }
+    assert (h.items[2].kind == ClipKind.Image)
+    assert h.items[2].img_w == 3
+    assert h.items[2].img_h == 2
+    assert h.items[2].preview == "Image (3×2)"
+
+    let none: ClipboardHistory = ClipboardHistory.decode_tsv("")
+    assert none.items.len() == 0
+    assert none.next_id == 1
+    assert !none.recording
+}
+
+test "decode_tsv reads at most CLIP_DECODE_MAX_ROWS then trims to default TwoThousand cap" {
+    let max_items = ClipMaxItems.TwoThousand.cap()
+    let raw: str = "SWITCHBLADE_CLIP_V2\n"
+    let too_big: str = clip_test_repeat_ascii(CLIP_MAX_BYTES + 1)
+    raw.push("0\t1\t0\t0\t0\t\t$too_big\n")
+    let exact_max: str = clip_test_repeat_ascii(CLIP_MAX_BYTES)
+    raw.push("0\t2\t0\t0\t0\t\t$exact_max\n")
+    for i: u64 in 0..(CLIP_DECODE_MAX_ROWS + 10) {
+        raw.push("0\t$i\t0\t0\t0\t\tclip-$i\n")
+    }
+    let h: ClipboardHistory = ClipboardHistory.decode_tsv(raw)
+    assert h.items.len() == max_items
+    assert h.items[0].text.len() == CLIP_MAX_BYTES
+    assert h.items[1].text == "clip-0"
+    assert h.items[max_items - 1].text == "clip-1998"
+    assert h.next_id.to_u64() == CLIP_DECODE_MAX_ROWS + 1
+}
+
+
+test "image OCR TSV round-trip preserves done and empty OCR while legacy rows stay pending" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/text.png", 800, 600, 10)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/blank.png", 400, 300, 20)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/pending.png", 320, 240, 30)
+    assert ClipboardHistory.set_image_ocr(mut h, "/tmp/switchblade-demo/text.png", "Line 1\tTab\nDeadbolt\\ok")
+    assert ClipboardHistory.set_image_ocr(mut h, "/tmp/switchblade-demo/blank.png", "")
+
+    let raw: str = ClipboardHistory.encode_tsv(h)
+    let back: ClipboardHistory = ClipboardHistory.decode_tsv(raw)
+    assert back.items.len() == 3
+    assert !back.items[0].ocr_done && back.items[0].ocr_text.len() == 0
+    assert back.items[1].ocr_done && back.items[1].ocr_text.len() == 0
+    assert back.items[2].ocr_done && back.items[2].ocr_text == "Line 1\tTab\nDeadbolt\\ok"
+    assert ClipboardHistory.filter_by(back, "deadbolt", ClipFilter.Images).len() == 1
+    let pending: Vec<str> = ClipboardHistory.pending_ocr_paths(back)
+    assert pending.len() == 1 && pending[0] == "/tmp/switchblade-demo/pending.png"
+    assert ClipboardHistory.encode_tsv(back) == raw
+
+    let legacy: str = "SWITCHBLADE_CLIP_V2\n0\t50\t4\t100\t80\t/tmp/switchblade-demo/old.png\t/tmp/switchblade-demo/old.png\n"
+    let leg_h: ClipboardHistory = ClipboardHistory.decode_tsv(legacy)
+    assert leg_h.items.len() == 1
+    assert !leg_h.items[0].ocr_done && leg_h.items[0].ocr_text.len() == 0
+    let leg_pending: Vec<str> = ClipboardHistory.pending_ocr_paths(leg_h)
+    assert leg_pending.len() == 1 && leg_pending[0] == "/tmp/switchblade-demo/old.png"
+}
+
+
+test "encode_tsv writes exact OCR1: marker for empty completed image OCR" {
+    let h: ClipboardHistory = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/blank.png", 800, 600, 10)
+    assert ClipboardHistory.set_image_ocr(mut h, "/tmp/switchblade-demo/blank.png", "")
+    assert ClipboardHistory.encode_tsv(h) == "SWITCHBLADE_CLIP_V2\n0\t10\t4\t800\t600\t/tmp/switchblade-demo/blank.png\tOCR1:\n"
+}
+
+test "encode_tsv and decode_tsv preserve image_bytes and re-stat legacy V2 image rows on load" {
+    let h: ClipboardHistory = clip_test_history()
+    assert ClipboardHistory.record_image(mut h, "/fixture/sized.png", 1200, 800, 77)
+    h.items[0].image_bytes = 3_145_728
+    h.items[0].src_bundle = "com.apple.Preview"
+    h.items[0].src_name = "Preview"
+    let raw: str = ClipboardHistory.encode_tsv(h)
+    let back: ClipboardHistory = ClipboardHistory.decode_tsv(raw)
+    assert back.items.len() == 1
+    assert back.items[0].image_bytes == 3_145_728
+    assert back.items[0].src_bundle == "com.apple.Preview"
+    assert back.items[0].src_name == "Preview"
+
+    let bad: ClipboardHistory = ClipboardHistory.decode_tsv("SWITCHBLADE_CLIP_V2\n0\t77\t4\t100\t80\t/fixture/bad.png\t\t\t\tnot-bytes\n")
+    assert bad.items.len() == 0
+
+    provide { std.sys.Host } {
+        let dir: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "sb_clip_legacy_stat")? }
+        let p: str = "$dir/legacy.png"
+        let bytes: Vec<u8> = std.bytes.of_str(std.text.repeat("y", 2048))
+        std.sys.Fs.write(p, bytes)?
+        let legacy: str = "SWITCHBLADE_CLIP_V2\n0\t55\t4\t32\t32\t$p\t$p\n"
+        let loaded: ClipboardHistory = ClipboardHistory.decode_tsv(legacy)
+        assert ClipboardHistory.refresh_image_bytes(mut loaded) == 1
+        std.sys.Fs.remove_tree(dir)?
+        assert loaded.items.len() == 1
+        assert loaded.items[0].image_bytes == 2048
+    }
+}
+
+test "decode_tsv accepts future trailing columns and blocks cache sweep when rows are skipped" {
+    let clean: ClipboardHistory = ClipboardHistory.decode_tsv(
+        "SWITCHBLADE_CLIP_V2\n0\t88\t4\t640\t480\t/fixture/future.png\tOCR1:hi\tcom.app\tApp\t4096\tfuture_col\textra\n"
+    )
+    assert clean.items.len() == 1
+    assert clean.items[0].image_bytes == 4096
+    assert clean.items[0].ocr_text == "hi"
+    assert clean.skipped_rows == 0
+    assert clip_sweep_allowed(clean)
+
+    let future_empty_bytes: ClipboardHistory = ClipboardHistory.decode_tsv(
+        "SWITCHBLADE_CLIP_V2\n0\t89\t0\t0\t0\t\thello\tcom.app\tApp\t\tfuture_col\n"
+    )
+    assert future_empty_bytes.items.len() == 1
+    assert future_empty_bytes.items[0].text == "hello"
+    assert clip_sweep_allowed(future_empty_bytes)
+
+    let partial: ClipboardHistory = ClipboardHistory.decode_tsv(
+        "SWITCHBLADE_CLIP_V3\n0\t90\t4\t10\t10\t/fixture/ok.png\t\n"
+    )
+    assert partial.items.len() == 1
+    assert partial.skipped_rows == 1
+    assert !clip_sweep_allowed(partial)
+
+    let corrupt: ClipboardHistory = ClipboardHistory.decode_tsv(
+        "SWITCHBLADE_CLIP_V2\n0\t77\t4\t100\t80\t/fixture/bad.png\t\t\t\tnot-bytes\n"
+    )
+    assert corrupt.items.len() == 0
+    assert corrupt.skipped_rows == 1
+    assert !clip_sweep_allowed(corrupt)
+
+    let bad_img: ClipboardHistory = ClipboardHistory.decode_tsv(
+        "SWITCHBLADE_CLIP_V2\n0\t78\t4\t0\t80\t/fixture/zero.png\t\n0\t79\t4\t10\t10\t\t\n0\t80\t0\t0\t0\t\t   \n"
+    )
+    assert bad_img.items.len() == 0 && bad_img.skipped_rows == 3 && !clip_sweep_allowed(bad_img)
+}
