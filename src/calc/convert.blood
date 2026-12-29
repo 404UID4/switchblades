@@ -83,15 +83,6 @@ priv fn conv_match(name: str) -> Option<ConvUnit> {
         "oz" | "ounce" => Option<ConvUnit>.Some(conv_scale(ConvKind.Mass, 28.349523125, "oz"))
         "tonne" | "tonnes" => Option<ConvUnit>.Some(conv_scale(ConvKind.Mass, 1_000_000.0, "t"))
         "st" | "stone" => Option<ConvUnit>.Some(conv_scale(ConvKind.Mass, 6_350.29318, "st"))
-        "b" | "byte" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1.0, "B"))
-        "kb" | "kilobyte" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_000.0, "KB"))
-        "mb" | "megabyte" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_000_000.0, "MB"))
-        "gb" | "gigabyte" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_000_000_000.0, "GB"))
-        "tb" | "terabyte" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_000_000_000_000.0, "TB"))
-        "kib" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_024.0, "KiB"))
-        "mib" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_048_576.0, "MiB"))
-        "gib" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_073_741_824.0, "GiB"))
-        "tib" => Option<ConvUnit>.Some(conv_scale(ConvKind.Data, 1_099_511_627_776.0, "TiB"))
         "ms" | "millisecond" => Option<ConvUnit>.Some(conv_scale(ConvKind.Time, 0.001, "ms"))
         "s" | "sec" | "second" => Option<ConvUnit>.Some(conv_scale(ConvKind.Time, 1.0, "s"))
         "min" | "minute" => Option<ConvUnit>.Some(conv_scale(ConvKind.Time, 60.0, "min"))
@@ -120,7 +111,7 @@ priv fn conv_match(name: str) -> Option<ConvUnit> {
         "rem" => Option<ConvUnit>.Some(conv_scale(ConvKind.Css, 16.0, "rem"))
         "em" => Option<ConvUnit>.Some(conv_scale(ConvKind.Css, 16.0, "em"))
         "csspt" => Option<ConvUnit>.Some(conv_scale(ConvKind.Css, 4.0 / 3.0, "pt"))
-        _ => Option<ConvUnit>.None
+        _ => conv_match_data(name)
     }
 }
 
@@ -271,11 +262,6 @@ priv const CONV_PFX_VOLUME: [(str, str); 14] = [
     ("pints", "pt"), ("quarts", "qt"), ("tablespoons", "tbsp"), ("tbsp", "tbsp"),
     ("teaspoons", "tsp"), ("tsp", "tsp"), ("floz", "floz"),
 ]
-priv const CONV_PFX_DATA: [(str, str); 13] = [
-    ("terabytes", "tb"), ("tb", "tb"), ("gigabytes", "gb"), ("gb", "gb"),
-    ("megabytes", "mb"), ("mb", "mb"), ("kilobytes", "kb"), ("kb", "kb"),
-    ("bytes", "b"), ("gib", "gib"), ("mib", "mib"), ("kib", "kib"), ("tib", "tib"),
-]
 priv const CONV_PFX_TIME: [(str, str); 13] = [
     ("milliseconds", "ms"), ("ms", "ms"), ("seconds", "s"), ("sec", "s"),
     ("minutes", "min"), ("hours", "hr"), ("hr", "hr"), ("days", "d"),
@@ -286,12 +272,12 @@ priv const CONV_PFX_SPEED: [(str, str); 6] = [
     ("mps", "mps"), ("knots", "kt"), ("kt", "kt"),
 ]
 priv const CONV_PFX_CSS: [(str, str); 4] = [("pixels", "px"), ("px", "px"), ("rem", "rem"), ("em", "em")]
-priv const CONV_PFX_MONEY: [(str, str); 23] = [
+priv const CONV_PFX_MONEY: [(str, str); 25] = [
     ("usd", "usd"), ("dollars", "usd"), ("eur", "eur"), ("euros", "eur"),
     ("gbp", "gbp"), ("sterling", "gbp"), ("jpy", "jpy"), ("yen", "jpy"),
     ("cad", "cad"), ("aud", "aud"), ("chf", "chf"), ("cny", "cny"), ("rmb", "rmb"),
     ("krw", "krw"), ("inr", "inr"), ("mxn", "mxn"), ("sek", "sek"), ("sgd", "sgd"), ("hkd", "hkd"),
-    ("idr", "idr"), ("rupiah", "idr"), ("huf", "huf"), ("forints", "huf"),
+    ("idr", "idr"), ("rupiah", "idr"), ("huf", "huf"), ("forints", "huf"), ("brl", "brl"), ("reais", "brl"),
 ]
 priv const CONV_PFX_CRYPTO: [(str, str); 18] = [
     ("bitcoin", "btc"), ("btc", "btc"), ("ethereum", "eth"), ("eth", "eth"),
@@ -433,36 +419,10 @@ priv fn conv_counterpart(u: ConvUnit, value: f64, rates: RateTable, default_curr
         "km/h" => conv_match("mph")
         "mph" => conv_match("kmh")
         "kt" => conv_match("kmh")
-        "B" => conv_byte_target(value)
-        "KB" => conv_match("kib")
-        "KiB" => conv_match("kb")
-        "MB" => conv_match("mib")
-        "MiB" => conv_match("mb")
-        "GB" => conv_match("gib")
-        "GiB" => conv_match("gb")
-        "TB" => conv_match("tib")
-        "TiB" => conv_match("tb")
         "rem" | "em" => conv_match("px")
         "px" => conv_match("rem")
-        _ => Option<ConvUnit>.None
+        _ => conv_data_counterpart(u.label, value)
     }
-}
-
-/// Currency symbol prefix ($, €, £, ¥) at the start of `lower`, returning (currency_code, after_prefix).
-priv fn conv_currency_prefix(lower: str) -> Option<(str, u64)> {
-    if lower.len() >= 2 && lower.byte(0) == '$' {
-        return Option<(str, u64)>.Some(("usd", 1))
-    }
-    if lower.len() >= 4 && lower.byte(0) == 226 && lower.byte(1) == 130 && lower.byte(2) == 172 {
-        return Option<(str, u64)>.Some(("eur", 3))
-    }
-    if lower.len() >= 3 && lower.byte(0) == 194 && lower.byte(1) == 163 {
-        return Option<(str, u64)>.Some(("gbp", 2))
-    }
-    if lower.len() >= 3 && lower.byte(0) == 194 && lower.byte(1) == 165 {
-        return Option<(str, u64)>.Some(("jpy", 2))
-    }
-    Option<(str, u64)>.None
 }
 
 /// Parse compound imperial height like "5ft 10in" or "5'10\"".
@@ -511,23 +471,28 @@ priv fn conv_feet_inches_end(lower: str, p3: u64, by_mark: bool) -> bool {
 }
 
 priv fn conv_parse_query(raw: str, lower: str, rates: RateTable, default_currency: str) -> Option<ConvQuery> {
-    if conv_currency_prefix(lower) is .Some((code, start_at)) {
-        let num = conv_parse_number(lower, skip_spaces(lower, start_at)) ?? return Option<ConvQuery>.None
+    if conv_currency_symbol_at(lower, 0) is .Some((code, start_at)) {
+        let num = conv_parse_money_number(lower, skip_spaces(lower, start_at), false) ?? return Option<ConvQuery>.None
         let from_unit = conv_match_with(code, rates) ?? return Option<ConvQuery>.None
-        return conv_tail_query(lower, num, from_unit, skip_spaces(lower, num.end), rates, default_currency, false)
+        return conv_tail_query(raw, lower, num, from_unit, skip_spaces(lower, num.end), rates, default_currency, false)
+    }
+    if conv_parse_shorthand_money(raw, lower, rates) is .Some((num, from_unit, after, need_explicit)) {
+        return conv_tail_query(raw, lower, num, from_unit, after, rates, default_currency, need_explicit)
     }
     let num = conv_parse_number(lower, 0) ?? return Option<ConvQuery>.None
-    let src = conv_parse_token(lower, skip_spaces(lower, num.end)) ?? return Option<ConvQuery>.None
-    let from_unit = conv_lookup_with(src.text, rates) ?? return Option<ConvQuery>.None
-    let raw_src = if conv_parse_token(raw, skip_spaces(raw, num.end)) is .Some(t) { t.text } else { "" }
+    let src_at = skip_spaces(lower, num.end)
+    let src = conv_parse_unit_token(lower, src_at) ?? return Option<ConvQuery>.None
+    let raw_src = conv_raw_token_text(raw, lower, src_at)
+    let src_name = conv_case_bit_unit(raw_src) ?? src.text
+    let from_unit = conv_lookup_with(src_name, rates) ?? return Option<ConvQuery>.None
     let need_explicit = conv_fx_source_needs_explicit_target(from_unit, raw_src)
-    conv_tail_query(lower, num, from_unit, skip_spaces(lower, src.end), rates, default_currency, need_explicit)
+    conv_tail_query(raw, lower, num, from_unit, skip_spaces(lower, src.end), rates, default_currency, need_explicit)
 }
 
 /// The rest of the query after `<number> <unit>`: a bare or half-typed tail takes the natural
 /// counterpart (unless `need_explicit` guards an ambiguous lowercase currency code), and a
 /// separator with a target word resolves that word against `from_unit`.
-priv fn conv_tail_query(lower: str, num: ConvNumber, from_unit: ConvUnit, after: u64, rates: RateTable, default_currency: str, need_explicit: bool) -> Option<ConvQuery> {
+priv fn conv_tail_query(raw: str, lower: str, num: ConvNumber, from_unit: ConvUnit, after: u64, rates: RateTable, default_currency: str, need_explicit: bool) -> Option<ConvQuery> {
     let tail: str = lower[after..lower.len()].clone()
     if after == lower.len() || conv_is_partial_sep(tail) {
         if need_explicit { return .None }
@@ -541,11 +506,16 @@ priv fn conv_tail_query(lower: str, num: ConvNumber, from_unit: ConvUnit, after:
         let to_unit = conv_counterpart(from_unit, num.value, rates, default_currency) ?? return Option<ConvQuery>.None
         return conv_query(num.value, from_unit, to_unit, true)
     }
-    let dst = conv_parse_token(lower, after_sep_sp) ?? return Option<ConvQuery>.None
+    let dst = conv_parse_unit_token(lower, after_sep_sp) ?? return Option<ConvQuery>.None
     if skip_spaces(lower, dst.end) != lower.len() {
         return Option<ConvQuery>.None
     }
-    let to_unit = conv_resolve_target(from_unit, dst.text, rates, !need_explicit) ?? return Option<ConvQuery>.None
+    let dst_name = if from_unit.kind is ConvKind.Data {
+        conv_case_bit_unit(conv_raw_token_text(raw, lower, after_sep_sp)) ?? dst.text
+    } else {
+        dst.text
+    }
+    let to_unit = conv_resolve_target(from_unit, dst_name, rates, !need_explicit) ?? return Option<ConvQuery>.None
     conv_query(num.value, from_unit, to_unit, false)
 }
 
@@ -582,6 +552,7 @@ priv fn conv_money_symbol(code: str) -> str {
         "GBP" => "£"
         "JPY" => "¥"
         "IDR" => "Rp"
+        "BRL" => "R$"
         _ => ""
     }
 }
@@ -610,10 +581,12 @@ priv fn conv_money_precise(v: f64) -> str {
     if sub == "0" { fmt_sci(v, 3) } else { sub }
 }
 
-/// The byte a query can start with: a digit, a sign, a decimal point, `$`, or the UTF-8 lead
-/// byte of `°`, `£`, `¥` (194) or `€` (226).
-priv fn conv_number_start(b: u8) -> bool {
-    std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == '$' || b == 194 || b == 226
+/// Whether `query` at `lead` can start a conversion: a digit, sign, decimal point, or currency symbol.
+@budget(max_heap_allocs: 0)
+priv fn conv_number_start(query: str, lead: u64) -> bool {
+    let b = query.byte(lead)
+    std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.'
+        || conv_currency_symbol_at(query, lead) is .Some
 }
 
 /// A crypto coin count: 4 trimmed decimals at or above 100, 6 at or above 1, 8 below 1, falling
@@ -677,7 +650,7 @@ priv fn conv_temp(value: f64, from: str, to: str) -> f64 {
 /// money and crypto answers carry a "Rate · date" note.
 priv fn eval_convert_with(query: str, rates: RateTable, default_currency: str) -> Option<ConvertAnswer> {
     let lead = skip_spaces(query, 0)
-    if lead >= query.len() || !conv_number_start(query.byte(lead)) { return .None }
+    if lead >= query.len() || !conv_number_start(query, lead) { return .None }
     let text: str = std.text.trim(query)
     let lower: str = std.text.lower(text)
     if conv_parse_feet_inches(lower) is .Some(fi) {
@@ -747,7 +720,7 @@ priv fn conv_missing_crypto_index(unit: ConvUnit, rates: RateTable) -> Option<u6
 /// paired with the missing coin's ticker code for its `crypto:<code>` row key.
 priv fn eval_convert_crypto_status(query: str, rates: RateTable, loading: bool, default_currency: str) -> Option<(ConvertAnswer, str)> {
     let lead = skip_spaces(query, 0)
-    if lead >= query.len() || !conv_number_start(query.byte(lead)) { return .None }
+    if lead >= query.len() || !conv_number_start(query, lead) { return .None }
     let text: str = std.text.trim(query)
     let lower: str = std.text.lower(text)
     let probe = RateTable { fiat_usd_per: rates.fiat_usd_per, extra_fiat: rates.extra_fiat.clone(), crypto_usd_per: [1.0; 14] }
