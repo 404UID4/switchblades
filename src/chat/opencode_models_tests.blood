@@ -450,7 +450,7 @@ priv layer ShellFailTest: Shell {
     fn open_url(url: str) -> bool { let _ = url; false }
     fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
     fn open_in_editor(path: str) { let _ = path }
-    fn open_in_terminal(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
     fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; false }
     fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; false }
     fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
@@ -468,7 +468,7 @@ priv layer ShellTermOnlyTest: Shell {
     fn open_url(url: str) -> bool { let _ = url; false }
     fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
     fn open_in_editor(path: str) { let _ = path }
-    fn open_in_terminal(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
     fn run_process(prog: str, proc_args: Vec<str>) -> bool {
         // Scheme-handler check has 2 args ("-c", script); terminal fallback passes ("-c", script, "_", sid).
         prog == "/bin/sh" && proc_args.len() == 4 && proc_args[2] == "_" && proc_args[3] == "ses_term_1"
