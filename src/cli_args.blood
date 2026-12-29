@@ -5,7 +5,7 @@ pub struct CliOptions {
     pub start_hidden: bool = false
     pub resident: bool = false
     pub cli_hotkey: SummonHotkey = SummonHotkey.Auto
-    pub custom_root: str = ""
+    pub custom_roots: Vec<str> = []
     pub glass_preset: u64 = 0
     pub headless: bool = false
     pub headless_daemon: bool = false
@@ -74,6 +74,8 @@ pub struct CliOptions {
     pub onboarding_step: u64 = 0
     /// `--help` / `-h`: print `CLI_USAGE` and exit before touching the panel or hotkey.
     pub show_help: bool = false
+    /// Positional `switchblade://...` deep link (forwarded to a running daemon, or handled at boot).
+    pub startup_url: str = ""
     /// `--version` / `-V`: print version and build channel and exit 0.
     pub show_version: bool = false
     /// The first flag `main` can't run with; it prints why and exits 2 without opening the panel.
@@ -86,31 +88,32 @@ priv fn parse_mode_arg(v: str) -> ViewMode {
 
 /// What `--help` prints. Every flag here is one `parse_cli` accepts; the shell reads the
 /// `--headless-*`, `--png-main`, `--sheet`, `--perf` and `--resident` flags from argv as well.
-pub const CLI_USAGE: str = "usage: switchblade [flag...]
+pub const CLI_USAGE: str = "usage: switchblade [flag...] [switchblade://...]
 
+  --show, --toggle             show or toggle the running panel, or start visible
   --hidden, --background       start hidden; the hotkey summons the panel
   --hotkey opt+space|cmd+space prefer this summon hotkey (Windows: alt+space or ctrl+space, default alt+space)
-  --root DIR                   index files under DIR
+  --root DIR                   index files under DIR (repeat for multiple folders)
   --glass PRESET               start on a glass preset, airiest to densest: mist, dusk, obsidian,
                                carbon, solid, or a saved custom1..custom6
   --mode MODE                  open on a view: clipboard, emoji, gif, camera, monitor, processes, weather, speedtest,
                                schedule, chat, widgets, audio, bluetooth, storage, snippets, settings, studio3d, onboarding,
                                translate
   --onboarding                 open the first-run walkthrough
-  --onboarding-step N          open the walkthrough on page N (1-4)
+  --onboarding-step N          open the walkthrough on page N (1-4; 1-3 on Windows/Linux)
   --knobs                      open the glass tuning panel
   --dev                        isolated local dev mode (disables auto-updater; pairs with SWITCHBLADE_HOME)
-  --pin-dev                    keep panel open on window blur (toggle live with ⌘⇧P or ctl pin)
+  --pin-dev                    keep panel open on window blur (toggle live with Cmd/Ctrl+Shift+P or ctl pin)
   --resident                   keep windowed process and control socket alive when hidden (until quit)
   --dev-session PATH           persist & restore UI/window state across dev restarts
-  --shader-dir DIR             watch & live-reload libs/ui Metal shaders off-thread (0 ms hitch)
-  --synthetic-catalog          use strictly synthetic system apps (never scan /Applications)
-  --socket PATH                bind or target this Unix control socket (or SWITCHBLADE_CONTROL_SOCK)
+  --shader-dir DIR             watch & live-reload libs/ui shaders off-thread (macOS Metal, 0 ms hitch)
+  --synthetic-catalog          use strictly synthetic system apps (never scan installed apps)
+  --socket PATH                bind or target this control socket (or SWITCHBLADE_CONTROL_SOCK)
   --allow-private              allow live clipboard inspection/screenshots over the control socket
 
 agent control & headless daemon (zero windows, zero CUA):
-  --headless-daemon            persistent offscreen Metal/Vulkan daemon controlled over --socket
-  switchblade ctl <op> ...     status, inspect, screenshot, mode, search, run, toast, logs, quit
+  --headless-daemon            persistent offscreen Metal/D3D12/Vulkan daemon controlled over --socket
+  switchblade ctl <op> ...     status, inspect, screenshot, mode, search, run, open, commands, toast, logs, quit
   switchblade ai-model         get, set or reset the default AI command model (ai-model --help)
   switchblade ext <op> ...     new, install, remove, validate, list, icons, logs (ext --help)
   switchblade mcp              stdio JSON-RPC 2.0 MCP server (--socket PATH optional)
@@ -142,12 +145,12 @@ proofs (synthetic data only):
                                speedtest-start, speedtest-running, speedtest-partial, speedtest-ookla or speedtest-failed;
                                over GIF, gif-empty, gif-long, gif-converting or gif-failed;
                                over Root with a crypto query, quote-mixed (BTC), quote-loading or quote-unavailable
-  --settings-tab SECTION       open Settings on a tab: appearance, general, hotkeys, clipboard,
+  --settings-tab SECTION       open Settings on a tab: general, search, appearance, hotkeys, clipboard,
                                extensions, opencode, permissions, updates, labs
   --settings-page NAME         open a Settings sub-view: ignored-apps, ignored-apps-empty,
                                ignored-patterns, opencode-password, ai-model, ai-model-set, hyperkey,
                                hyperkey-shift, hyperkey-ax, hyperkey-input, hyperkey-waiting, aliases, aliases-empty,
-                               aliases-edit, fallbacks, hotkey (the Cmd-K hotkey recorder over
+                               aliases-edit, fallbacks, currency, hotkey (the Cmd-K hotkey recorder over
                                Settings), personal-ai (sample prompt and bindings), extensions-off or extensions-pack-off (Extensions
                                scrolled to a switched-off command or pack), or hotkeys,
                                hotkeys-empty, hotkeys-conflict, hotkeys-actions,
@@ -155,7 +158,7 @@ proofs (synthetic data only):
                                hotkeys-change (the Hotkeys tab on a hotkey row, with none, with
                                clashing chords, its Cmd-K actions, or its hotkey recorder)
   --headless-strip             select the first Root widget
-  --headless-cmd-held          render with ⌘ held (reveals Root ⌘1–⌘9 hints)
+  --headless-cmd-held          render with Cmd/Ctrl held (reveals Root 1–9 hints)
   --widgets SLUG,...           show exactly these Root widgets (e.g. weather,price:BTC)
   --fallbacks KEY,...          use these fallback commands in order: ai (Ask AI) or a quicklink
                                keyword such as g, gh, wiki; none turns them all off
@@ -174,7 +177,7 @@ proofs (synthetic data only):
 diagnostics (print and exit):
   --explain QUERY              how QUERY ranks
   --motion-trace [NAME|all]    motion audits: popover_open, popover_close, mode_switch, scroll_down,
-                               pin_reorder, storage_scan
+                               pin_reorder, pin_drag, storage_scan
   --bench, --bench-summon      benchmarks
   --bench-json                 deterministic benchmark metrics as JSON
   --bench-screens              per-screen interaction benchmark across all 29 views (--bench-screens-json)
@@ -187,12 +190,14 @@ diagnostics (print and exit):
 pub enum CliProblem {
     UnknownFlag { flag: str },
     MissingValue { flag: str },
+    InvalidUrl { message: str },
 }
 
 pub fn cli_problem_text(p: CliProblem) -> str {
     match p {
         CliProblem.UnknownFlag { flag } => "switchblade: unknown flag $flag (try --help)",
         CliProblem.MissingValue { flag } => "switchblade: $flag needs a value (try --help)",
+        CliProblem.InvalidUrl { message } => "switchblade: $message",
     }
 }
 
@@ -220,6 +225,7 @@ pub fn parse_cli(args: Vec<str>) -> CliOptions {
         else if a == "--version" || a == "-V" { opts.show_version = true }
         else if cli_takes_value(a) && !has_next { opts.problem = Option<CliProblem>.Some(CliProblem.MissingValue { flag: a.clone() }) }
         else if a == "--hidden" || a == "--background" { opts.start_hidden = true }
+        else if a == "--show" || a == "--toggle" { opts.start_hidden = false }
         else if a == "--resident" { opts.resident = true }
         else if a == "--bench" { opts.bench = true }
         else if a == "--bench-summon" { opts.bench_summon = true }
@@ -363,11 +369,19 @@ pub fn parse_cli(args: Vec<str>) -> CliOptions {
             else if hk == "cmd+space" || (std.os.windows() && hk == "ctrl+space") { opts.cli_hotkey = SummonHotkey.CmdSpace }
             i = i + 1
         } else if a == "--root" {
-            opts.custom_root = args[i + 1].clone()
+            let r = args[i + 1].clone()
+            if r.len() > 0 { opts.custom_roots.push(r) }
             i = i + 1
         }
         else if cli_takes_value(a) { i = i + 1 }
         else if a.starts_with("--") { opts.problem = Option<CliProblem>.Some(CliProblem.UnknownFlag { flag: a.clone() }) }
+        else if deep_link_has_scheme(a) {
+            if opts.startup_url.len() > 0 {
+                opts.problem = Option<CliProblem>.Some(CliProblem.InvalidUrl { message: "expected at most one URL" })
+            } else {
+                opts.startup_url = a.clone()
+            }
+        }
         i = i + 1
     }
     opts

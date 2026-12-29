@@ -69,6 +69,7 @@ test "builtin catalog spans all nine categories with unique glyphs and clean low
         let want_id: EmojiId = EmojiId { raw: i.to_u32() }
         assert e.id == want_id
         assert e.glyph.len() > 0
+        assert !e.glyph.contains("@")
         assert e.name.len() > 0
         assert e.name_lower == std.text.lower(e.name)
         assert e.keywords.len() > 0
@@ -527,7 +528,7 @@ test "the Emoji header is just the search field: no count, no AI pill, and a pla
             assert cnt >= 5
             let vs_hits = LauncherViewState.new()
             provide { TextMeasure.Fixed } {
-                render_emoji_view(mut vs_hits, st.catalog.emojis, st.catalog.emoji_hits, st.query, 40.0, false, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", EmojiDraftState {}, full)
+                render_emoji_view(mut vs_hits, st.catalog.emojis, st.catalog.emoji_hits, 0, st.query, 40.0, false, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", EmojiDraftState {}, full)
             }
             let hits_txt = bytes_into_str(vs_hits.text)
             assert std.text.contains(hits_txt, "Paste") && std.text.contains(hits_txt, "Actions")
@@ -539,7 +540,7 @@ test "the Emoji header is just the search field: no count, no AI pill, and a pla
             assert st.catalog.emoji_hits.len() == 0 && !st.catalog.emoji_sem_inited
             let vs_empty = LauncherViewState.new()
             provide { TextMeasure.Fixed } {
-                render_emoji_view(mut vs_empty, st.catalog.emojis, st.catalog.emoji_hits, st.query, 40.0, false, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", EmojiDraftState {}, full)
+                render_emoji_view(mut vs_empty, st.catalog.emojis, st.catalog.emoji_hits, 0, st.query, 40.0, false, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", EmojiDraftState {}, full)
             }
             let empty_txt = bytes_into_str(vs_empty.text)
             assert std.text.contains(empty_txt, "No matching emoji") && std.text.contains(empty_txt, "Try another keyword or clear your filter")
@@ -552,4 +553,26 @@ test "emoji_compact strips separators without splitting multibyte UTF-8" {
     assert emoji_compact("thumbs_up - 1") == "thumbsup1"
     assert emoji_compact("café-au_lait") == "caféaulait"
     assert emoji_compact("🔥-party_time") == "🔥partytime"
+}
+
+test "signed :-1: and :-1 shortcodes find Thumbs Down without breaking :1: or :thumbs_down:" {
+    let cat = builtin_emojis()
+    let usage = UsageStore.new()
+    assert is_emoji_shortcode_query(":-1:")
+    assert is_emoji_shortcode_query(":-1")
+
+    for q in [":-1:", ":-1", "-1"] {
+        let hits = search_emojis(cat, q, usage, 0, 12)
+        assert hits.len() >= 1
+        assert cat[hits[0].emoji_idx].glyph == "👎"
+    }
+
+    let one = search_emojis(cat, ":1:", usage, 0, 12)
+    assert one.len() >= 1 && cat[one[0].emoji_idx].glyph == "💯"
+
+    let td = search_emojis(cat, ":thumbs_down:", usage, 0, 12)
+    assert td.len() >= 1 && cat[td[0].emoji_idx].glyph == "👎"
+
+    let td_hyph = search_emojis(cat, ":thumbs-down:", usage, 0, 12)
+    assert td_hyph.len() >= 1 && cat[td_hyph[0].emoji_idx].glyph == "👎"
 }

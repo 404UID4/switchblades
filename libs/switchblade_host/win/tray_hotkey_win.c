@@ -12,12 +12,16 @@
 // Threading: nothing here blocks the UI thread on slow work. The tray window lives on its
 // own message thread (CreateThread) and all shared state is guarded by an SRWLOCK.
 //
-// libs: user32.lib shell32.lib gdi32.lib ole32.lib uuid.lib windowscodecs.lib
+// libs: user32.lib shell32.lib gdi32.lib ole32.lib uuid.lib windowscodecs.lib advapi32.lib
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define COBJMACROS
 #include <windows.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <objbase.h>
 #include <wincodec.h>
@@ -38,6 +42,8 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 #define SB_EV_MENU            9u
 #define SB_EV_QUIT            10u
 #define SB_EV_HOTKEY          11u
+// Matches UI_QUIT_APP in libs/ui/win/compat/ui_host_abi.h (passed in HostEvent.mods).
+#define SB_QUIT_APP           1u
 #define SB_HOTKEY_TOGGLE      1
 #define SB_MENU_STATUS_OPEN   105
 #define SB_MENU_STATUS_SETTINGS 106
@@ -45,11 +51,12 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 
 #define SB_WEAK __attribute__((weak))
 
-#define SB_TRAY_CLASS   L"SwitchbladeHiddenTray"
-#define SBWM_TRAY        (WM_APP + 1u)
-#define SBWM_TRAY_REFRESH (WM_APP + 2u)
-#define SBWM_TRAY_NOTIFY  (WM_APP + 3u)
-#define SB_TRAY_UID      1u
+#define SB_TRAY_CLASS     L"SwitchbladeHiddenTray"
+#define SBWM_TRAY          (WM_APP + 1u)
+#define SBWM_TRAY_REFRESH  (WM_APP + 2u)
+#define SBWM_TRAY_NOTIFY   (WM_APP + 3u)
+#define SBWM_TRAY_SHUTDOWN (WM_APP + 4u)
+#define SB_TRAY_UID        1u
 #define SB_TIP_MAX       127u
 #define SB_PATH_MAX      1024u
 
@@ -68,30 +75,96 @@ static SRWLOCK g_tray_init = SRWLOCK_INIT;
 static SRWLOCK g_tray_mu = SRWLOCK_INIT;
 
 static HANDLE  g_tray_thread;
+static DWORD   g_tray_thread_id;
 static HANDLE  g_tray_ready;
+static bool    g_tray_atexit;
 static HWND    g_tray_hwnd;
 static UINT    g_tray_taskbar_msg;
 static bool    g_tray_added;
+static bool    g_tray_hidden;
 static bool    g_tray_v4;
 static uint64_t g_tray_host;
 static bool    g_tray_visible;
 static wchar_t g_tray_tip[SB_TIP_MAX + 1u] = L"Switchblade";
 static wchar_t g_tray_meeting[SB_TIP_MAX + 1u];
 static HICON   g_default_icon;
+static UINT    g_default_icon_dpi;
+static bool    g_default_icon_owned;
 static HICON   g_app_big;
 static HICON   g_app_small;
 
-static void tray_post(uint64_t kind, int64_t a, int64_t b) {
+void switchblade_win_tray_shutdown(void);
+
+static UINT tray_dpi(HWND hwnd) {
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    UINT dpi = taskbar ? GetDpiForWindow(taskbar) : 0u;
+    if (dpi == 0u && hwnd) dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0u) dpi = GetDpiForSystem();
+    return dpi != 0u ? dpi : 96u;
+}
+
+static void tray_remove_icon(HWND hwnd) {
+    if (!g_tray_added) return;
+    NOTIFYICONDATAW del;
+    memset(&del, 0, sizeof(del));
+    del.cbSize = sizeof(del);
+    del.hWnd = hwnd;
+    del.uID = SB_TRAY_UID;
+    (void)Shell_NotifyIconW(NIM_DELETE, &del);
+    g_tray_added = false;
+    g_tray_hidden = false;
+    g_tray_v4 = false;
+}
+
+static void tray_post(uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     uint64_t host;
     AcquireSRWLockShared(&g_tray_mu);
     host = g_tray_host;
     ReleaseSRWLockShared(&g_tray_mu);
-    if (host != 0u) (void)blood_ui_post_event(host, kind, 0u, a, b);
+    if (host != 0u) (void)blood_ui_post_event(host, kind, mods, a, b);
 }
 
-static void tray_context_menu(HWND hwnd) {
-    POINT pt;
-    if (!GetCursorPos(&pt)) { pt.x = 0; pt.y = 0; }
+typedef int (WINAPI *SbSetPreferredAppModeFn)(int);
+typedef void (WINAPI *SbFlushMenuThemesFn)(void);
+
+static bool tray_system_is_dark(void) {
+    static const wchar_t key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    DWORD val = 1u;
+    DWORD cb = (DWORD)sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"SystemUsesLightTheme", RRF_RT_REG_DWORD, NULL, &val, &cb) == ERROR_SUCCESS) {
+        return val == 0u;
+    }
+    cb = (DWORD)sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &val, &cb) == ERROR_SUCCESS) {
+        return val == 0u;
+    }
+    return false;
+}
+
+// Sync Win32 popup menu theming with the Windows taskbar theme (uxtheme ordinals 135/136:
+// SetPreferredAppMode 0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight; FlushMenuThemes).
+// Runs on the tray thread only; safe no-op when uxtheme.dll or either ordinal is unavailable.
+static void tray_apply_menu_theme(void) {
+    static bool resolved = false;
+    static SbSetPreferredAppModeFn set_mode = NULL;
+    static SbFlushMenuThemesFn flush_menus = NULL;
+    if (!resolved) {
+        resolved = true;
+        HMODULE ux = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (ux) {
+            set_mode = (SbSetPreferredAppModeFn)(uintptr_t)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+            flush_menus = (SbFlushMenuThemesFn)(uintptr_t)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+        }
+    }
+    if (set_mode) (void)set_mode(tray_system_is_dark() ? 2 : 3);
+    if (flush_menus) flush_menus();
+}
+
+static void tray_context_menu(HWND hwnd, POINT anchor, bool has_anchor) {
+    POINT pt = anchor;
+    bool valid = has_anchor && (pt.x != 0 || pt.y != 0) && (pt.x != -1 || pt.y != -1);
+    if (!valid && !GetCursorPos(&pt)) { pt.x = 0; pt.y = 0; }
+    tray_apply_menu_theme();
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     (void)AppendMenuW(menu, MF_STRING, 1u, L"Open Switchblade");
@@ -104,17 +177,67 @@ static void tray_context_menu(HWND hwnd) {
     (void)DestroyMenu(menu);
     (void)PostMessageW(hwnd, WM_NULL, 0u, 0u);
     switch (cmd) {
-    case 1: tray_post((uint64_t)SB_EV_MENU, SB_MENU_STATUS_OPEN, 0); break;
-    case 2: tray_post((uint64_t)SB_EV_MENU, SB_MENU_STATUS_SETTINGS, 0); break;
-    case 3: tray_post((uint64_t)SB_EV_MENU, SB_MENU_TOGGLE_MENUBAR, 0); break;
-    case 4: tray_post((uint64_t)SB_EV_QUIT, 0, 0); break;
+    case 1: tray_post((uint64_t)SB_EV_MENU, 0u, SB_MENU_STATUS_OPEN, 0); break;
+    case 2: tray_post((uint64_t)SB_EV_MENU, 0u, SB_MENU_STATUS_SETTINGS, 0); break;
+    case 3: tray_post((uint64_t)SB_EV_MENU, 0u, SB_MENU_TOGGLE_MENUBAR, 0); break;
+    case 4: tray_post((uint64_t)SB_EV_QUIT, (uint64_t)SB_QUIT_APP, 0, 0); break;
     default: break;
     }
 }
 
+static void tray_ensure_default_icon(HWND hwnd) {
+    UINT dpi = tray_dpi(hwnd);
+    if (g_default_icon && g_default_icon_dpi == dpi) return;
+    int cx = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+    int cy = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+    if (cx <= 0) cx = 16;
+    if (cy <= 0) cy = 16;
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    HICON loaded = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    bool owned = loaded != NULL;
+    if (!loaded) {
+        loaded = (HICON)LoadImageW(NULL, IDI_APPLICATION, IMAGE_ICON, cx, cy,
+                                   LR_DEFAULTCOLOR | LR_SHARED);
+        owned = false;
+    }
+    if (loaded) {
+        if (g_default_icon && g_default_icon_owned) (void)DestroyIcon(g_default_icon);
+        g_default_icon = loaded;
+        g_default_icon_owned = owned;
+        g_default_icon_dpi = dpi;
+    }
+}
+
 // Only the tray thread updates balloon contents and the matching click target.
+// When Show Tray Icon is off, register a temporary NIS_HIDDEN icon so Windows still
+// delivers the notification without showing an icon in the notification area.
 static void tray_balloon(HWND hwnd, const wchar_t *title, const wchar_t *body, const wchar_t *url, bool sound) {
-    if (!hwnd || !g_tray_added || !title || !title[0]) return;
+    if (!hwnd || !title || !title[0]) return;
+    if (!g_tray_added) {
+        tray_ensure_default_icon(hwnd);
+        NOTIFYICONDATAW add;
+        ZeroMemory(&add, sizeof(add));
+        add.cbSize = (DWORD)sizeof(add);
+        add.hWnd = hwnd;
+        add.uID = SB_TRAY_UID;
+        add.uFlags = NIF_MESSAGE | NIF_STATE | NIF_TIP;
+        if (g_default_icon) add.uFlags |= NIF_ICON;
+        add.uCallbackMessage = SBWM_TRAY;
+        add.hIcon = g_default_icon;
+        add.dwState = NIS_HIDDEN;
+        add.dwStateMask = NIS_HIDDEN;
+        lstrcpynW(add.szTip, L"Switchblade", ARRAYSIZE(add.szTip));
+        if (!Shell_NotifyIconW(NIM_ADD, &add)) return;
+        g_tray_added = true;
+        g_tray_hidden = true;
+        NOTIFYICONDATAW ver;
+        ZeroMemory(&ver, sizeof(ver));
+        ver.cbSize = (DWORD)sizeof(ver);
+        ver.hWnd = hwnd;
+        ver.uID = SB_TRAY_UID;
+        ver.uVersion = NOTIFYICON_VERSION_4;
+        g_tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &ver) != FALSE;
+    }
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = (DWORD)sizeof(nid);
@@ -122,11 +245,21 @@ static void tray_balloon(HWND hwnd, const wchar_t *title, const wchar_t *body, c
     nid.uID = SB_TRAY_UID;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO | (sound ? 0u : NIIF_NOSOUND);
-    lstrcpynW(nid.szInfoTitle, title, (int)(sizeof(nid.szInfoTitle) / sizeof(wchar_t)));
-    if (body) lstrcpynW(nid.szInfo, body, (int)(sizeof(nid.szInfo) / sizeof(wchar_t)));
+    // Shell_NotifyIconW treats an empty szInfo as removing any active balloon.
+    if (body && body[0]) {
+        lstrcpynW(nid.szInfoTitle, title, ARRAYSIZE(nid.szInfoTitle));
+        lstrcpynW(nid.szInfo, body, ARRAYSIZE(nid.szInfo));
+    } else {
+        lstrcpynW(nid.szInfoTitle, L"Switchblade", ARRAYSIZE(nid.szInfoTitle));
+        lstrcpynW(nid.szInfo, title, ARRAYSIZE(nid.szInfo));
+    }
     g_meeting_link[0] = 0;
-    if (Shell_NotifyIconW(NIM_MODIFY, &nid) && url && wcslen(url) < ARRAYSIZE(g_meeting_link))
-        wcscpy_s(g_meeting_link, ARRAYSIZE(g_meeting_link), url);
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        if (url && wcslen(url) < ARRAYSIZE(g_meeting_link))
+            wcscpy_s(g_meeting_link, ARRAYSIZE(g_meeting_link), url);
+    } else if (g_tray_hidden) {
+        tray_remove_icon(hwnd);
+    }
 }
 
 // Runs on the tray thread only.
@@ -134,17 +267,22 @@ static void tray_apply(void) {
     wchar_t base[SB_TIP_MAX + 1u];
     wchar_t meeting[SB_TIP_MAX + 1u];
     wchar_t tip[SB_TIP_MAX + 1u];
-    HICON icon;
+    HICON icon_copy = NULL;
     bool want;
     HWND hwnd;
     AcquireSRWLockShared(&g_tray_mu);
     hwnd = g_tray_hwnd;
     want = g_tray_visible;
-    icon = g_app_small ? g_app_small : g_app_big;
+    // Copy under the lock so switchblade_mac_set_app_icon can destroy replaced HICONs safely.
+    HICON app_icon = g_app_small ? g_app_small : g_app_big;
+    if (app_icon) icon_copy = CopyIcon(app_icon);
     memcpy(base, g_tray_tip, sizeof(base));
     memcpy(meeting, g_tray_meeting, sizeof(meeting));
     ReleaseSRWLockShared(&g_tray_mu);
-    if (!hwnd) return;
+    if (!hwnd) {
+        if (icon_copy) (void)DestroyIcon(icon_copy);
+        return;
+    }
     if (meeting[0] == L'\0') {
         memcpy(tip, base, sizeof(tip));
     } else if (base[0] == L'\0' || wcscmp(base, L"Switchblade") == 0) {
@@ -154,22 +292,21 @@ static void tray_apply(void) {
     }
     tip[SB_TIP_MAX] = L'\0';
 
-    if (!g_default_icon) {
-        HINSTANCE inst = GetModuleHandleW(NULL);
-        g_default_icon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-        if (!g_default_icon) g_default_icon = LoadIconW(NULL, IDI_APPLICATION);
-    }
-    if (!icon) icon = g_default_icon;
+    tray_ensure_default_icon(hwnd);
+    HICON icon = icon_copy ? icon_copy : g_default_icon;
 
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
     nid.uID = SB_TRAY_UID;
-    nid.uFlags = NIF_MESSAGE | NIF_TIP;
+    // NOTIFYICON_VERSION_4 suppresses the standard szTip tooltip unless NIF_SHOWTIP is set.
+    nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP | NIF_STATE;
     if (icon) nid.uFlags |= NIF_ICON;
     nid.uCallbackMessage = SBWM_TRAY;
     nid.hIcon = icon;
+    nid.dwState = 0u;
+    nid.dwStateMask = NIS_HIDDEN;
     memcpy(nid.szTip, tip, sizeof(nid.szTip));
     nid.szTip[SB_TIP_MAX] = L'\0';
 
@@ -177,6 +314,7 @@ static void tray_apply(void) {
         if (!g_tray_added) {
             if (Shell_NotifyIconW(NIM_ADD, &nid)) {
                 g_tray_added = true;
+                g_tray_hidden = false;
                 NOTIFYICONDATAW ver;
                 memset(&ver, 0, sizeof(ver));
                 ver.cbSize = sizeof(ver);
@@ -185,17 +323,22 @@ static void tray_apply(void) {
                 ver.uVersion = NOTIFYICON_VERSION_4;
                 g_tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &ver) != FALSE;
             }
-        } else {
-            (void)Shell_NotifyIconW(NIM_MODIFY, &nid);
+        } else if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+            g_tray_hidden = false;
         }
-    } else if (g_tray_added) {
+    } else if (g_tray_added && !g_tray_hidden) {
         NOTIFYICONDATAW del;
         memset(&del, 0, sizeof(del));
         del.cbSize = sizeof(del);
         del.hWnd = hwnd;
         del.uID = SB_TRAY_UID;
-        if (Shell_NotifyIconW(NIM_DELETE, &del)) g_tray_added = false;
+        if (Shell_NotifyIconW(NIM_DELETE, &del)) {
+            g_tray_added = false;
+            g_tray_hidden = false;
+            g_tray_v4 = false;
+        }
     }
+    if (icon_copy) (void)DestroyIcon(icon_copy);
 }
 
 static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -203,39 +346,65 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case SBWM_TRAY_REFRESH:
         tray_apply();
         return 0;
+    case SBWM_TRAY_SHUTDOWN:
+        (void)DestroyWindow(hwnd);
+        return 0;
     case SBWM_TRAY_NOTIFY: {
         AcquireSRWLockExclusive(&g_tray_mu);
         TrayNotifyText t = g_pending_balloon;
         SecureZeroMemory(&g_pending_balloon, sizeof(g_pending_balloon));
-        bool visible = g_tray_visible;
         ReleaseSRWLockExclusive(&g_tray_mu);
-        if (visible) tray_balloon(hwnd, t.title, t.body, t.url, t.sound);
+        tray_balloon(hwnd, t.title, t.body, t.url, t.sound);
         return 0;
     }
     case SBWM_TRAY: {
         UINT ev = g_tray_v4 ? LOWORD(lp) : (UINT)lp;
-        if (ev == NIN_BALLOONUSERCLICK && g_meeting_link[0]) {
-            ShellExecuteW(NULL, L"open", g_meeting_link, NULL, NULL, SW_SHOWNORMAL);
+        if (ev == NIN_BALLOONUSERCLICK || ev == NIN_BALLOONTIMEOUT || ev == NIN_BALLOONHIDE) {
+            if (ev == NIN_BALLOONUSERCLICK && g_meeting_link[0]) {
+                ShellExecuteW(NULL, L"open", g_meeting_link, NULL, NULL, SW_SHOWNORMAL);
+            }
             g_meeting_link[0] = 0;
-        } else if (ev == NIN_BALLOONTIMEOUT || ev == NIN_BALLOONHIDE) {
-            g_meeting_link[0] = 0;
-        } else if (ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == WM_LBUTTONDBLCLK) {
-            tray_post((uint64_t)SB_EV_HOTKEY, SB_HOTKEY_TOGGLE, 0);
-        } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
-            tray_context_menu(hwnd);
+            if (g_tray_hidden) {
+                AcquireSRWLockShared(&g_tray_mu);
+                bool keep = g_tray_visible;
+                ReleaseSRWLockShared(&g_tray_mu);
+                if (!keep) tray_remove_icon(hwnd);
+            }
+        } else if (g_tray_v4) {
+            // Under NOTIFYICON_VERSION_4, WM_LBUTTONUP fires alongside NIN_SELECT and
+            // WM_RBUTTONUP fires alongside WM_CONTEXTMENU; handle only the v4 events.
+            if (ev == NIN_SELECT || ev == NIN_KEYSELECT) {
+                tray_post((uint64_t)SB_EV_HOTKEY, 0u, SB_HOTKEY_TOGGLE, 0);
+            } else if (ev == WM_CONTEXTMENU) {
+                POINT pt = { GET_X_LPARAM(wp), GET_Y_LPARAM(wp) };
+                tray_context_menu(hwnd, pt, true);
+            }
+        } else if (ev == WM_LBUTTONUP) {
+            tray_post((uint64_t)SB_EV_HOTKEY, 0u, SB_HOTKEY_TOGGLE, 0);
+        } else if (ev == WM_RBUTTONUP) {
+            POINT pt = { 0, 0 };
+            tray_context_menu(hwnd, pt, false);
         }
         return 0;
     }
-    case WM_DESTROY:
-        if (g_tray_added) {
-            NOTIFYICONDATAW del;
-            memset(&del, 0, sizeof(del));
-            del.cbSize = sizeof(del);
-            del.hWnd = hwnd;
-            del.uID = SB_TRAY_UID;
-            (void)Shell_NotifyIconW(NIM_DELETE, &del);
-            g_tray_added = false;
+    case WM_DPICHANGED:
+        tray_apply();
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (lp && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) {
+            tray_apply();
+            return 0;
         }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_ENDSESSION:
+        if (wp) tray_remove_icon(hwnd);
+        return 0;
+    case WM_DESTROY:
+        tray_remove_icon(hwnd);
+        if (g_default_icon && g_default_icon_owned) (void)DestroyIcon(g_default_icon);
+        g_default_icon = NULL;
+        g_default_icon_owned = false;
+        g_default_icon_dpi = 0u;
         AcquireSRWLockExclusive(&g_tray_mu);
         g_tray_hwnd = NULL;
         ReleaseSRWLockExclusive(&g_tray_mu);
@@ -245,6 +414,8 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (g_tray_taskbar_msg != 0u && msg == g_tray_taskbar_msg) {
             // Explorer restarted: the shell dropped every tray icon, so add ours again.
             g_tray_added = false;
+            g_tray_hidden = false;
+            g_tray_v4 = false;
             tray_apply();
             return 0;
         }
@@ -253,7 +424,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 static DWORD WINAPI tray_thread_proc(LPVOID param) {
-    (void)param;
+    HANDLE ready = (HANDLE)param;
     HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -261,8 +432,8 @@ static DWORD WINAPI tray_thread_proc(LPVOID param) {
     wc.lpfnWndProc = tray_wndproc;
     wc.hInstance = inst;
     wc.lpszClassName = SB_TRAY_CLASS;
-    if (!RegisterClassExW(&wc)) {
-        (void)SetEvent(g_tray_ready);
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        if (ready) (void)SetEvent(ready);
         return 0;
     }
     // A hidden top-level window (never shown) receives tray callbacks and the TaskbarCreated
@@ -270,39 +441,44 @@ static DWORD WINAPI tray_thread_proc(LPVOID param) {
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, SB_TRAY_CLASS, L"Switchblade", WS_POPUP,
                                 0, 0, 0, 0, NULL, NULL, inst, NULL);
     if (!hwnd) {
-        (void)SetEvent(g_tray_ready);
+        if (ready) (void)SetEvent(ready);
         return 0;
     }
     g_tray_taskbar_msg = RegisterWindowMessageW(L"TaskbarCreated");
     AcquireSRWLockExclusive(&g_tray_mu);
     g_tray_hwnd = hwnd;
     ReleaseSRWLockExclusive(&g_tray_mu);
-    (void)SetEvent(g_tray_ready);
+    if (ready) (void)SetEvent(ready);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0u, 0u) > 0) {
         (void)TranslateMessage(&msg);
         (void)DispatchMessageW(&msg);
     }
+    (void)UnregisterClassW(SB_TRAY_CLASS, inst);
     return 0;
 }
 
 static bool tray_ensure(void) {
-    HANDLE ready;
     AcquireSRWLockExclusive(&g_tray_init);
     if (!g_tray_thread) {
         g_tray_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (g_tray_ready) {
-            g_tray_thread = CreateThread(NULL, 0u, tray_thread_proc, NULL, 0u, NULL);
+            g_tray_thread = CreateThread(NULL, 0u, tray_thread_proc, g_tray_ready, 0u, &g_tray_thread_id);
             if (!g_tray_thread) {
                 (void)CloseHandle(g_tray_ready);
                 g_tray_ready = NULL;
+                g_tray_thread_id = 0u;
+            } else {
+                if (!g_tray_atexit) {
+                    g_tray_atexit = true;
+                    (void)atexit(switchblade_win_tray_shutdown);
+                }
+                (void)WaitForSingleObject(g_tray_ready, 5000u);
             }
         }
     }
-    ready = g_tray_ready;
     ReleaseSRWLockExclusive(&g_tray_init);
-    if (ready) (void)WaitForSingleObject(ready, 5000u);
     bool ok;
     AcquireSRWLockShared(&g_tray_mu);
     ok = g_tray_hwnd != NULL;
@@ -310,14 +486,57 @@ static bool tray_ensure(void) {
     return ok;
 }
 
-// Post through the existing tray icon. Respect Show Tray Icon and never create
-// a second icon just to display a notification.
+void switchblade_win_tray_shutdown(void) {
+    AcquireSRWLockExclusive(&g_tray_init);
+    HANDLE thread = g_tray_thread;
+    DWORD tid = g_tray_thread_id;
+    HANDLE ready = g_tray_ready;
+    g_tray_thread = NULL;
+    g_tray_thread_id = 0u;
+    g_tray_ready = NULL;
+    ReleaseSRWLockExclusive(&g_tray_init);
+
+    if (thread) {
+        HWND hwnd;
+        AcquireSRWLockShared(&g_tray_mu);
+        hwnd = g_tray_hwnd;
+        ReleaseSRWLockShared(&g_tray_mu);
+        if (GetCurrentThreadId() == tid) {
+            if (hwnd) (void)DestroyWindow(hwnd);
+        } else {
+            if (hwnd) {
+                (void)PostMessageW(hwnd, SBWM_TRAY_SHUTDOWN, 0u, 0);
+            } else if (tid != 0u) {
+                (void)PostThreadMessageW(tid, WM_QUIT, 0u, 0);
+            }
+            if (WaitForSingleObject(thread, 3000u) == WAIT_TIMEOUT && hwnd) {
+                NOTIFYICONDATAW del;
+                memset(&del, 0, sizeof(del));
+                del.cbSize = sizeof(del);
+                del.hWnd = hwnd;
+                del.uID = SB_TRAY_UID;
+                (void)Shell_NotifyIconW(NIM_DELETE, &del);
+            }
+        }
+        (void)CloseHandle(thread);
+    }
+    if (ready) (void)CloseHandle(ready);
+
+    AcquireSRWLockExclusive(&g_tray_mu);
+    HICON old_big = g_app_big;
+    HICON old_sm = g_app_small;
+    g_app_big = NULL;
+    g_app_small = NULL;
+    g_tray_visible = false;
+    ReleaseSRWLockExclusive(&g_tray_mu);
+    if (old_big) (void)DestroyIcon(old_big);
+    if (old_sm && old_sm != old_big) (void)DestroyIcon(old_sm);
+}
+
+// Post through the tray icon, registering a temporary NIS_HIDDEN icon when Show Tray Icon
+// is off so notifications still appear without adding a visible tray icon.
 uint64_t switchblade_win_tray_balloon(const wchar_t *title, const wchar_t *body, const wchar_t *url, bool sound) {
-    bool want;
-    AcquireSRWLockShared(&g_tray_mu);
-    want = g_tray_visible;
-    ReleaseSRWLockShared(&g_tray_mu);
-    if (!want || !title || !title[0] || !tray_ensure()) return 0u;
+    if (!title || !title[0] || !tray_ensure()) return 0u;
 
     TrayNotifyText t = { .sound = sound };
     lstrcpynW(t.title, title, ARRAYSIZE(t.title));
@@ -466,7 +685,7 @@ static bool resolve_app_icon(const uint8_t *slug, uint64_t slug_len, wchar_t *ou
 // PNG/ICO -> HICON (the shipped art is PNG; LoadImageW only understands ICO/BMP, so WIC decodes).
 // ---------------------------------------------------------------------------
 
-static HICON hicon_from_wic(const wchar_t *path) {
+static HICON hicon_from_wic(const wchar_t *path, int size) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     bool uninit = (hr == S_OK || hr == S_FALSE);
     HICON icon = NULL;
@@ -474,6 +693,7 @@ static HICON hicon_from_wic(const wchar_t *path) {
     IWICBitmapDecoder *dec = NULL;
     IWICBitmapFrameDecode *frame = NULL;
     IWICFormatConverter *conv = NULL;
+    IWICBitmapScaler *scaler = NULL;
     IWICBitmap *bmp = NULL;
     IWICBitmapLock *lock = NULL;
 
@@ -494,8 +714,19 @@ static HICON hicon_from_wic(const wchar_t *path) {
                                               WICBitmapPaletteTypeCustom))) {
         goto done;
     }
-    if (FAILED(IWICImagingFactory_CreateBitmapFromSource(fac, (IWICBitmapSource *)conv,
-                                                         WICBitmapCacheOnLoad, &bmp))) {
+    IWICBitmapSource *src = (IWICBitmapSource *)conv;
+    UINT sw = 0u;
+    UINT sh = 0u;
+    if (size > 0 && size <= 4096 && SUCCEEDED(IWICFormatConverter_GetSize(conv, &sw, &sh))
+        && (sw != (UINT)size || sh != (UINT)size)) {
+        if (FAILED(IWICImagingFactory_CreateBitmapScaler(fac, &scaler))) goto done;
+        if (FAILED(IWICBitmapScaler_Initialize(scaler, src, (UINT)size, (UINT)size,
+                                               WICBitmapInterpolationModeHighQualityCubic))) {
+            goto done;
+        }
+        src = (IWICBitmapSource *)scaler;
+    }
+    if (FAILED(IWICImagingFactory_CreateBitmapFromSource(fac, src, WICBitmapCacheOnLoad, &bmp))) {
         goto done;
     }
     UINT w = 0u;
@@ -551,6 +782,7 @@ static HICON hicon_from_wic(const wchar_t *path) {
 done:
     if (lock) IWICBitmapLock_Release(lock);
     if (bmp) IWICBitmap_Release(bmp);
+    if (scaler) IWICBitmapScaler_Release(scaler);
     if (conv) IWICFormatConverter_Release(conv);
     if (frame) IWICBitmapFrameDecode_Release(frame);
     if (dec) IWICBitmapDecoder_Release(dec);
@@ -562,7 +794,7 @@ done:
 static HICON load_app_icon_file(const wchar_t *path, int size) {
     HICON icon = (HICON)LoadImageW(NULL, path, IMAGE_ICON, size, size, LR_LOADFROMFILE);
     if (icon) return icon;
-    if (path && (wcsstr(path, L".png") || wcsstr(path, L".PNG"))) return hicon_from_wic(path);
+    if (path && (wcsstr(path, L".png") || wcsstr(path, L".PNG"))) return hicon_from_wic(path, size);
     return NULL;
 }
 
@@ -688,8 +920,17 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len) {
     wchar_t path[SB_PATH_MAX];
     if (MultiByteToWideChar(CP_UTF8, 0, (const char *)resolved, (int)n, path, wlen) != wlen) return 0u;
     path[wlen] = L'\0';
-    HICON big = load_app_icon_file(path, GetSystemMetrics(SM_CXICON));
-    HICON sm = load_app_icon_file(path, GetSystemMetrics(SM_CXSMICON));
+    HWND tray_hwnd;
+    AcquireSRWLockShared(&g_tray_mu);
+    tray_hwnd = g_tray_hwnd;
+    ReleaseSRWLockShared(&g_tray_mu);
+    UINT dpi = tray_dpi(tray_hwnd);
+    int big_sz = GetSystemMetricsForDpi(SM_CXICON, dpi);
+    int sm_sz = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+    if (big_sz <= 0) big_sz = 32;
+    if (sm_sz <= 0) sm_sz = 16;
+    HICON big = load_app_icon_file(path, big_sz);
+    HICON sm = load_app_icon_file(path, sm_sz);
     if (!big && !sm) return 0u;
     IconApply ia;
     ia.big = big ? big : sm;
@@ -698,11 +939,15 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len) {
 
     HWND hwnd;
     AcquireSRWLockExclusive(&g_tray_mu);
+    HICON old_big = g_app_big;
+    HICON old_sm = g_app_small;
     g_app_big = ia.big;
     g_app_small = ia.sm;
     hwnd = g_tray_hwnd;
     ReleaseSRWLockExclusive(&g_tray_mu);
     if (hwnd) (void)PostMessageW(hwnd, SBWM_TRAY_REFRESH, 0u, 0u);
+    if (old_big) (void)DestroyIcon(old_big);
+    if (old_sm && old_sm != old_big) (void)DestroyIcon(old_sm);
     return 1u;
 }
 
@@ -727,20 +972,6 @@ uint64_t switchblade_mac_set_spotlight_cmd_space(uint64_t enabled) {
     return enabled == 0u ? 1u : 0u; // Cannot hand Cmd+Space to a Spotlight that does not exist.
 }
 
-// The five helpers below already have equivalent strong definitions in host_win.c, so they stay
-// weak here: the strong copies win in the full link and these still serve a standalone harness.
-// permissions_status/request_permission only have weak stubs elsewhere, so they stay strong.
-
-SB_WEAK uint64_t switchblade_mac_should_reduce_motion(void) {
-    BOOL animations = TRUE;
-    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &animations, 0u)) return 0u;
-    return animations ? 0u : 1u;
-}
-
-SB_WEAK uint64_t switchblade_mac_ax_is_trusted(void) {
-    return 1u;
-}
-
 extern bool switchblade_win_camera_privacy_allows(void);
 
 uint64_t switchblade_mac_permissions_status(void) {
@@ -760,23 +991,6 @@ uint64_t switchblade_mac_request_permission(uint64_t host, uint64_t kind) {
         return switchblade_win_camera_privacy_allows() ? 1u : 0u;
     }
     return 1u; // Accessibility/calendar/contacts have no Windows grant gate for this port.
-}
-
-static uint64_t shell_open_w(const wchar_t *target) {
-    HINSTANCE rc = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
-    return ((INT_PTR)rc > 32) ? 1u : 0u;
-}
-
-SB_WEAK uint64_t switchblade_mac_open_accessibility_settings(void) {
-    return shell_open_w(L"ms-settings:easeofaccess");
-}
-
-SB_WEAK uint64_t switchblade_mac_open_calendar_settings(void) {
-    return shell_open_w(L"ms-settings:privacy-calendar");
-}
-
-SB_WEAK uint64_t switchblade_mac_open_keyboard_shortcuts(void) {
-    return shell_open_w(L"ms-settings:keyboard");
 }
 
 // ---------------------------------------------------------------------------

@@ -81,11 +81,18 @@ trap 'rm -rf "$work"' EXIT
 
 root="$work/root"
 icon="share/icons/hicolor/1024x1024/apps/switchblade.png"
+icon_512="share/icons/hicolor/512x512/apps/switchblade.png"
+icon_512_2x="share/icons/hicolor/512x512@2/apps/switchblade.png"
+icon_512_src="$repo_root/assets/icons/vamp.png"
 desktop="share/applications/switchblade.desktop"
 copyright="share/doc/switchblade/copyright"
 
 install -Dm755 "$bin" "$root/usr/bin/switchblade"
+# hicolor-icon-theme's index.theme lists 512x512 and 512x512@2 (not 1024x1024);
+# keep 1024x1024 as well for compatibility with existing package checks.
 install -Dm644 "$icon_src" "$root/usr/$icon"
+install -Dm644 "$icon_src" "$root/usr/$icon_512_2x"
+[ -f "$icon_512_src" ] && install -Dm644 "$icon_512_src" "$root/usr/$icon_512"
 install -Dm644 "$repo_root/LICENSE" "$root/usr/$copyright"
 printf '\nWebAssembly runtime\n\n' >> "$root/usr/$copyright"
 cat "$repo_root/libs/bwasm/LICENSE" >> "$root/usr/$copyright"
@@ -95,10 +102,11 @@ cat > "$root/usr/$desktop" <<'EOF'
 Type=Application
 Name=Switchblade
 Comment=Fast native launcher
-Exec=switchblade
+Exec=switchblade %u
 Icon=switchblade
 Terminal=false
 Categories=Utility;
+MimeType=x-scheme-handler/switchblade;
 StartupNotify=false
 StartupWMClass=switchblade
 EOF
@@ -141,7 +149,7 @@ URL: https://github.com/anomalyco/switchblade
 AutoReqProv: no
 Requires: glibc >= $glibc_min, libgcc_s.so.1()(64bit)
 Requires: libcairo.so.2()(64bit), libpng16.so.16()(64bit), libharfbuzz.so.0()(64bit), libfontconfig.so.1()(64bit), libfreetype.so.6()(64bit), libwayland-client.so.0()(64bit), libxkbcommon.so.0()(64bit), libxcb.so.1()(64bit), libvulkan.so.1()(64bit), curl
-Recommends: wl-clipboard, xdg-utils
+Recommends: wl-clipboard, xclip, xdg-utils, libnotify
 
 %description
 Switchblade is a fast native launcher for Linux (Wayland/X11 + Vulkan).
@@ -154,6 +162,8 @@ cp -a "$root/usr" "%{buildroot}/"
 %license /usr/$copyright
 /usr/bin/switchblade
 /usr/$icon
+/usr/$icon_512_2x
+$( [ -f "$icon_512_src" ] && printf '/usr/%s' "$icon_512" )
 /usr/$desktop
 
 %post
@@ -193,7 +203,7 @@ Priority: optional
 Maintainer: Anomaly <support@anoma.ly>
 Homepage: https://github.com/anomalyco/switchblade
 Depends: libc6 (>= $glibc_min), libgcc-s1, libcairo2, libpng16-16t64 | libpng16-16, libharfbuzz0b, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, libxcb1, libvulkan1, curl
-Recommends: mesa-vulkan-drivers, wl-clipboard, xdg-utils
+Recommends: mesa-vulkan-drivers, wl-clipboard, xclip, xdg-utils, libnotify-bin
 Description: Fast native launcher by Anomaly
  Switchblade is a fast native launcher for Linux (Wayland/X11 + Vulkan).
 EOF
@@ -229,7 +239,8 @@ if [ "$deb_ver" != "$expected" ]; then
   echo "package-linux.sh: deb binary version mismatch: got '$deb_ver', expected '$expected'" >&2
   exit 1
 fi
-grep -Fxq "Exec=switchblade" "$work/installed/usr/$desktop"
+grep -Fxq "Exec=switchblade %u" "$work/installed/usr/$desktop"
+grep -Fxq "MimeType=x-scheme-handler/switchblade;" "$work/installed/usr/$desktop"
 cmp "$root/usr/$copyright" "$work/installed/usr/$copyright"
 
 ls -lh "$stem.AppImage" "$stem.deb" "$stem.rpm"

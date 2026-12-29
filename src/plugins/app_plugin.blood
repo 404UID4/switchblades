@@ -33,16 +33,6 @@ priv fn plugin_make_turn(st: LauncherState, host: HostHandle, now_ns: u64) -> pl
     }
 }
 
-priv fn plugin_load_kv(path: str) -> plugin.host.PluginKv needs { Store } {
-    if path.len() == 0 { return plugin.host.PluginKv.new() }
-    let raw = Store.read_private(path)
-    if raw.len() == 0 { return plugin.host.PluginKv.new() }
-    match plugin.host.PluginKv.decode_text(raw, plugin.MAX_STORE_BYTES) {
-        .Ok(kv) => kv
-        .Err(_) => plugin.host.PluginKv.new()
-    }
-}
-
 priv fn plugin_log_level_tag(level: plugin.LogLevel) -> str {
     match level {
         .Debug => "DEBUG"
@@ -150,16 +140,12 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
     match res {
         .Ok(outcome) => {
             if st.live.plugin.slug.len() > 0 {
+                let slug = st.live.plugin.slug.clone()
+                let instance_id = st.live.plugin.instance_id
                 for eff in outcome.effects {
                     match eff {
-                        .StoreDirty => {
-                            let p = plugin_kv_path(st.home, st.live.plugin.slug)
-                            if p.len() > 0 { let _ = Store.write_private(p, inst.kv_text()) }
-                        }
-                        .SecretsDirty => {
-                            let p = plugin_secrets_path(st.home, st.live.plugin.slug)
-                            if p.len() > 0 { let _ = Store.write_private(p, inst.secrets_text()) }
-                        }
+                        .StoreDirty => plugin_persist_kv(mut st, slug, instance_id, inst, false)
+                        .SecretsDirty => plugin_persist_kv(mut st, slug, instance_id, inst, true)
                         _ => ()
                     }
                 }
@@ -308,7 +294,7 @@ priv fn app_plugin_spawn_bytes(
             st.live.plugin.inst = .Some(move inst)
             app_plugin_apply_outcome(mut st, host, outcome, now_ns, 0)
             if no_view {
-                if app_plugin_in_flight(st) == 0 {
+                if app_plugin_no_view_idle(st) {
                     app_plugin_close(mut st, host)
                 }
                 return ()
@@ -342,19 +328,12 @@ priv fn app_plugin_in_flight(st: LauncherState) -> u64 {
     }
 }
 
-priv fn app_plugin_persist_store(mut st: LauncherState, is_secrets: bool) needs { Store } {
-    if st.home.len() == 0 || st.live.plugin.slug.len() == 0 { return () }
-    let path = if is_secrets {
-        plugin_secrets_path(st.home, st.live.plugin.slug)
-    } else {
-        plugin_kv_path(st.home, st.live.plugin.slug)
-    }
-    if path.len() == 0 { return () }
-    let text = match st.live.plugin.inst {
-        .Some(inst) => if is_secrets { inst.secrets_text() } else { inst.kv_text() }
-        .None => return ()
-    }
-    let _ = Store.write_private(path, text)
+/// True when a `no_view` plugin has no in-flight HTTP, pending yield, or scheduled timer left.
+priv fn app_plugin_no_view_idle(st: LauncherState) -> bool {
+    st.live.plugin.no_view
+        && app_plugin_in_flight(st) == 0
+        && !st.live.plugin.yield_pending
+        && st.live.plugin.next_timer_ms is .None
 }
 
 /// Execute every `HostEffect` from a plugin turn and deliver queued follow-up events (depth-bounded).
@@ -593,7 +572,7 @@ priv fn app_plugin_on_http(
     if st.live.plugin.inst is .None { return () }
     let msg = plugin_http_event_to_abi(plugin_req_id, ev)
     app_plugin_send_event(mut st, host, msg, now_ns)
-    if st.live.plugin.no_view && app_plugin_in_flight(st) == 0 {
+    if app_plugin_no_view_idle(st) {
         app_plugin_close(mut st, host)
     }
 }
@@ -711,6 +690,8 @@ priv fn app_plugin_dispatch_action(
             let sec_p = plugin_secrets_path(st.home, slug)
             if kv_p.len() > 0 { Store.unlink(kv_p) }
             if sec_p.len() > 0 { Store.unlink(sec_p) }
+            plugin_sync_live_kv(mut st, slug, 0, plugin.host.PluginKv.new(), false)
+            plugin_sync_live_kv(mut st, slug, 0, plugin.host.PluginKv.new(), true)
             if st.live.plugin.wasm_path.len() > 0 {
                 app_plugin_reload(mut st, mut vs, host, now_ns)
             } else {
@@ -731,17 +712,21 @@ priv fn app_plugin_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) ne
         if st.live.plugin.inst is .None { return () }
     }
     let mono_ms = now_ns / 1_000_000
-    let .Some(next_ms) = st.live.plugin.next_timer_ms else { return () }
-    if mono_ms < next_ms { return () }
-    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
-    let .Some(inst) = taken else { return () }
-    let due = inst.drain_due_timers(mono_ms)
-    st.live.plugin.next_timer_ms = inst.next_timer_ms()
-    st.live.plugin.inst = .Some(move inst)
-    let now_ms: i64 = now_epoch_s() * 1000
-    for (id, dt_ms) in due {
-        if st.live.plugin.inst is .None { break () }
-        app_plugin_send_event(mut st, host, .Tick { id, now_ms, mono_ms, dt_ms }, now_ns)
+    if st.live.plugin.next_timer_ms is .Some(next_ms) && mono_ms >= next_ms {
+        let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+        if taken is .Some(inst) {
+            let due = inst.drain_due_timers(mono_ms)
+            st.live.plugin.next_timer_ms = inst.next_timer_ms()
+            st.live.plugin.inst = .Some(move inst)
+            let now_ms: i64 = now_epoch_s() * 1000
+            for (id, dt_ms) in due {
+                if st.live.plugin.inst is .None { break () }
+                app_plugin_send_event(mut st, host, .Tick { id, now_ms, mono_ms, dt_ms }, now_ns)
+            }
+        }
+    }
+    if st.live.plugin.inst is .Some && app_plugin_no_view_idle(st) {
+        app_plugin_close(mut st, host)
     }
 }
 

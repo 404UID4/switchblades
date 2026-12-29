@@ -23,41 +23,28 @@
 
 // ---- Active Browser Tab Capture -------------------------------------------
 
-static const G2BrowserSpec *find_active_browser(pid_t prev_pid, pid_t *out_pid) {
+static const G2BrowserSpec *find_active_browser(pid_t prev_pid, pid_t *out_pid, bool *out_frontmost) {
     if (out_pid) *out_pid = 0;
-    if (prev_pid > 0 && prev_pid != getpid()) {
-        NSRunningApplication *prev = [NSRunningApplication runningApplicationWithProcessIdentifier:prev_pid];
+    if (out_frontmost) *out_frontmost = false;
+    pid_t self_pid = getpid();
+    pid_t focus_pid = (prev_pid > 0 && prev_pid != self_pid) ? prev_pid : 0;
+    if (focus_pid == 0) {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid) {
+            focus_pid = front.processIdentifier;
+        }
+    }
+    if (focus_pid > 0) {
+        NSRunningApplication *prev = [NSRunningApplication runningApplicationWithProcessIdentifier:focus_pid];
         const G2BrowserSpec *sp = g2_browser_spec_for_bundle(prev.bundleIdentifier);
         if (sp) {
-            if (out_pid) *out_pid = prev_pid;
+            if (out_pid) *out_pid = focus_pid;
+            if (out_frontmost) *out_frontmost = true;
             return sp;
         }
     }
-    // Fall back to the topmost visible on-screen browser window in front-to-back z-order.
-    CFArrayRef wins = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID);
-    if (!wins) return NULL;
-    const G2BrowserSpec *found = NULL;
-    CFIndex cnt = CFArrayGetCount(wins);
-    for (CFIndex i = 0; i < cnt; i++) {
-        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
-        NSNumber *layer = info[(NSString *)kCGWindowLayer];
-        if (layer && layer.intValue != 0) continue;
-        NSNumber *pidNum = info[(NSString *)kCGWindowOwnerPID];
-        if (!pidNum) continue;
-        pid_t wpid = (pid_t)pidNum.intValue;
-        if (wpid <= 0 || wpid == getpid()) continue;
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:wpid];
-        const G2BrowserSpec *sp = g2_browser_spec_for_bundle(app.bundleIdentifier);
-        if (sp) {
-            found = sp;
-            if (out_pid) *out_pid = wpid;
-            break;
-        }
-    }
-    CFRelease(wins);
-    return found;
+    // Fall back to the topmost visible on-screen browser window (not frontmost: never prompt it).
+    return g2_topmost_browser_spec(out_pid);
 }
 
 typedef struct {
@@ -179,10 +166,12 @@ uint64_t gui2_ctl_read_active_browser_tab(pid_t prev_pid, uint8_t *buf, uint64_t
     if (!buf || cap == 0) return 0;
     @autoreleasepool {
         pid_t bpid = 0;
-        const G2BrowserSpec *sp = find_active_browser(prev_pid, &bpid);
+        bool is_frontmost = false;
+        const G2BrowserSpec *sp = find_active_browser(prev_pid, &bpid, &is_frontmost);
         if (!sp) return 0;
         NSString *appName = [NSString stringWithUTF8String:sp->app_name];
-        if (!appName) return 0;
+        NSString *bundleId = [NSString stringWithUTF8String:sp->bundle_id];
+        if (!appName || !bundleId) return 0;
         bool webkit = sp->webkit_syntax;
         if (atomic_exchange(&g_ctl_tab_busy, true)) return 0;
 
@@ -197,18 +186,24 @@ uint64_t gui2_ctl_read_active_browser_tab(pid_t prev_pid, uint8_t *buf, uint64_t
 
                 // 1. Instant AXWebArea URL read (uses existing Accessibility grant, zero Automation prompt).
                 if (!ctl_read_tab_via_ax(bpid, &url, &title, &omnibox)) {
-                    // 2. AppleScript fallback using (character id 9) so browser `tab` class never collides.
+                    // 2. AppleScript fallback: only prompt for the frontmost browser when AX found no
+                    // omnibox URL; background fallback browsers are queried only if already granted.
+                    bool may_prompt = is_frontmost && omnibox.length == 0;
+                    G2AeDecision dec = g2_ae_decide(g2_ae_permission(bundleId, false), may_prompt);
+                    if (dec == G2AeAsk && g2_ae_permission(bundleId, true) == noErr) {
+                        dec = G2AeRun;
+                    }
                     uint64_t elapsed_ms = t0 ? (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / NSEC_PER_MSEC : 0uLL;
                     int script_ms = (elapsed_ms < 600uLL) ? (int)(600uLL - elapsed_ms) : 0;
                     if (script_ms > 500) script_ms = 500;
-                    if (script_ms >= 50) {
+                    if (dec == G2AeRun && script_ms >= 50) {
                         NSString *script = webkit
                             ? [NSString stringWithFormat:
-                                @"tell application \"%@\" to if (count of windows) > 0 then return (URL of current tab of front window) & (character id 9) & (name of current tab of front window)",
-                                appName]
+                                @"tell application id \"%@\" to if (count of windows) > 0 then return (URL of current tab of front window) & (character id 9) & (name of current tab of front window)",
+                                bundleId]
                             : [NSString stringWithFormat:
-                                @"tell application \"%@\" to if (count of windows) > 0 then return (URL of active tab of front window) & (character id 9) & (title of active tab of front window)",
-                                appName];
+                                @"tell application id \"%@\" to if (count of windows) > 0 then return (URL of active tab of front window) & (character id 9) & (title of active tab of front window)",
+                                bundleId];
                         NSString *out = run_osascript_bounded(script, script_ms);
                         for (NSString *line in [(out ?: @"") componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                             NSString *lowLine = line.lowercaseString;
@@ -257,8 +252,11 @@ typedef struct CtlPending {
     size_t resp_len;
     bool taken;
     bool replied;
+    bool fire_and_forget;
     struct CtlPending *next;
 } CtlPending;
+
+#define CTL_MAX_QUEUED_URLS 16
 
 static pthread_mutex_t g_ctl_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ctl_cv = PTHREAD_COND_INITIALIZER;
@@ -270,6 +268,45 @@ static bool            g_ctl_running = false;
 static uint64_t        g_ctl_next_id = 1u;
 static CtlPending     *g_ctl_head = NULL;
 static uint64_t        g_ctl_host = 0uLL;
+static int             g_ctl_queued_urls = 0;
+
+// Queue an OS-delivered deep-link JSON request (`id == 0`, no socket waiter). Works before
+// `ctl_start` so cold-launch URLs are preserved, and caps pending entries to prevent floods.
+bool switchblade_ctl_enqueue_url(const char *json, size_t len) {
+    if (!json || len == 0 || len >= CTL_MAX_REQ) return false;
+    char *copy = g2_dup_nul_bytes((const uint8_t *)json, (uint64_t)len);
+    if (!copy) return false;
+    CtlPending *node = (CtlPending *)calloc(1, sizeof(CtlPending));
+    if (!node) { free(copy); return false; }
+    node->id = 0uLL;
+    node->req = copy;
+    node->req_len = len;
+    node->fire_and_forget = true;
+    pthread_mutex_lock(&g_ctl_mu);
+    if (g_ctl_queued_urls >= CTL_MAX_QUEUED_URLS) {
+        pthread_mutex_unlock(&g_ctl_mu);
+        free(copy);
+        free(node);
+        return false;
+    }
+    if (!g_ctl_head) {
+        g_ctl_head = node;
+    } else {
+        CtlPending *cur = g_ctl_head;
+        while (cur->next) cur = cur->next;
+        cur->next = node;
+    }
+    g_ctl_queued_urls++;
+    pthread_mutex_unlock(&g_ctl_mu);
+    return true;
+}
+
+bool switchblade_ctl_has_pending_url(void) {
+    pthread_mutex_lock(&g_ctl_mu);
+    bool any = g_ctl_queued_urls > 0;
+    pthread_mutex_unlock(&g_ctl_mu);
+    return any;
+}
 
 static bool ctl_write_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
@@ -562,23 +599,34 @@ uint64_t switchblade_mac_ctl_take(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
     if (!buf || cap < 32) return 0;
     pthread_mutex_lock(&g_ctl_mu);
-    CtlPending *cur = g_ctl_head;
-    while (cur && cur->taken) cur = cur->next;
+    CtlPending **pp = &g_ctl_head;
+    while (*pp && (*pp)->taken) pp = &(*pp)->next;
+    CtlPending *cur = *pp;
     if (!cur) {
         pthread_mutex_unlock(&g_ctl_mu);
         return 0;
     }
     cur->taken = true;
     int hdr = snprintf((char *)buf, (size_t)cap, "%llu\t", (unsigned long long)cur->id);
-    if (hdr < 0 || (uint64_t)hdr >= cap) {
-        pthread_mutex_unlock(&g_ctl_mu);
-        return 0;
+    uint64_t out_len = 0;
+    if (hdr >= 0 && (uint64_t)hdr < cap) {
+        size_t avail = (size_t)cap - (size_t)hdr;
+        size_t n = g2_utf8_floor((const uint8_t *)cur->req, cur->req_len, avail);
+        memcpy(buf + hdr, cur->req, n);
+        out_len = (uint64_t)hdr + (uint64_t)n;
     }
-    size_t avail = (size_t)cap - (size_t)hdr;
-    size_t n = g2_utf8_floor((const uint8_t *)cur->req, cur->req_len, avail);
-    memcpy(buf + hdr, cur->req, n);
+    CtlPending *to_free = NULL;
+    if (cur->fire_and_forget) {
+        *pp = cur->next;
+        if (g_ctl_queued_urls > 0) g_ctl_queued_urls--;
+        to_free = cur;
+    }
     pthread_mutex_unlock(&g_ctl_mu);
-    return (uint64_t)hdr + (uint64_t)n;
+    if (to_free) {
+        free(to_free->req);
+        free(to_free);
+    }
+    return out_len;
 }
 
 uint64_t switchblade_mac_ctl_reply(uint64_t host, uint64_t req_id, const uint8_t *resp, uint64_t resp_len) {
@@ -642,6 +690,18 @@ uint64_t switchblade_mac_ctl_stop(uint64_t host) {
         if (wake_w >= 0) close(wake_w);
         pthread_mutex_lock(&g_ctl_mu);
         while (g_ctl_inflight > 0) pthread_cond_wait(&g_ctl_cv, &g_ctl_mu);
+        CtlPending **pp = &g_ctl_head;
+        while (*pp) {
+            if ((*pp)->fire_and_forget) {
+                CtlPending *dead = *pp;
+                *pp = dead->next;
+                free(dead->req);
+                free(dead);
+            } else {
+                pp = &(*pp)->next;
+            }
+        }
+        g_ctl_queued_urls = 0;
         pthread_mutex_unlock(&g_ctl_mu);
         if (sock_path[0] != '\0') unlink(sock_path);
     }

@@ -76,15 +76,13 @@ priv fn pow_f64(base: f64, exp: f64) -> f64 {
     if exp == -0.5 && base > 0.0 { return 1.0 / base.sqrt() }
     if exp == trunc_f64(exp) {
         let mag: f64 = exp.abs()
-        if mag <= 9007199254740991.0 {
+        if mag <= 1024.0 {
             let k: u64 = mag.to_u64()
             let p: f64 = pow_u64(base, k)
             if exp >= 0.0 { return p }
             return if p == 0.0 || !is_finite_f64(p) { pow_u64(1.0 / base, k) } else { 1.0 / p }
         }
-        let ab: f64 = base.abs()
-        if ab == 1.0 { return 1.0 }
-        return if (ab > 1.0 && exp > 0.0) || (ab < 1.0 && exp < 0.0) { 1.0 / 0.0 } else { 0.0 }
+        return std.f64.pow(base, exp)
     }
     if base < 0.0 { return 0.0 / 0.0 }
     std.f64.pow(base, exp)
@@ -160,7 +158,16 @@ priv fn has_calc_op(s: str) -> bool {
         else if std.text.is_ascii_digit(b) { has_digit = true }
         i = i + 1
     }
-    if !has_space { return false }
+    if !has_space {
+        if !has_digit { return false }
+        let n = span.len()
+        let ends_pi = n >= 3 && std.text.ascii_lower(span.byte(n - 2)) == 'p'
+            && std.text.ascii_lower(span.byte(n - 1)) == 'i'
+        let ends_tau = n >= 4 && std.text.ascii_lower(span.byte(n - 3)) == 't'
+            && std.text.ascii_lower(span.byte(n - 2)) == 'a'
+            && std.text.ascii_lower(span.byte(n - 1)) == 'u'
+        return ends_pi || ends_tau
+    }
     if has_digit { return true }
     let lo: str = std.text.lower(span)
     lo.contains("pi") || lo.contains("tau") || lo.ends_with(" e") || lo.contains(" e ")
@@ -189,7 +196,8 @@ priv fn calc_looks_like_date(s: str) -> bool {
     if s.len() >= 7 {
         for k: u64 in 0..(s.len() - 6) {
             let left_ok = k == 0 || !std.text.is_ascii_digit(s.byte(k - 1))
-            let right_ok = k + 7 == s.len() || !std.text.is_ascii_digit(s.byte(k + 7))
+            let right_ok = k + 7 == s.len()
+                || (!std.text.is_ascii_digit(s.byte(k + 7)) && s.byte(k + 7) != '%' && s.byte(k + 7) != '.')
             let sep_ok = s.byte(k + 4) == '-' || (s.len() == 7 && s.byte(k + 4) == '/')
             if left_ok && right_ok && sep_ok
                 && std.text.is_ascii_digit(s.byte(k)) && std.text.is_ascii_digit(s.byte(k + 1))
@@ -268,7 +276,7 @@ priv fn calc_scan_mag_suffix(input: str, i: u64) -> (f64, u64) {
     (1.0, i)
 }
 
-priv fn calc_scan_radix_num(input: str, at: u64, radix: u64) -> Option<(f64, u64)> {
+priv fn calc_scan_radix_u64(input: str, at: u64, radix: u64) -> Option<(u64, u64)> {
     let j: u64 = at + 2
     let acc: u64 = 0
     let digits: u64 = 0
@@ -287,7 +295,55 @@ priv fn calc_scan_radix_num(input: str, at: u64, radix: u64) -> Option<(f64, u64
         } else if std.text.is_ascii_alnum(c) || c == '.' { return .None }
         else { break () }
     }
-    if digits == 0 { .None } else { .Some((acc.to_f64(), j)) }
+    if digits == 0 { .None } else { .Some((acc, j)) }
+}
+
+priv fn calc_scan_radix_num(input: str, at: u64, radix: u64) -> Option<(f64, u64)> {
+    let (acc, j) = calc_scan_radix_u64(input, at, radix) ?? return .None
+    .Some((acc.to_f64(), j))
+}
+
+/// Parse an optionally signed integer literal (decimal, 0x, 0b, or 0o) with full 64-bit precision.
+priv fn calc_parse_exact_int(s: str) -> Option<(bool, u64)> {
+    let sub = std.text.trim(s)
+    let n = sub.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if sub.byte(0) == '-' || sub.byte(0) == '+' {
+        neg = sub.byte(0) == '-'
+        i = skip_spaces(sub, 1)
+        if i >= n { return .None }
+    }
+    if sub.byte(i) == '0' && i + 1 < n {
+        let p = std.text.ascii_lower(sub.byte(i + 1))
+        if p == 'x' || p == 'b' || p == 'o' {
+            let rad: u64 = if p == 'x' { 16 } else if p == 'b' { 2 } else { 8 }
+            let (mag, end) = calc_scan_radix_u64(sub, i, rad) ?? return .None
+            if end != n { return .None }
+            return .Some((neg && mag > 0, mag))
+        }
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    let start = i
+    while i < n {
+        let c = sub.byte(i)
+        if std.text.is_ascii_digit(c) {
+            let dv = (c - '0').to_u64()
+            if acc > (std.u64.MAX - dv) / 10 { return .None }
+            acc = acc * 10 + dv
+            digits = digits + 1
+            i = i + 1
+        } else if c == '_' && digits > 0 {
+            i = i + 1
+        } else if c == ',' && i > start && calc_is_thousands_comma(sub, i) {
+            i = i + 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 { .None } else { .Some((neg && acc > 0, acc)) }
 }
 
 @budget(max_heap_allocs: 0)
@@ -380,6 +436,7 @@ priv fn calc_scan_word_tok(input: str, i: u64) -> Option<(CalcTok, u64, bool)> {
 
 priv fn tokenize(input: str) -> Option<Vec<CalcTok>> {
     let tokens: Vec<CalcTok> = Vec.with_capacity(16)
+    let arg_list_stack: Vec<bool> = []
     let i: u64 = 0
     let n = input.len()
     let ok = true
@@ -411,7 +468,9 @@ priv fn tokenize(input: str) -> Option<Vec<CalcTok>> {
                 } else if c == '_' {
                     has_sep = true
                     i = i + 1
-                } else if c == ',' && !seen_dot && i > start && calc_is_thousands_comma(input, i) {
+                } else if c == ',' && !seen_dot && i > start
+                    && !(arg_list_stack.len() > 0 && arg_list_stack[arg_list_stack.len() - 1])
+                    && calc_is_thousands_comma(input, i) {
                     has_sep = true
                     i = i + 1
                 } else { break () }
@@ -472,10 +531,14 @@ priv fn tokenize(input: str) -> Option<Vec<CalcTok>> {
                     i = i + 1
                 },
                 '(' => {
+                    let is_variadic = tokens.len() > 0
+                        && (tokens[tokens.len() - 1] is CalcTok.Func { kind: CalcFn.Min | CalcFn.Max })
+                    arg_list_stack.push(is_variadic)
                     tokens.push(CalcTok.Open)
                     i = i + 1
                 },
                 ')' => {
+                    let _ = arg_list_stack.pop() ?? false
                     tokens.push(CalcTok.Close)
                     i = i + 1
                 },

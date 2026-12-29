@@ -11,8 +11,27 @@ priv fn clip_selected_item_idx(st: LauncherState) -> Option<u64> {
 priv fn app_after_clip_used(mut st: LauncherState, cid: ClipId, toast: str, now_ns: u64) needs { Store, std.sys.Clock } {
     let _ = ClipboardHistory.promote(mut st.clipboard, cid, now_epoch_s())
     app_save_clipboard(st)
-    app_refresh_clip_keep_at(mut st, .Some(cid), now_epoch_s())
+    app_refresh_clip_keep(mut st, .Some(cid))
     if toast.len() > 0 { app_set_toast(mut st, toast, now_ns) }
+}
+
+/// Toggle pin on the selected Clipboard row and glide the list to its new order.
+priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_selected_item_idx(st) ?? return ()
+    let cid = st.clipboard.items[ci].id
+    let animate = !st.panel.reduced_motion
+    let snap = if animate {
+        capture_clip_flip(clip_list_viewport(st.input.clip_indices.len()), st.clipboard, st.input.clip_indices, st.scroll_y, vs.row_flip, now_ns)
+    } else {
+        FlipSnapshot {}
+    }
+    app_exec_clip_action(mut st, host, RowActionKind.PinClip, now_ns)
+    if animate {
+        let hero = clip_flip_hero(st.clipboard, st.input.clip_indices, cid)
+        vs.row_flip = start_clip_flip(snap, clip_list_viewport(st.input.clip_indices.len()), st.clipboard, st.input.clip_indices, st.scroll_y, hero, now_ns)
+    } else {
+        vs.row_flip = RootRowFlip {}
+    }
 }
 
 priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -22,7 +41,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             ClipboardHistory.clear_unpinned(mut st.clipboard)
             app_unlink_evicted_clip_files(mut st)
             app_save_clipboard(st)
-            app_refresh_clip_keep_at(mut st, .None, now_epoch_s())
+            app_refresh_clip_keep(mut st, .None)
             st.selected = 0
             st.scroll_y = 0.0
             app_set_toast(mut st, "Cleared unpinned", now_ns)
@@ -108,14 +127,14 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             let now_pin = ClipboardHistory.is_pinned(st.clipboard, cid)
             app_save_clipboard(st)
             host_haptic(host, HapticKind.Alignment)
-            app_refresh_clip_keep_at(mut st, .Some(cid), now_epoch_s())
+            app_refresh_clip_keep(mut st, .Some(cid))
             app_set_toast(mut st, if now_pin { "Pinned" } else { "Unpinned" }, now_ns)
         }
         RowActionKind.DeleteClip => {
             let _ = ClipboardHistory.delete(mut st.clipboard, cid)
             app_unlink_evicted_clip_files(mut st)
             app_save_clipboard(st)
-            app_refresh_clip_keep_at(mut st, .None, now_epoch_s())
+            app_refresh_clip_keep(mut st, .None)
             let n = st.input.clip_indices.len()
             if n == 0 {
                 st.selected = 0
@@ -241,7 +260,15 @@ priv fn app_exec_proc_action(mut st: LauncherState, mut vs: LauncherViewState, h
 priv fn app_rebuild_emoji_rows(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Lookup } {
     let trimmed = std.text.trim(st.query)
     let emoji_limit: u64 = if trimmed.len() == 0 { st.catalog.emojis.len() } else { 200 }
-    st.catalog.emoji_hits = search_emojis(st.catalog.emojis, st.query, st.catalog.usage, now_s, emoji_limit)
+    let hits = search_emojis(st.catalog.emojis, st.query, st.catalog.usage, now_s, emoji_limit)
+    if trimmed.len() == 0 {
+        let (ordered, fav_cnt) = emoji_apply_favorites(st.catalog.emojis, move hits, st.catalog.emoji_favorites)
+        st.catalog.emoji_hits = ordered
+        st.catalog.emoji_fav_count = fav_cnt
+    } else {
+        st.catalog.emoji_hits = hits
+        st.catalog.emoji_fav_count = 0
+    }
     if emoji_semantic_wanted(trimmed, st.catalog.emoji_hits.len()) {
         if st.is_live() && st.platform.is_macos() {
             if !st.catalog.emoji_sem_inited {
@@ -272,6 +299,9 @@ priv fn app_exec_emoji_action(mut st: LauncherState, host: HostHandle, action: R
     } else if st.selected < st.catalog.emoji_hits.len() {
         let idx = st.catalog.emoji_hits[st.selected].emoji_idx
         match action {
+            RowActionKind.ToggleFavorite => if !emoji_draft_active(st) {
+                app_toggle_emoji_favorite(mut st, host, now_ns)
+            }
             RowActionKind.CopyName => {
                 let name = st.catalog.emojis[idx].name.clone()
                 app_copy_to_clipboard(mut st, host, name, "Copied $name", now_ns)

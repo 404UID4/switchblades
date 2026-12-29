@@ -39,6 +39,53 @@ test "clipboard and selection expand, unknown braces stay as written" {
     assert snippet_expand("plain", snip_test_ctx()) == "plain"
 }
 
+test "clipboard trim filter strips outer whitespace while keeping plain clipboard and unknown filters" {
+    let padded = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "  a  b\n" }
+    assert snippet_expand("<{clipboard | trim}>", padded) == "<a  b>"
+    assert snippet_expand("<{clipboard|trim}>", padded) == "<a  b>"
+    assert snippet_expand("<{clipboard\t|  trim}>", padded) == "<a  b>"
+    assert snippet_expand("<{clipboard}>", padded) == "<  a  b\n>"
+
+    let crlf = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "\t\r\n  a  b \t\r\n" }
+    assert snippet_expand("<{clipboard | trim}>", crlf) == "<a  b>"
+
+    let empty = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "" }
+    assert snippet_expand("<{clipboard | trim}>", empty) == "<>"
+    let blank = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: " \t\r\n " }
+    assert snippet_expand("<{clipboard | trim}>", blank) == "<>"
+
+    let caret = snippet_expand_with_cursor("{cursor}<{clipboard | trim}>", padded)
+    assert caret.text == "<a  b>" && caret.cursor_back == 6
+    let literal_clip = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "  {cursor}  " }
+    let untouched = snippet_expand_with_cursor("<{clipboard | trim}>", literal_clip)
+    assert untouched.text == "<{cursor}>" && untouched.cursor_back == 0
+
+    for bad in [
+        "{clipboard | unknown}",
+        "{clipboard|unknown}",
+        "{clipboard | uppercase}",
+        "{clipboard | trimmed}",
+        "{clipboard | trim | trim}",
+        "{clipboard | TRIM}",
+        "{clipboard | }",
+        "{clipboard }",
+        "{clipboard | trim }",
+        "{clipboard | trim",
+        "{clipboard |\ntrim}",
+    ] {
+        assert snippet_expand(bad, padded) == bad
+        assert !snippet_uses_clipboard(bad)
+    }
+
+    let toks = snippet_tokens("<{clipboard | trim}>")
+    assert toks.len() == 1 && toks[0] == "{clipboard}"
+    assert snippet_uses_clipboard("{clipboard}")
+    assert snippet_uses_clipboard("5\n<{clipboard | trim}>")
+    assert snippet_uses_clipboard("5\n<{clipboard|trim}>")
+    assert !snippet_uses_clipboard("{date}")
+    assert !snippet_uses_clipboard("{date format=\"{clipboard}\"}")
+}
+
 test "snippet_tokens lists placeholders in a fixed order" {
     let toks = snippet_tokens("{clipboard} on {date}")
     assert toks.len() == 2
@@ -103,12 +150,47 @@ test "fresh_keyword takes the first word and avoids taken keywords" {
     assert SnippetStore.fresh_keyword(st, "!!!") == ";snip"
 }
 
-test "snippet_key prefers the keyword and falls back to the id" {
+test "snippet_key prefers the keyword and gives keywordless snippets stable non-colliding keys" {
     let st = SnippetStore.new()
     let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";Sig", name: "Sig", symbol: "", content: "x" })
     let _ = SnippetStore.add(mut st, SnippetInput { keyword: "", name: "Bare", symbol: "", content: "y" })
     assert snippet_key(st.items[0]) == "snip:;sig"
-    assert snippet_key(st.items[1]) == "snip:2"
+    let bare_key = snippet_key(st.items[1])
+    assert bare_key.starts_with("snip:#") && bare_key != "snip:2"
+}
+
+test "deleting an earlier snippet preserves keywordless keys and never collides with numeric keywords" {
+    let raw = "SWITCHBLADE_SNIPPETS_V1\n;item\tFirst sample\t\tOne\n\tSecond sample\t\tTwo\n\tThird sample\t\tThree\n"
+    let st = SnippetStore.decode_tsv(raw)
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: "1", name: "Fourth sample", symbol: "", content: "Four" })
+    let with_fourth = SnippetStore.changed_tsv(st, SnippetChange.Append) ?? ""
+    let before = SnippetStore.decode_tsv(with_fourth)
+    assert before.items.len() == 4
+    let k_second = snippet_key(before.items[1])
+    let k_third = snippet_key(before.items[2])
+    let k_fourth = snippet_key(before.items[3])
+    assert k_fourth == "snip:1"
+    assert k_second != k_third && k_second != k_fourth && k_third != k_fourth
+
+    let first_id = before.items[0].id
+    assert SnippetStore.delete(mut before, first_id)
+    let after_raw = SnippetStore.changed_tsv(before, SnippetChange.Remove { index: 0 }) ?? ""
+    let after = SnippetStore.decode_tsv(after_raw)
+    assert after.items.len() == 3
+    assert after.items[0].name == "Second sample" && snippet_key(after.items[0]) == k_second
+    assert after.items[1].name == "Third sample" && snippet_key(after.items[1]) == k_third
+    assert after.items[2].name == "Fourth sample" && snippet_key(after.items[2]) == k_fourth
+
+    // Exact-duplicate keywordless rows also stay distinct and unaffected by unrelated deletions.
+    let dup_raw = "SWITCHBLADE_SNIPPETS_V1\n;drop\tDrop\t\t0\n\tSame\t\tBody\n\tSame\t\tBody\n"
+    let dup = SnippetStore.decode_tsv(dup_raw)
+    let d1 = snippet_key(dup.items[1])
+    let d2 = snippet_key(dup.items[2])
+    assert d1 != d2 && d1.starts_with("snip:#") && d2.starts_with("snip:#")
+    let drop_id = dup.items[0].id
+    assert SnippetStore.delete(mut dup, drop_id)
+    let dup_after = SnippetStore.decode_tsv(SnippetStore.changed_tsv(dup, SnippetChange.Remove { index: 0 }) ?? "")
+    assert snippet_key(dup_after.items[0]) == d1 && snippet_key(dup_after.items[1]) == d2
 }
 
 priv fn snip_test_rows(query: str) -> Vec<DisplayRow> {
@@ -383,6 +465,12 @@ test "a Windows UIA candidate expands through Blood placeholders and cursor dist
     } else {
         assert false
     }
+    let padded = SnippetExpandContext { now_s: snip_test_now(), tz_offset_s: 0, clipboard: "  a  b\n" }
+    if snippet_pending_expand("5\n<{clipboard | trim}>", padded) is .Some(trimmed) {
+        assert trimmed.text == "<a  b>" && trimmed.cursor_back == 0
+    } else {
+        assert false
+    }
     assert snippet_pending_expand("\n;date {date}", snip_test_ctx()) is .None
     assert snippet_pending_expand("1\n;date {date}", snip_test_ctx()) is .None
     assert snippet_pending_expand("33\n;date {date}", snip_test_ctx()) is .None
@@ -436,7 +524,7 @@ test "macOS global snippet expansion routes through the pending/take/apply ABI w
             "SNIP_KW_MAX_UTF16",
             "IsSecureEventInputEnabled()",
             "ax_is_password_manager_bundle",
-            "CGPreflightPostEventAccess()",
+            "ax_can_post_events()",
         ] {
             assert m.contains(needle)
         }
@@ -459,6 +547,6 @@ test "macOS global snippet expansion routes through the pending/take/apply ABI w
         let app: str = std.sys.Fs.read_text("src/snippets/app_snippets.blood")?
         assert app.contains("if !host_snippets_pending(host) { return }")
         assert app.contains("host_snippets_take") && app.contains("snippet_pending_expand") && app.contains("host_snippets_apply")
-        assert app.contains("std.text.contains(payload, \"{clipboard}\")")
+        assert app.contains("snippet_uses_clipboard(payload)")
     }
 }

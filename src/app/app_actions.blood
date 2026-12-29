@@ -42,21 +42,31 @@ priv fn app_selected_clip_id(st: LauncherState) -> Option<ClipId> {
     }
 }
 
-/// Refilter the Clipboard list after its history changed. With `keep` set, the selection follows
-/// that clip to its new row and stays crisp in view; otherwise the caller places the selection.
-priv fn app_refresh_clip_keep(mut st: LauncherState, keep: Option<ClipId>) needs { std.sys.Clock } {
-    app_refresh_clip_keep_at(mut st, keep, now_epoch_s())
-}
-
-/// Same refresh with an explicit clock for local date filters.
-priv fn app_refresh_clip_keep_at(mut st: LauncherState, keep: Option<ClipId>, now_s: i64) {
-    st.input.clip_indices = ClipboardHistory.filter_by_at(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
+priv fn app_apply_clip_indices(mut st: LauncherState, move indices: Vec<u64>, keep: Option<ClipId>) {
+    st.input.clip_indices = indices
     if st.overlay.paste_deck.open { app_sync_paste_deck_scope(mut st) }
     if keep is .Some(id) {
         st.selected = clip_row_for_id(st.clipboard, st.input.clip_indices, id)
         app_reveal_clip_selection(mut st)
     }
     st.dirty = true
+}
+
+/// Refilter the Clipboard list after its history changed, using per-clip local DST offsets for
+/// `today`/`yesterday`. With `keep` set, the selection follows that clip to its new row.
+priv fn app_refresh_clip_keep(mut st: LauncherState, keep: Option<ClipId>) needs { std.sys.Clock } {
+    app_refresh_clip_keep_local(mut st, keep, now_epoch_s())
+}
+
+priv fn app_refresh_clip_keep_local(mut st: LauncherState, keep: Option<ClipId>, now_s: i64) needs { std.sys.Clock } {
+    let indices = ClipboardHistory.filter_by_local(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
+    app_apply_clip_indices(mut st, move indices, keep)
+}
+
+/// Same refresh with an explicit clock and fixed offset for pure callers.
+priv fn app_refresh_clip_keep_at(mut st: LauncherState, keep: Option<ClipId>, now_s: i64) {
+    let indices = ClipboardHistory.filter_by_at(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
+    app_apply_clip_indices(mut st, move indices, keep)
 }
 
 /// Paste `text` into the app Switchblade was summoned over and hide. Without the Accessibility grant the
@@ -72,6 +82,28 @@ priv fn app_paste_back_text(mut st: LauncherState, host: HostHandle, text: str, 
     } else {
         host_write_clipboard(host, text)
         app_set_toast(mut st, "Copied $label", now_ns)
+    }
+}
+
+/// Paste a secret into the previous frontmost app while preserving concealed and transient clipboard
+/// markers so clipboard managers and Switchblade's own history skip it. Never writes unconcealed text.
+priv fn app_paste_back_secret(mut st: LauncherState, host: HostHandle, text: str, label: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        host_haptic(host, HapticKind.Alignment)
+        app_set_toast(mut st, "Pasted $label", now_ns)
+    } else if !host_ax_is_trusted() {
+        if host_clipboard_set_secret(host, text) {
+            host_haptic(host, HapticKind.Alignment)
+            st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+            st.dirty = true
+        } else {
+            app_secret_copy_failed_toast(mut st, now_ns)
+        }
+    } else if host_ax_paste_back_secret(host, text) {
+        host_haptic(host, HapticKind.Alignment)
+        app_hide(mut st, host)
+    } else {
+        root_copy_secret_haptic(mut st, host, text, "Copied $label", now_ns)
     }
 }
 
@@ -148,7 +180,7 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
             app_sync_live_widgets(mut st, now_s)
         }
         ViewMode.Clipboard => {
-            st.input.clip_indices = ClipboardHistory.filter_by_at(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
+            st.input.clip_indices = ClipboardHistory.filter_by_local(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
             if st.overlay.paste_deck.open { app_sync_paste_deck_scope(mut st) }
         }
         ViewMode.Emoji => app_rebuild_emoji_rows(mut st, host, now_s)
@@ -200,6 +232,7 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
     st.scroll_y = 0.0
     vs.hover_row = .None
     vs.row_flip = RootRowFlip {}
+    vs.pin_drag = PinDrag {}
 }
 
 priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_mode: ViewMode) needs { AppServices, std.sys.Clock } {
@@ -214,8 +247,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         CameraState.reset(mut st.live.cam)
     }
     if st.mode is ViewMode.Storage && !(next_mode is ViewMode.Storage) {
-        app_storage_stop(mut st, host)
-        st.storage = StorageState {}
+        app_storage_leave(mut st, host)
     }
     app_back_on_enter(mut st, next_mode)
     let from_root = st.mode is ViewMode.Root
@@ -233,7 +265,9 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     st.live.proc_from_monitor = st.mode is ViewMode.SystemMonitor && next_mode is ViewMode.Processes
     if st.mode is ViewMode.Weather || next_mode is ViewMode.Weather { weather_suggest_reset(mut st, host) }
     if st.panel.win_quicklook_open { let _ = app_quicklook_close(mut st, host) }
+    let was_onboarding = st.mode is ViewMode.Onboarding
     st.mode = next_mode
+    if was_onboarding || (next_mode is ViewMode.Onboarding) { app_sync_window_level(st, host) }
     st.panel.labs_root_expanded = false
     st.panel.reset_to_root_on_show = false
     if st.screenshots.active { app_leave_screenshots(mut st, host) }
@@ -293,10 +327,13 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ViewMode.Audio => app_audio_reload(mut st)
         ViewMode.Bluetooth => app_bluetooth_refresh(mut st, host, false)
         ViewMode.Snippets => app_snippets_refresh_clip(mut st, host)
-        ViewMode.Settings => app_refresh_permissions(mut st)
+        ViewMode.Settings => app_refresh_permissions(mut st, host, std.sys.Clock.now())
         ViewMode.AppIcon => ()
         ViewMode.Onboarding => app_onboarding_enter(mut st)
         ViewMode.Chat => {
+            st.chat.configured_model = st.overrides.ai_model.clone()
+            st.chat.picker = OcModelPicker {}
+            if st.is_live() { st.live.http.oc_pending_probe = true }
             if !st.demo && st.chat.turns.len() > 0 { ChatState.follow(mut st.chat, chat_viewport_h(st.chat)) }
         }
         ViewMode.Contacts => app_contacts_on_enter(mut st, host)
@@ -330,8 +367,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     app_plugin_root_on_hide(mut st, host)
     // A completed map can resume when the user returns from Finder.
     if st.mode is ViewMode.Storage && st.storage.request != 0 && !st.storage.cleanup.moving {
-        app_storage_stop(mut st, host)
-        st.storage = StorageState {}
+        app_storage_leave(mut st, host)
         st.mode = ViewMode.Root
     }
     st.panel.last_hidden_ns = std.sys.Clock.now()
@@ -385,15 +421,34 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                     build_actions_for_row(row, st.idx, st.catalog.usage, st.overrides, q_low, now_s, st.platform)
                 }
                 if st.platform.is_windows() {
-                    out.retain(|a: RowAction| -> bool { !(a.kind is RowActionKind.QuickLook) })
+                    let is_packaged = is_win_apps_folder_path(row.copy_text)
+                    let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
+                    out.retain(|a: RowAction| -> bool {
+                        if a.kind is RowActionKind.QuickLook { can_preview }
+                        else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
+                        else { true }
+                    })
                     for i: u64 in 0..out.len() {
                         if out[i].kind is RowActionKind.RevealInFinder {
                             out[i].title = "Show in File Explorer"
                             out[i].title_lower = "show in file explorer"
+                        } else if out[i].kind is RowActionKind.QuickLook {
+                            out[i].title = "Preview"
+                            out[i].title_lower = "preview"
                         }
                     }
                 }
-                if st.platform.is_linux() { out.retain(|a: RowAction| -> bool { !(a.kind == RowActionKind.OpenWith) }) }
+                if st.platform.is_linux() {
+                    out.retain(|a: RowAction| -> bool {
+                        !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
+                    })
+                    for i: u64 in 0..out.len() {
+                        if out[i].kind is RowActionKind.RevealInFinder {
+                            out[i].title = "Show in Folder"
+                            out[i].title_lower = "show in folder"
+                        }
+                    }
+                }
                 if row.kind is DisplayRowKind.Command && audio_is_cmd_slug(row.uri_key) {
                     if audio_parse_cmd_slug(row.uri_key) is .Some(target) {
                         if audio_target_resolve(st.live.audio.devices, target) is .Some(idx) {
@@ -405,6 +460,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                     }
                 }
                 if row.kind is DisplayRowKind.Stock || row.is_crypto_quote() { push_follow_price(mut out, st.query) }
+                push_pin_moves(mut out, st)
                 od_target = app_open_dialog_augment(st, host, row, mut out)
                 out.push(act_make(RowActionKind.OpenWidgets, "Customize Root Widgets", "square.grid.2x2", ""))
                 out
@@ -412,7 +468,11 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                 []
             }
         }
-        ViewMode.Clipboard => app_build_clipboard_actions(st)
+        ViewMode.Clipboard => {
+            let out = app_build_clipboard_actions(st)
+            if st.platform.is_linux() { out.retain(|a: RowAction| -> bool { !(a.kind is RowActionKind.QuickLook) }) }
+            out
+        }
         ViewMode.Emoji => build_emoji_mode_actions(st)
         ViewMode.Processes => build_process_view_actions(st)
         ViewMode.Camera => {
@@ -498,7 +558,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         }
         SystemAction.CopyLatestDownload => {
             let uhome = st_user_home(st)
-            let dl_dir = if uhome.len() > 0 { "${trim_trailing_slash(uhome)}/Downloads" } else { "" }
+            let dl_dir = if st.platform.is_windows() { win_downloads_dir(uhome, st.rt.win_env) } else if uhome.len() > 0 { "${trim_trailing_slash(uhome)}/Downloads" } else { "" }
             match latest_download_in_dir(dl_dir) {
                 .None => app_set_toast(mut st, "No files in Downloads", now_ns)
                 .Some((full_path, name)) => {
@@ -513,7 +573,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         }
         SystemAction.OpenLatestDownload => {
             let uhome = st_user_home(st)
-            let dl_dir = if uhome.len() > 0 { "${trim_trailing_slash(uhome)}/Downloads" } else { "" }
+            let dl_dir = if st.platform.is_windows() { win_downloads_dir(uhome, st.rt.win_env) } else if uhome.len() > 0 { "${trim_trailing_slash(uhome)}/Downloads" } else { "" }
             match latest_download_in_dir(dl_dir) {
                 .None => app_set_toast(mut st, "No files in Downloads", now_ns)
                 .Some((full_path, name)) => {

@@ -100,8 +100,10 @@ static bool cli_arg_takes_value(const char *a) {
         "--dev-session", "--shader-dir",
         "--headless-render", "--png-main", "--headless-query", "--headless-downs",
         "--headless-actions-query", "--headless-card", "--headless-timers", "--headless-camera-scan",
-        "--widgets", "--headless-ticks", "--accent", "--icon",
-        "--settings-tab", "--settings-page",
+        "--widgets", "--fallbacks", "--headless-ticks", "--accent", "--icon",
+        "--settings-tab", "--settings-page", "--onboarding-step",
+        "--weather-units", "--headless-weather", "--headless-monitor",
+        "--headless-confetti", "--confetti-seed",
         NULL
     };
     for (int i = 0; kValFlags[i]; i++) {
@@ -116,11 +118,14 @@ static bool argv_bypasses_daemon(const char *a) {
     static const char *const kBypass[] = {
         "--socket", "--allow-private", "--demo", "--no-daemon", "--oneshot",
         "--help", "-h", "--version", "-V",
-        "--motion-trace", "--explain", "--bench", "--bench-summon", "--perf", "--sheet", "--png-main",
-        "--light", "--blood", "--icon", "--accent", "--widgets",
-        "--settings-tab", "--settings-page",
+        "--motion-trace", "--explain", "--bench", "--bench-summon", "--bench-json",
+        "--bench-screens", "--bench-screens-json", "--perf", "--sheet", "--png-main",
+        "--light", "--dark", "--blood", "--icon", "--accent", "--widgets", "--fallbacks",
+        "--settings-tab", "--settings-page", "--onboarding", "--onboarding-step",
+        "--reduced-motion", "--lab-gif", "--ocr-worker",
         "--dev", "--pin-dev", "--dev-session", "--shader-dir", "--synthetic-catalog",
-        "ctl", "mcp", "ext", "extensions", "status", "state", "inspect", "screenshot",
+        "ctl", "mcp", "ext", "extensions", "gif", "ai-model", "opencode-url", "opencode-password",
+        "status", "state", "inspect", "screenshot",
         "mode", "search", "run", "toast", "active-tab", "quicklinks", "snippets",
         "logs", "pin", "reload", "reload-shaders",
         NULL
@@ -148,17 +153,29 @@ static void switchblade_linux_early_daemon_client(void) {
         i++;
     }
     const char *env_ctl = getenv("SWITCHBLADE_CONTROL_SOCK");
-    bool want_quit = false, want_show = false, want_hide = false, want_doctor = false, start_hidden = false;
+    bool want_quit = false, want_show = false, want_hide = false, want_toggle = false;
+    bool want_doctor = false, start_hidden = false;
     bool bypass = (env_ctl != NULL && env_ctl[0] != '\0');
     for (int a = 1; a < argc; a++) {
         const char *arg = argv[a];
+        if (strcmp(arg, "--") == 0) {
+            if (a + 1 < argc) bypass = true;
+            break;
+        }
         if (strcmp(arg, "--doctor") == 0 || strcmp(arg, "doctor") == 0) want_doctor = true;
         else if (strcmp(arg, "--quit") == 0 || strcmp(arg, "quit") == 0) want_quit = true;
         else if (strcmp(arg, "--show") == 0 || strcmp(arg, "show") == 0) want_show = true;
         else if (strcmp(arg, "--hide") == 0 || strcmp(arg, "hide") == 0) want_hide = true;
+        else if (strcmp(arg, "--toggle") == 0 || strcmp(arg, "toggle") == 0) want_toggle = true;
         else if (strcmp(arg, "--hidden") == 0 || strcmp(arg, "--background") == 0) start_hidden = true;
         else if (argv_bypasses_daemon(arg)) bypass = true;
-        if (cli_arg_takes_value(arg) && a + 1 < argc) a++;
+        // Hand deep links, subcommands, and aliases to main() instead of sending a bare toggle.
+        // Keep this out of argv_bypasses_daemon() so cold-launching a deep link stays single-instance.
+        else if (arg[0] != '\0' && arg[0] != '-') bypass = true;
+        if (cli_arg_takes_value(arg)) {
+            if (a + 1 < argc) a++;
+            else bypass = true;
+        }
     }
     if (want_doctor && !bypass) {
         gui2_linux_run_doctor();
@@ -178,7 +195,7 @@ static void switchblade_linux_early_daemon_client(void) {
         sb_sh_send_daemon_cmd(sp, "hide\n");
         _exit(0);
     }
-    const char *msg = start_hidden ? "ping\n" : (want_show ? "show\n" : "toggle\n");
+    const char *msg = want_toggle ? "toggle\n" : (start_hidden ? "ping\n" : (want_show ? "show\n" : "toggle\n"));
     if (sb_sh_send_daemon_cmd(sp, msg)) {
         _exit(0);
     }
@@ -245,6 +262,8 @@ void sb_sh_parse_argv(LinuxShell *s, int argc, const char *const *argv, const ch
             s->light_mode = true;
         } else if (strcmp(arg, "--hidden") == 0 || strcmp(arg, "--background") == 0) {
             s->start_hidden = true;
+        } else if (strcmp(arg, "--show") == 0 || strcmp(arg, "--toggle") == 0) {
+            s->start_hidden = false;
         } else if (strcmp(arg, "--resident") == 0) {
             resident = true;
         } else if (strcmp(arg, "--quit") == 0) {

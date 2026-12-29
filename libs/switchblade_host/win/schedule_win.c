@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <oleauto.h>
+#include <shellapi.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -721,7 +722,20 @@ static DWORD WINAPI sched_worker(LPVOID param) {
         ReleaseSRWLockExclusive(&g_sched_lock);
         size_t len = 0u;
         char *tsv = sched_fetch_outlook(days, allow_launch, &len);
-        if (!tsv && !allow_launch) continue; // Outlook closed: retain the last snapshot.
+        if (!tsv && !allow_launch) {
+            // Outlook closed: retain the last snapshot if present, otherwise report unavailable,
+            // and always post READY so callers do not stay stuck loading.
+            AcquireSRWLockShared(&g_sched_lock);
+            bool have_prev = g_sched_len > 0u;
+            ReleaseSRWLockShared(&g_sched_lock);
+            if (!have_prev) {
+                tsv = sched_unavailable_tsv(&len);
+                sched_publish(tsv, len);
+                free(tsv);
+            }
+            sched_post(host, SB_MENU_SCHEDULE_READY, 0);
+            continue;
+        }
         if (!tsv) tsv = sched_unavailable_tsv(&len);
         sched_publish(tsv, len);
         free(tsv);
@@ -941,8 +955,14 @@ uint64_t switchblade_mac_schedule_create(uint64_t host, const uint8_t *title, ui
 // Open the calendar folder in Outlook (macOS opens Calendar.app).
 // ---------------------------------------------------------------------------
 
+static bool sched_open_outlookcal(void) {
+    HINSTANCE rc = ShellExecuteW(NULL, L"open", L"outlookcal:", NULL, NULL, SW_SHOWNORMAL);
+    return (intptr_t)rc > 32;
+}
+
 static DWORD WINAPI sched_open_worker(LPVOID param) {
     (void)param;
+    bool opened = false;
     HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(co)) {
         IDispatch *app = sched_outlook_app(true);
@@ -955,20 +975,21 @@ static DWORD WINAPI sched_open_worker(LPVOID param) {
                                     : NULL;
         VariantClear(&folder_arg);
         if (folder) {
-            (void)sched_invoke(folder, L"Display", DISPATCH_METHOD, NULL, 0u, NULL);
+            opened = SUCCEEDED(sched_invoke(folder, L"Display", DISPATCH_METHOD, NULL, 0u, NULL));
             sched_release(folder);
         }
         sched_release(session);
         sched_release(app);
-        CoUninitialize();
     }
+    if (!opened) (void)sched_open_outlookcal();
+    if (SUCCEEDED(co)) CoUninitialize();
     return 0u;
 }
 
 uint64_t switchblade_mac_open_calendar_app(void) {
-    if (!sched_outlook_registered()) return 0u;
+    if (!sched_outlook_registered()) return sched_open_outlookcal() ? 1u : 0u;
     HANDLE thread = CreateThread(NULL, 0u, sched_open_worker, NULL, 0u, NULL);
-    if (!thread) return 0u;
+    if (!thread) return sched_open_outlookcal() ? 1u : 0u;
     CloseHandle(thread);
     return 1u;
 }

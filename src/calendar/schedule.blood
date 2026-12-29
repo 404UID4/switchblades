@@ -88,7 +88,7 @@ pub fn ScheduleState.new() -> ScheduleState {
 /// Honest copy for a missing local calendar provider (headline, detail).
 priv fn sched_unavailable_copy(p: Platform) -> (str, str) {
     if p is Platform.Windows {
-        ("Calendar unavailable", "Switchblade couldn't read classic Outlook's local calendar on this PC. Install or repair classic Outlook for Windows to see events, join meetings and create events.")
+        ("Calendar unavailable", "Schedule reads classic Outlook on Windows. Open Outlook or install it to view events.")
     } else {
         ("Calendar unavailable", "No local calendar provider is available on this PC.")
     }
@@ -493,7 +493,8 @@ priv fn sched_parse_tz_col(s: str) -> Option<i64> {
 pub fn ScheduleState.parse_tsv(mut sc: ScheduleState, raw: str, now_s: i64) {
     let evs: Vec<ScheduleEvent> = []
     let st = ScheduleStatus.Ready
-    for line in std.text.split(raw, "\n") {
+    for raw_line in std.text.split(raw, "\n") {
+        let line = strip_cr(raw_line)
         if line.len() == 0 { continue }
         let cols: Vec<str> = std.text.split(line, "\t")
         if cols.len() >= 2 && cols[0] == "STATUS" {

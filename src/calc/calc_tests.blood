@@ -138,6 +138,13 @@ test "format_calc_number handles integers, decimals, trimming, and negative zero
     assert format_calc_number(-2.5) == "-2.5"
     assert format_calc_number(1000000000000000.0) == "1000000000000000"
     assert format_calc_number(-1000000000000000.0) == "-1000000000000000"
+    // Large sums and products hide IEEE 754 rounding noise past 14 significant digits.
+    assert calc_matches("728836.18 - 434.87", "728401.31", "728836.18 - 434.87")
+    assert calc_matches("1234567.89 + 0.01", "1234567.9", "1234567.89 + 0.01")
+    assert calc_matches("$8,245,045.98 + $1", "8245046.98", "$8,245,045.98 + $1")
+    assert calc_matches("19999.99 * 65", "1299999.35", "19999.99 * 65")
+    assert calc_matches("72883.18 - 434.87", "72448.31", "72883.18 - 434.87")
+    assert calc_matches("123456789012.34 + 0.01", "123456789012.35", "123456789012.34 + 0.01")
 }
 
 test "raw_value and struct equality match exact IEEE f64 result" {
@@ -259,6 +266,14 @@ test "math functions, constants, factorials, squared/cubed, and prefix words" {
     assert calc_matches("round(3.5)", "4", "round(3.5)")
     assert calc_matches("min(10, 3, 7)", "3", "min(10, 3, 7)")
     assert calc_matches("max(2, 9)", "9", "max(2, 9)")
+    assert calc_matches("max(100,200,50)", "200", "max(100,200,50)")
+    assert calc_matches("max(5,100,3)", "100", "max(5,100,3)")
+    assert calc_matches("max(100,200)", "200", "max(100,200)")
+    assert calc_matches("max(100, 200, 50)", "200", "max(100, 200, 50)")
+    assert calc_matches("min(100,200,50)", "50", "min(100,200,50)")
+    assert calc_matches("max(100,min(200,300))", "200", "max(100,min(200,300))")
+    assert calc_matches("max((1,000), 500)", "1000", "max((1,000), 500)")
+    assert calc_matches("sqrt(1,000,000)", "1000", "sqrt(1,000,000)")
     assert calc_matches("pi", "3.1415926536", "pi")
     assert calc_matches("π", "3.1415926536", "π")
     assert calc_matches("2π", "6.2831853072", "2π")
@@ -346,4 +361,70 @@ test "magnitude, radix tail, what-percent, and percent-change keyword dispatch e
     assert calc_matches("percentage decrease from 100 to 80", "-20%", "percentage decrease from 100 to 80")
     assert calc_is_none("percentfrom 80 to 100")
     assert calc_is_none("% change from")
+}
+
+test "parentheses preserve percentage semantics for grouping and phrases" {
+    assert calc_matches("150 - 20%", "120", "150 - 20%")
+    assert calc_matches("150 - (20%)", "120", "150 - (20%)")
+    assert calc_matches("150 - 0.2", "149.8", "150 - 0.2")
+    assert calc_matches("150 - (0.2)", "149.8", "150 - (0.2)")
+    assert calc_matches("50% + 25%", "0.75", "50% + 25%")
+    assert calc_matches("(50%) + 25%", "0.75", "(50%) + 25%")
+    assert calc_matches("150 - (10% + 10%)", "120", "150 - (10% + 10%)")
+    assert calc_matches("150 - (10 + 10%)", "139", "150 - (10 + 10%)")
+    assert calc_matches("(20%) off 150", "120", "(20%) off 150")
+    assert calc_matches("(20%) of 150", "30", "(20%) of 150")
+    assert calc_matches("10 + (15% of 80)", "22", "10 + (15% of 80)")
+    assert calc_matches("increase 80 by (25%)", "100", "increase 80 by (25%)")
+}
+
+test "base conversions preserve exact 64-bit integer literals above 2^53" {
+    assert calc_matches("0x1FFFFFFFFFFFFF to octal", "0o377777777777777777", "0x1FFFFFFFFFFFFF to octal")
+    assert calc_matches("0x20000000000000 to octal", "0o400000000000000000", "0x20000000000000 to octal")
+    assert calc_matches("0x20000000000001 to octal", "0o400000000000000001", "0x20000000000001 to octal")
+    assert calc_matches("0x20000000000001 in hex", "0x20000000000001", "0x20000000000001 in hex")
+    assert calc_matches("0x20000000000001 in dec", "9007199254740993", "0x20000000000001 in dec")
+    assert calc_matches("-0x20000000000001 to octal", "-0o400000000000000001", "-0x20000000000001 to octal")
+    assert calc_matches("9007199254740993 in hex", "0x20000000000001", "9007199254740993 in hex")
+    assert calc_matches("0xFFFFFFFFFFFFFFFF in dec", "18446744073709551615", "0xFFFFFFFFFFFFFFFF in dec")
+    assert calc_matches("0xFFFFFFFFFFFFFFFF to octal", "0o1777777777777777777777", "0xFFFFFFFFFFFFFFFF to octal")
+    assert calc_matches("-0 in hex", "0x0", "-0 in hex")
+    assert calc_is_none("0x10000000000000000 in hex")
+    assert calc_is_none("18446744073709551616 in hex")
+    assert calc_is_none("(0x20000000000000 + 1) to octal")
+}
+
+test "compact percentage subtraction is not mistaken for a YYYY-MM date" {
+    assert calc_matches("1000-10%", "900", "1000-10%")
+    assert calc_matches("1000-11%", "890", "1000-11%")
+    assert calc_matches("1000-12%", "880", "1000-12%")
+    assert calc_matches("1000-9%", "910", "1000-9%")
+    assert calc_matches("1000-13%", "870", "1000-13%")
+    assert calc_matches("1000-10.5%", "895", "1000-10.5%")
+    assert calc_is_none("2024-11")
+    assert calc_is_none("2024-11-25")
+    assert calc_is_none("2024-11 - 2024-05")
+}
+
+test "ungrouped implicit multiplication with pi and tau evaluates" {
+    assert calc_matches("2pi", "6.2831853072", "2pi")
+    assert calc_matches("(2pi)", "6.2831853072", "(2pi)")
+    assert calc_matches("2tau", "12.5663706144", "2tau")
+    assert calc_matches("(2tau)", "12.5663706144", "(2tau)")
+    assert calc_matches("2PI", "6.2831853072", "2PI")
+    assert calc_matches("0.5tau", "3.1415926536", "0.5tau")
+    assert calc_is_none("2pie")
+    assert calc_is_none("2api")
+    assert calc_is_none("2é")
+}
+
+test "bases near one raised to exponents at or above 2^53 stay accurate" {
+    assert calc_matches("(1-2^-53)^(2^53-1)", "0.3678794412", "(1-2^-53)^(2^53-1)")
+    assert calc_matches("(1-2^-53)^(2^53)", "0.3678794412", "(1-2^-53)^(2^53)")
+    assert calc_matches("(1-2^-53)^(-2^53)", "2.7182818285", "(1-2^-53)^(-2^53)")
+    assert calc_matches("(-(1-2^-53))^(2^53)", "0.3678794412", "(-(1-2^-53))^(2^53)")
+    assert calc_matches("(-1)^(2^53-1)", "-1", "(-1)^(2^53-1)")
+    assert calc_matches("(-1)^(2^53)", "1", "(-1)^(2^53)")
+    assert calc_is_none("2^(2^53)")
+    assert calc_matches("0.5^(2^53)", "0", "0.5^(2^53)")
 }

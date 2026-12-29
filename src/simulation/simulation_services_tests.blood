@@ -14,12 +14,14 @@ pub layer Clipboard.None: Clipboard {
     fn sync(host: HostHandle) { let _ = host }
     fn read_paste_line(host: HostHandle) -> str { let _ = host; "" }
     fn read_context(host: HostHandle) -> str { let _ = host; "" }
+    fn read_context_checked(host: HostHandle) -> (str, bool) { let _ = host; ("", false) }
     fn read_script(host: HostHandle) -> str { let _ = host; "" }
     fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str { let _ = host; let _ = fmt; "" }
     fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); .None }
     fn poll_image_raw(host: HostHandle, home: str) -> Option<str> { let _ = host; let _ = home; .None }
     fn source(host: HostHandle) -> (str, str) { let _ = host; ("", "") }
     fn start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64 { let _ = host; let _ = text; let _ = cursor_back; 0 }
+    fn start_paste_secret(host: HostHandle, text: str) -> u64 { let _ = host; let _ = text; 0 }
     fn start_paste_rich(host: HostHandle, text: str, rtf: str, html: str) -> u64 { let _ = host; let _ = text; let _ = rtf; let _ = html; 0 }
     fn start_paste_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
 }
@@ -121,7 +123,7 @@ pub layer ClipboardSimStore(): ClipboardSimControl {
         std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState =>
             if !st.reject_writes && !st.reject_pastes {
                 ticket = st.next_ticket; st.next_ticket = st.next_ticket + 1
-                st.writes.push(ClipboardSimWrite { tag: tag.clone(), value: value.clone(), secret: false })
+                st.writes.push(ClipboardSimWrite { tag: tag.clone(), value: value.clone(), secret: tag == "paste_secret" })
             }
         })
         ticket
@@ -171,13 +173,15 @@ pub layer Clipboard.Sim: Clipboard needs { ClipboardSimControl } {
     fn write_file(host: HostHandle, path: str) -> bool { let _ = host; if path.len() == 0 { false } else { ClipboardSimControl.record_write("file", path, false, "", "") } }
     fn sync(host: HostHandle) { let _ = host; ClipboardSimControl.record_sync() }
     fn read_paste_line(host: HostHandle) -> str { let _ = host; ClipboardSimControl.read_text() }
-    fn read_context(host: HostHandle) -> str { let _ = host; ClipboardSimControl.read_text() }
+    fn read_context(host: HostHandle) -> str { let _ = host; clip_read_bounded(ClipboardSimControl.read_text(), CLIP_MAX_BYTES).0 }
+    fn read_context_checked(host: HostHandle) -> (str, bool) { let _ = host; clip_read_bounded(ClipboardSimControl.read_text(), CLIP_MAX_BYTES) }
     fn read_script(host: HostHandle) -> str { let _ = host; ClipboardSimControl.read_text() }
     fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str { let _ = host; ClipboardSimControl.read_rich(fmt) }
     fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); ClipboardSimControl.pop_poll_text() }
     fn poll_image_raw(host: HostHandle, home: str) -> Option<str> { let _ = host; if home.len() == 0 { .None } else { ClipboardSimControl.pop_poll_image() } }
     fn source(host: HostHandle) -> (str, str) { let _ = host; ClipboardSimControl.get_source() }
     fn start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64 { let _ = host; let _ = cursor_back; if text.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste", text) } }
+    fn start_paste_secret(host: HostHandle, text: str) -> u64 { let _ = host; if text.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_secret", text) } }
     fn start_paste_rich(host: HostHandle, text: str, rtf: str, html: str) -> u64 { let _ = host; let _ = rtf; let _ = html; if text.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_rich", text) } }
     fn start_paste_image(host: HostHandle, path: str) -> u64 { let _ = host; if path.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_image", path) } }
 }
@@ -661,4 +665,35 @@ test "top-level app_handle_key drives simulated Clipboard, Windows, and Clock on
             assert host_notify_meetings_sync(host, "")
         }
     }
+}
+
+test "source filters use only the latest app after a repeated copy" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let st = test_launcher(ViewMode.Clipboard, false)
+        st.demo = true
+        st.clipboard = ClipboardHistory.new()
+        st.clipboard.recording = true
+        let host = HostHandle { raw: 0 }
+        let raw = std.bytes.Bytes.zeroed(64)
+        let buf: [u8] = raw.slice_mut(0, 64)
+        ClipboardSimControl.set_source("org.example.alpha", "Alpha")
+        ClipboardSimControl.push_poll_text("sample")
+        app_poll_clipboard(mut st, host, mut buf)
+        assert ClipboardHistory.filter_by(st.clipboard, "from:alpha", ClipFilter.All).len() == 1
+
+        ClipboardSimControl.set_source("", "Bravo")
+        ClipboardSimControl.push_poll_text("sample")
+        app_poll_clipboard(mut st, host, mut buf)
+        assert st.clipboard.items.len() == 1
+        assert st.clipboard.items[0].src_name == "Bravo"
+        assert ClipboardHistory.filter_by(st.clipboard, "from:bravo", ClipFilter.All).len() == 1
+        assert ClipboardHistory.filter_by(st.clipboard, "from:alpha", ClipFilter.All).len() == 0
+        assert ClipboardHistory.filter_by(st.clipboard, "from:alpha from:bravo", ClipFilter.All).len() == 0
+
+        ClipboardSimControl.set_source("org.example.charlie", "")
+        ClipboardSimControl.push_poll_text("sample")
+        app_poll_clipboard(mut st, host, mut buf)
+        assert ClipboardHistory.filter_by(st.clipboard, "from:charlie", ClipFilter.All).len() == 1
+        assert ClipboardHistory.filter_by(st.clipboard, "from:bravo", ClipFilter.All).len() == 0
+    } }
 }

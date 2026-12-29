@@ -31,11 +31,15 @@ priv fn ui_setting_row_state(snap: SettingsSnapshot, row: SettingRow) -> (UiRole
         SettingRow.ClipboardHistory => (UiRole.Switch, "", Option<bool>.Some(snap.clip_recording)),
         SettingRow.ClipRetention => (UiRole.Row, snap.clip_retention.clone(), Option<bool>.None),
         SettingRow.ClipMaxItems => (UiRole.Row, snap.clip_max_items.clone(), Option<bool>.None),
+        SettingRow.ClipMaxBytes => (UiRole.Row, snap.clip_max_bytes.clone(), Option<bool>.None),
         SettingRow.ClipEnterAction => (UiRole.Row, snap.clip_enter_action.clone(), Option<bool>.None),
         SettingRow.ClipIgnoredApps => (UiRole.Row, settings_ignored_label(snap.clip_ignored_n), Option<bool>.None),
         SettingRow.ClipIgnoredPatterns => (UiRole.Row, settings_ignored_patterns_label(snap.clip_ignored_patterns_n), Option<bool>.None),
+        SettingRow.ClipIgnoreSecrets => (UiRole.Switch, "", Option<bool>.Some(snap.ignore_secrets)),
         SettingRow.LinkPreviews => (UiRole.Switch, "", Option<bool>.Some(snap.link_previews)),
         SettingRow.ClipInSearch => (UiRole.Switch, "", Option<bool>.Some(snap.clip_in_search)),
+        SettingRow.FilesInSearch => (UiRole.Switch, "", Option<bool>.Some(snap.files_in_search)),
+        SettingRow.DefaultCurrency => (UiRole.Row, snap.default_currency.clone(), Option<bool>.None),
         SettingRow.ExtensionsFolder => (UiRole.Row, EXTENSIONS_FOLDER_LABEL, Option<bool>.None),
         SettingRow.OpenCodeUrl => (UiRole.Row, snap.opencode_url_label.clone(), Option<bool>.None),
         SettingRow.OpenCodePassword => (UiRole.Row, oc_password_state_label(snap.opencode_password_set), Option<bool>.None),
@@ -56,7 +60,6 @@ priv fn ui_setting_row_state(snap: SettingsSnapshot, row: SettingRow) -> (UiRole
     }
 }
 
-
 /// The open Settings sub-view's controls: its text well, then each remove mark, `Clear`, or the
 /// recorder's listening pill. A password draft is reported only as bullets.
 priv fn ui_emit_settings_page(page: SettingsPage, mod_p: str, redact_clip: bool, hover: Option<u64>, mut els: Vec<UiElement>) {
@@ -69,6 +72,9 @@ priv fn ui_emit_settings_page(page: SettingsPage, mod_p: str, redact_clip: bool,
             for ii: u64 in 0..shown {
                 els.push(UiElement { ref_id: "settings:ignored:remove:$ii", role: UiRole.Button, label: items[start + ii].clone(), rect: settings_ignored_remove_rect(ii) })
             }
+        }
+        SettingsPage.OpenCodeUrl { editor } => {
+            els.push(UiElement { ref_id: "settings:opencode-url:input", role: UiRole.SearchBox, label: "Server URL", subtitle: editor.note.clone(), value: editor.draft.clone(), rect: settings_page_input_rect() })
         }
         SettingsPage.AiModel { editor } => {
             els.push(UiElement { ref_id: "settings:ai-model:input", role: UiRole.SearchBox, label: SettingRow.AiCommandsModel.title(), subtitle: editor.note.clone(), value: editor.draft.clone(), rect: settings_page_input_rect() })
@@ -101,6 +107,7 @@ priv fn ui_emit_settings_page(page: SettingsPage, mod_p: str, redact_clip: bool,
                 if it.on && i + 1 < on_n { els.push(UiElement { ref_id: "settings:fallback:down:$i", parent_ref: row_ref, role: UiRole.Button, label: "Move ${it.title} Down", rect: fallback_move_rect(ry, false) }) }
             }
         }
+        SettingsPage.Currency { query, sel, scroll, saved } => ui_emit_currency_page(query, sel, scroll, saved, hover, mut els)
         SettingsPage.Hyperkey { config: cfg, sel, note, platform, status } => {
             for i: u64 in 0..HYPERKEY_ROW_COUNT {
                 let row = HyperkeyRow.from_ix(i)

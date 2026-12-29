@@ -51,6 +51,12 @@ echo "=== preview_win_test ==="
   -lole32 -lwindowscodecs -luuid -lgdi32 -luser32 -ldwmapi -lshell32 -ladvapi32
 "$WORK/preview_win_test.exe"
 
+echo "=== icons_win_test ==="
+"$CC" "${CFLAGS[@]}" -DICONS_WIN_TEST_HOOKS tests/icons_win_test.c libs/switchblade_host/win/icons_win.c \
+  -o "$WORK/icons_win_test.exe" \
+  -lshell32 -lole32 -loleaut32 -luuid -lwindowscodecs -luser32 -lgdi32 -ld2d1 -ldwrite -ladvapi32 -lshlwapi
+"$WORK/icons_win_test.exe"
+
 echo "=== dict_win_tests (offline fixtures) ==="
 "$CC" "${CFLAGS[@]}" libs/switchblade_host/win/dict_win_tests.c \
   -o "$WORK/dict_win_tests.exe" -lwinhttp
@@ -67,4 +73,14 @@ echo "=== camera_win_test (host 0 synthetic, no webcam) ==="
   -lmf -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs -lole32 -ladvapi32 -lshell32 -luser32
 "$WORK/camera_win_test.exe"
 
-echo "test-win-host.sh: all 7 suites passed"
+echo "=== clip_win_test (mocked clipboard, zero real clipboard/input) ==="
+"$CC" "${CFLAGS[@]}" tests/clip_win_test.c \
+  -o "$WORK/clip_win_test.exe" \
+  -luser32 -lole32 -lwindowscodecs -ldwmapi -ladvapi32 -luuid
+"$WORK/clip_win_test.exe"
+
+echo "=== apps_win_test (apps_win + watch_win, headless) ==="
+"$CC" "${CFLAGS[@]}" -DAPPS_WIN_TEST_HOOKS -DWATCH_WIN_TEST_HOOKS -DSB_APPS_OWNS_LAUNCHERS tests/apps_win_test.c libs/switchblade_host/win/apps_win.c libs/switchblade_host/win/watch_win.c -o "$WORK/apps_win_test.exe" -lole32 -loleaut32 -luuid -lshell32 -lshlwapi -luser32 -ladvapi32 -liphlpapi -ldwmapi -lversion -lws2_32
+"$WORK/apps_win_test.exe"
+
+echo "test-win-host.sh: all 10 suites passed"

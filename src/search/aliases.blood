@@ -1,6 +1,6 @@
 /// Aliases (#178): a short word typed in Root that puts one app, command, snippet, script, extension
 /// command or quicklink first. ⌘K › Set Alias on a Root row opens a popover editor
-/// (`AliasEditorState`); Settings › General › Aliases lists every alias to edit or remove. They live
+/// (`AliasEditorState`); Settings › Search › Aliases lists every alias to edit or remove. They live
 /// in overrides.tsv as `A` rows (`OverrideStore.aliases`), one alias per item.
 namespace switchblade
 
@@ -137,6 +137,18 @@ pub fn OverrideStore.alias_owner(o: OverrideStore, alias: str) -> str {
 /// The demo aliases headless and demo runs start with: an app, a command, a snippet, a script and a quicklink.
 pub fn OverrideStore.with_demo_aliases(move o: OverrideStore) -> OverrideStore {
     OverrideStore.set_alias(mut o, "gt", "app:/Applications/Ghostty.app")
+    OverrideStore.set_alias(mut o, "cb", "cmd:clipboard")
+    OverrideStore.set_alias(mut o, "bye", "snip:;sig")
+    OverrideStore.set_alias(mut o, "myip", "script:local-ip.js")
+    OverrideStore.set_alias(mut o, "repo", "ql:gh")
+    o
+}
+
+/// Platform-aware demo aliases paired with `CatalogIndex.demo_for`; keeps `with_demo_aliases()`
+/// unchanged for macOS and existing unit tests.
+pub fn OverrideStore.with_demo_aliases_for(move o: OverrideStore, platform: Platform) -> OverrideStore {
+    if !platform.is_windows() { return OverrideStore.with_demo_aliases(move o) }
+    OverrideStore.set_alias(mut o, "wt", WIN_DEMO_TERMINAL_KEY)
     OverrideStore.set_alias(mut o, "cb", "cmd:clipboard")
     OverrideStore.set_alias(mut o, "bye", "snip:;sig")
     OverrideStore.set_alias(mut o, "myip", "script:local-ip.js")

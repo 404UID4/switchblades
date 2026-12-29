@@ -80,6 +80,16 @@ cbuffer DrawCB : register(b1) {
     uint draw_pad;
 };
 
+cbuffer FrostCB : register(b2) {
+    float4 frost_rect;
+    float2 frost_viewport_pt;
+    float  frost_radius;
+    float  frost_alpha;
+    float  frost_scale;
+    uint   frost_squircle;
+    float2 frost_step; // texel_step for blur_fs; pad (0, 0) for frosted/scroll passes
+};
+
 StructuredBuffer<QuadInst>   quads   : register(t0);
 StructuredBuffer<TriInst>    tris    : register(t1);
 StructuredBuffer<GlyphInst>  glyphs  : register(t2);
@@ -505,16 +515,16 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
     }
     // Discard unknown/custom quad kinds instead of interpreting packed params as a plain rect.
     if (q.kind != 0u) { discard; }
-    // 1. Wallace analytical Gaussian box shadow.
+    // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
     float4 out_col = float4(0.0, 0.0, 0.0, 0.0);
     float4 shadow = unpack_f16x4(q.shadow);
-    bool has_shadow = shadow.x > 0.01 && shadow.w > 0.001;
+    bool has_shadow = shadow.x > 0.01 && shadow.w > 0.001 && fill_cov < 1.0;
     if (has_shadow) {
         float2 sp = p - float2(0.0, shadow.y);
         out_col = float4(0.0, 0.0, 0.0, shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, r4, shadow.x), shadow.x, max_rad <= 0.01) * shadow.w);
     }
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
+    // 2. Partition the shared outer SDF coverage between border ring, interior fill, and exterior
+    //    shadow so outer AA is never double-counted and translucent fills stay unshadowed.
     float4 bc = float4(0.0, 0.0, 0.0, 0.0);
     float bw = unpack_f16x4(q.border).x;
     float4 ink = unpack_f16x4(q.second_ink);
@@ -523,11 +533,11 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         bc = ink * saturate(fill_cov - inner_cov);
     }
     float4 quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
-    out_col = quad_col + out_col * (1.0 - saturate(quad_col.a));
+    out_col = quad_col + out_col * (1.0 - fill_cov);
     out_col *= clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0) {
+    if (has_shadow) {
         out_col = float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a);
     }
     return out_col;
@@ -676,18 +686,46 @@ float txb_srgb_cov(float a, float ink_lin, float ink_srgb, float bg_srgb) {
     return saturate((target_lin - bg_lin) / denom);
 }
 
-// Linear-light *_sRGB coverage transfer (matches mac/shaders.metal.inc): analytical IEC 61966-2-1
-// sRGB-blend inverse across light backdrops (pol == 1) and dark backdrops (pol == 2).
-float txb_text_coverage(float cov, float luminance, uint pol) {
-    float a = saturate(cov);
-    float ink_lin = saturate(luminance);
-    float ink_srgb = txb_srgb_encode(ink_lin);
-    if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }
-    if (pol == 2u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.06); }
-    float t = smoothstep(0.35, 0.65, ink_srgb);
-    return lerp(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
+// DirectWrite grayscale coverage transfer across light (pol == 1) and dark (pol == 2) backdrops.
+// Applies grayscale enhanced contrast on dark-on-light text, blends in DirectWrite's gamma space,
+// and returns either sRGB-space alpha (srgb_alpha == true, for transparent DirectComposition where
+// dcomp_fs hands gamma-premultiplied bytes to DWM) or the linear-light *_SRGB inverse via
+// txb_srgb_cov (for opaque-backed glyphs) so both paths produce identical visual stem weight.
+float txb_gray_cov(
+    float a, float ink_lin, float ink_srgb, float bg_srgb,
+    float gamma, float inv_gamma, float ec, bool srgb_alpha
+) {
+    float ae = (ink_srgb < bg_srgb && ec > 0.0) ? ((a * (ec + 1.0)) / (a * ec + 1.0)) : a;
+    float s_denom = ink_srgb - bg_srgb;
+    if (abs(s_denom) < 0.02) { return ae; }
+    float bg_g = pow(max(bg_srgb, 1e-6), gamma);
+    float ink_g = (ink_srgb > 0.0) ? pow(max(ink_srgb, 1e-6), gamma) : 0.0;
+    float mid = lerp(bg_g, ink_g, ae);
+    float target_srgb = (mid > 0.0) ? pow(max(mid, 1e-6), inv_gamma) : 0.0;
+    float a_srgb = saturate((target_srgb - bg_srgb) / s_denom);
+    return srgb_alpha ? a_srgb : txb_srgb_cov(a_srgb, ink_lin, ink_srgb, bg_srgb);
 }
 
+float txb_text_coverage(float cov, float luminance, uint pol, float gamma, float ec, bool srgb_alpha) {
+    float a = saturate(cov);
+    float g = clamp(gamma, 1.0, 3.0);
+    float inv_g = 1.0 / g;
+    float ink_lin = saturate(luminance);
+    float ink_srgb = txb_srgb_encode(ink_lin);
+    if (pol == 1u) { return txb_gray_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g, ec, srgb_alpha); }
+    if (pol == 2u) { return txb_gray_cov(a, ink_lin, ink_srgb, 0.06, g, inv_g, ec, srgb_alpha); }
+    float t = smoothstep(0.35, 0.65, ink_srgb);
+    return lerp(
+        txb_gray_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g, ec, srgb_alpha),
+        txb_gray_cov(a, ink_lin, ink_srgb, 0.06, g, inv_g, ec, srgb_alpha),
+        t
+    );
+}
+
+// draw_pad packs DirectWrite grayscale blend params:
+//   bits  0..11: gamma * 1000 (1000..3000, 0 -> 1800)
+//   bits 12..19: grayscaleEnhancedContrast * 64 (0..255; defaults to 1.0 when gamma_milli == 0)
+//   bit  29    : emit sRGB-space alpha for non-opaque-backed DirectComposition glyphs
 float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
     float coverage_scale = 1.0;
     uint pol = inp.clip_ix >> 30u;
@@ -722,7 +760,11 @@ float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
     float4 lin = inp.color;
     float alpha = max(lin.a, 1e-6);
     float luminance = saturate(dot(lin.rgb / alpha, float3(0.2126, 0.7152, 0.0722)));
-    float boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
+    uint gamma_milli = draw_pad & 0xFFFu;
+    float gamma = (gamma_milli == 0u) ? 1.8 : ((float)gamma_milli * 0.001);
+    float ec = (gamma_milli == 0u) ? 1.0 : ((float)((draw_pad >> 12u) & 0xFFu) * (1.0 / 64.0));
+    bool srgb_alpha = (draw_pad & 0x20000000u) != 0u;
+    float boosted = txb_text_coverage(cov, luminance, pol, gamma, ec, srgb_alpha) * coverage_scale;
     if (boosted <= 0.002) { discard; }
     return lin * boosted;
 }
@@ -850,6 +892,7 @@ float4 stroke_fs(StrokeVOut inp) : SV_Target0 {
         t = (sweep == 0.0) ? 0.0 : (rel / sweep);
         // Rounded-corner ring sector (matches Metal/WGSL when end_w.y > 0).
         if (s.end_w.y > 0.0) {
+            aa = 1.15 / max(scale, 1.0);
             if (abs(sweep) < 6.28318) {
                 float along = abs(rel - 0.5 * sweep);
                 along = min(along, 6.2831853 - along);
@@ -1061,7 +1104,7 @@ float3 txb_ct_gamma_cov(float3 a, float ink_lin, float ink_srgb, float bg_srgb, 
 
 float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     float3 a = saturate(cov);
-    float g = clamp(gamma, 1.0, 2.2);
+    float g = clamp(gamma, 1.0, 3.0);
     float inv_g = 1.0 / g;
     float ink_lin = saturate(luminance);
     float ink_srgb = txb_srgb_encode(ink_lin);
@@ -1075,7 +1118,11 @@ float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     );
 }
 
-// draw_pad packs ClearType contrast in bits 0..15 (1000..2200, 0 -> 1400) and BGR order in bit 16.
+// draw_pad packs DirectWrite ClearType blend params (from IDWriteRenderingParams / GetAlphaBlendParams):
+//   bits  0..11: gamma * 1000 (1000..3000, 0 -> 1800)
+//   bits 12..19: enhancedContrast * 64 (0..255)
+//   bits 20..27: clearTypeLevel * 255 (0..255)
+//   bit  28    : BGR subpixel order
 // Paired with SrcBlend=ONE, DestBlend=INV_SRC1_COLOR, SrcBlendAlpha=ZERO, DestBlendAlpha=ONE so
 // opaque dst.a == 1.0 stays strictly 1.0 for bit-exact DirectComposition pass-through.
 GlyphCtFOut glyph_ct_fs(GlyphVOut inp) {
@@ -1095,20 +1142,209 @@ GlyphCtFOut glyph_ct_fs(GlyphVOut inp) {
         }
     }
     float3 cov = atlas_ct.SampleLevel(atlas_samp, inp.uv, 0.0).rgb;
-    if ((draw_pad & 0x10000u) != 0u) {
+    float ct_level = (float)((draw_pad >> 20u) & 0xFFu) * (1.0 / 255.0);
+    cov = lerp(cov.ggg, cov, ct_level);
+    if ((draw_pad & 0x10000000u) != 0u) {
         cov = cov.bgr;
     }
     if (max(cov.r, max(cov.g, cov.b)) <= 0.002) { discard; }
-    uint contrast = draw_pad & 0xFFFFu;
-    float gamma = (contrast == 0u) ? 1.4 : ((float)contrast * 0.001);
+    uint gamma_milli = draw_pad & 0xFFFu;
+    float gamma = (gamma_milli == 0u) ? 1.8 : ((float)gamma_milli * 0.001);
+    float ec = (float)((draw_pad >> 12u) & 0xFFu) * (1.0 / 64.0);
     float4 lin = inp.color;
     float alpha = max(lin.a, 1e-6);
-    float luminance = saturate(dot(lin.rgb / alpha, float3(0.2126, 0.7152, 0.0722)));
+    float3 straight = saturate(lin.rgb / alpha);
+    // Match DirectWrite's enhanced-contrast curve: full boost for dark/mid foregrounds (sRGB
+    // BT.601 luma <= 0.5), ramping linearly to zero at luma >= 0.75 so light-on-dark stays crisp.
+    if (ec > 0.0) {
+        float3 fg_srgb = float3(
+            txb_srgb_encode(straight.r),
+            txb_srgb_encode(straight.g),
+            txb_srgb_encode(straight.b)
+        );
+        float fg_luma = dot(fg_srgb, float3(0.299, 0.587, 0.114));
+        float k = ec * saturate((0.75 - fg_luma) * 4.0);
+        cov = (cov * (k + 1.0)) / (cov * k + 1.0);
+    }
+    float luminance = saturate(dot(straight, float3(0.2126, 0.7152, 0.0722)));
     float3 boosted = txb_ct_coverage(cov, luminance, pol, gamma) * coverage_scale;
     if (max(boosted.r, max(boosted.g, boosted.b)) <= 0.002) { discard; }
     GlyphCtFOut outf;
     // lin.rgb is already premultiplied by lin.a: lin.rgb * boosted == ink_lin * boosted * alpha.
     outf.color = float4(lin.rgb * boosted, 0.0);
     outf.mask = float4(lin.a * boosted, 1.0);
+    return outf;
+}
+
+// -----------------------------------------------------------------------------
+// Frosted backdrop & scroll-edge progressive blur (QUAD_FROST, matches Metal)
+// -----------------------------------------------------------------------------
+
+struct FullscreenVOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+static const float BLUR_WEIGHTS[5] = {
+    0.2270270270, 0.1945945946, 0.1216216216, 0.0540540541, 0.0162162162
+};
+
+FullscreenVOut fullscreen_vs(uint vid : SV_VertexID) {
+    float2 p = float2((float)((vid << 1u) & 2u), (float)(vid & 2u));
+    FullscreenVOut outv;
+    outv.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    outv.uv = float2(p.x, 1.0 - p.y);
+    return outv;
+}
+
+// One direction of a 9-tap separable Gaussian on linear-premultiplied sRGB targets.
+float4 blur_fs(FullscreenVOut inp) : SV_Target0 {
+    float4 acc = image_tex.SampleLevel(image_samp, inp.uv, 0.0) * BLUR_WEIGHTS[0];
+    [unroll]
+    for (uint i = 1u; i < 5u; i++) {
+        float2 o = frost_step * (float)i;
+        acc += (image_tex.SampleLevel(image_samp, inp.uv + o, 0.0)
+              + image_tex.SampleLevel(image_samp, inp.uv - o, 0.0)) * BLUR_WEIGHTS[i];
+    }
+    return acc;
+}
+
+struct FrostedVOut {
+    float4 pos : SV_Position;
+    float2 pt  : TEXCOORD0;
+};
+
+// Dual-source output: SV_Target0 is frosted color at coverage k, SV_Target1.a carries
+// blurred alpha so alpha blends to lerp(dst.a, blurred.a, k) instead of saturating.
+struct FrostedFOut {
+    float4 color  : SV_Target0;
+    float4 source : SV_Target1;
+};
+
+FrostedVOut frosted_vs(uint vid : SV_VertexID) {
+    float2 lo = frost_rect.xy - float2(1.0, 1.0);
+    float2 hi = frost_rect.xy + frost_rect.zw + float2(1.0, 1.0);
+    float2 pt = lerp(lo, hi, unit_quad(vid));
+    float2 vp = max(frost_viewport_pt, float2(1.0, 1.0));
+    FrostedVOut outv;
+    outv.pos = float4((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);
+    outv.pt = pt;
+    return outv;
+}
+
+float scroll_depth(float y) {
+    float t = saturate((y - frost_rect.y) / max(frost_rect.w, 1e-4));
+    return (((frost_squircle >> 1u) & 3u) == 2u) ? (1.0 - t) : t;
+}
+
+float4 scroll_filter(float2 pt, bool vertical) {
+    float2 vp = max(frost_viewport_pt, float2(1.0, 1.0));
+    float t = scroll_depth(pt.y);
+    bool chrome = frost_rect.w > 28.0;
+    float radius_pt = chrome ? (14.0 * smoothstep(0.0, 0.74, t))
+                             : (8.0 * smoothstep(0.0, 0.78, t));
+    uint sw, sh;
+    image_tex.GetDimensions(sw, sh);
+    float2 size = max(float2((float)sw, (float)sh), float2(1.0, 1.0));
+    float2 axis = vertical ? float2(0.0, 1.0) : float2(1.0, 0.0);
+    float radius = min(radius_pt * frost_alpha * dot(axis, size / vp), 128.0);
+    float2 uv = pt / vp;
+    float4 sum = image_tex.SampleLevel(image_samp, uv, 0.0);
+    if (radius <= 1.0) { return sum; }
+
+    // Read across the list boundary, never past a split or into the panel rim.
+    float2 lo = frost_rect.xy / vp + 0.5 / size;
+    float2 hi = (frost_rect.xy + frost_rect.zw) / vp - 0.5 / size;
+    if (chrome && vertical) {
+        lo.y = 8.0 / vp.y;
+        hi.y = 1.0 - lo.y;
+    }
+    hi = max(hi, lo);
+    // Compact bell (1 - x^2)^4 with paired bilinear taps on each side.
+    float weight = 1.0;
+    [loop]
+    for (float i = 1.0; i < radius; i += 2.0) {
+        float2 x = float2(i, i + 1.0) / radius;
+        float2 w = saturate(float2(1.0, 1.0) - x * x);
+        w *= w;
+        w *= w;
+        float pair = w.x + w.y;
+        float2 offset = axis * (i + w.y / max(pair, 1e-8)) / size;
+        sum += pair * (image_tex.SampleLevel(image_samp, clamp(uv + offset, lo, hi), 0.0)
+                     + image_tex.SampleLevel(image_samp, clamp(uv - offset, lo, hi), 0.0));
+        weight += 2.0 * pair;
+    }
+    return sum / weight;
+}
+
+float4 scroll_vertical_fs(FrostedVOut inp) : SV_Target0 {
+    return scroll_filter(inp.pt, true);
+}
+
+FrostedFOut frosted_fs(FrostedVOut inp) {
+    float2 vp = max(frost_viewport_pt, float2(1.0, 1.0));
+    float2 half_sz = frost_rect.zw * 0.5;
+    float2 p = inp.pt - (frost_rect.xy + half_sz);
+    float aa = 0.75 / max(frost_scale, 1.0);
+    uint grad_mode = (frost_squircle >> 1u) & 3u;
+    float d = ((frost_squircle & 8u) != 0u)
+        ? sdf_continuous(p, half_sz, frost_radius)
+        : sdf_rrect(p, half_sz, frost_radius, (frost_squircle & 1u) != 0u);
+    float cov = saturate(0.5 - d / (2.0 * aa));
+    if (grad_mode != 0u) {
+        float t = scroll_depth(inp.pt.y);
+        bool chrome = frost_rect.w > 28.0;
+        float2 side = float2(inp.pt.x - frost_rect.x, frost_rect.x + frost_rect.z - inp.pt.x);
+        float outer = chrome ? smoothstep(1.0, 6.0, (1.0 - t) * frost_rect.w) : 1.0;
+        float gk = cov * smoothstep(0.0, 8.0, min(side.x, side.y)) * outer;
+        if (chrome) {
+            float2 center = vp * 0.5;
+            float panel_d = sdf_continuous(inp.pt - center, max(center - float2(2.0, 2.0), float2(1.0, 1.0)), 20.0);
+            gk *= saturate(0.5 - panel_d / (2.0 * aa));
+        }
+        if (gk <= 0.0005) { discard; }
+        float4 b = scroll_filter(inp.pt, false);
+        float gutter_y = chrome ? (frost_rect.y + half_sz.y)
+                                : clamp(inp.pt.y, frost_rect.y + 0.5, max(frost_rect.y + frost_rect.w - 0.5, frost_rect.y + 0.5));
+        float2 gutter = float2(frost_rect.x + min(5.0, half_sz.x), gutter_y);
+        float4 glass = image_tex.SampleLevel(image_samp, gutter / vp, 0.0);
+        if (chrome) {
+            float transmission = pow(max(1.0 - smoothstep(0.0, 0.76, t), 0.0), 2.85);
+            float veil = (1.0 - transmission) * frost_alpha;
+            if (grad_mode == 2u) {
+                veil = lerp(veil, 1.0, smoothstep(0.20, 0.39, t));
+            }
+            b = lerp(b, glass, veil);
+        } else {
+            // Inset list (under filter chips or above an inline edge): dissolve
+            // into the gutter before the row reaches the scissor edge.
+            float transmission = pow(max(1.0 - smoothstep(0.0, 0.88, t), 0.0), 2.0);
+            float veil = (1.0 - transmission) * frost_alpha;
+            if (grad_mode == 2u) {
+                veil = lerp(veil, 1.0, smoothstep(0.58, 0.90, t));
+            }
+            b = lerp(b, glass, veil);
+        }
+        FrostedFOut outf;
+        outf.color = float4(b.rgb * gk, gk);
+        outf.source = float4(0.0, 0.0, 0.0, b.a);
+        return outf;
+    }
+    float k = cov * saturate(frost_alpha);
+    if (k <= 0.0005) { discard; }
+    float edge = exp(-max(-d, 0.0) / 5.0);
+    float2 across = p / max(half_sz, float2(1.0, 1.0));
+    float2 bent = inp.pt - across * (edge * 3.0);
+    float4 b = image_tex.SampleLevel(image_samp, bent / vp, 0.0);
+    // Linear sRGB (Rec. 709) luminance weights for the Windows sRGB render target.
+    float lum = dot(b.rgb, float3(0.2126, 0.7152, 0.0722));
+    float3 scattered = lerp(b.rgb, float3(lum, lum, lum), 0.28);
+    float top_t = saturate(1.0 - (inp.pt.y - frost_rect.y) / max(frost_rect.w, 1.0));
+    float frost_lift = (0.008 + 0.012 * top_t * top_t) * b.a;
+    float spec = edge * edge * (0.25 + 0.75 * saturate(-across.y)) * 0.06;
+    float3 frosted = scattered + float3(frost_lift + spec, frost_lift + spec, frost_lift + spec);
+    FrostedFOut outf;
+    outf.color = float4(frosted * k, k);
+    outf.source = float4(0.0, 0.0, 0.0, b.a);
     return outf;
 }

@@ -70,7 +70,7 @@ pub fn ViewMode.parse(raw: str) -> Option<ViewMode> {
         "processes" | "proc" | "procs" | "kill" => .Some(ViewMode.Processes), "weather" => .Some(ViewMode.Weather),
         "dictionary" | "dict" | "define" | "thesaurus" | "etymology" | "etym" => .Some(ViewMode.Dictionary),
         "timers" | "timer" | "countdown" => .Some(ViewMode.Timers), "tabs" | "tab" => .Some(ViewMode.Tabs),
-        "windows" | "window" | "win" | "switcher" => .Some(ViewMode.Windows),"menu_items" | "menu-items" | "menuitems" => .Some(ViewMode.MenuItems),
+        "windows" | "window" | "win" | "switcher" => .Some(ViewMode.Windows),"menu_items" | "menu-items" | "menuitems" | "menus" | "menu" => .Some(ViewMode.MenuItems),
         "calc-history" | "calc_history" | "calchistory" => .Some(ViewMode.CalcHistory),
         "schedule" | "calendar" | "cal" => .Some(ViewMode.Schedule), "contacts" | "contact" | "people" | "addressbook" => .Some(ViewMode.Contacts), "monitor" | "system-monitor" | "system_monitor" | "sysmon" => .Some(ViewMode.SystemMonitor), "translate" | "translator" | "translation" => .Some(ViewMode.Translate), "chat" | "opencode" | "ask" => .Some(ViewMode.Chat),
         "storage" | "disk" => .Some(ViewMode.Storage),
@@ -92,9 +92,9 @@ priv fn ctl_parse_mode(raw: str) -> Option<ViewMode> {
 @derive(Eq, Copy)
 pub enum ControlOp {
     Status, Inspect, Screenshot, LogsTail, Quit, Show, Hide, Pin, ReloadShaders, Reload, DevSet,
-    Mode, Toast, ActiveTab, Search, Run,
+    Mode, Toast, ActiveTab, Search, Run, OpenUrl, Commands,
     QuicklinksList, QuicklinksAdd, QuicklinksRemove, QuicklinksSaveTab,
-    SnippetsList, SnippetsAdd, SnippetsRemove, OpenCodeUrl, OpenCodePassword, AiModel, Unknown,
+    SnippetsList, SnippetsAdd, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel, Unknown,
 }
 
 /// Map a control request's `op` string onto the verb it names; anything else is `Unknown`.
@@ -106,10 +106,12 @@ priv fn control_parse_op(op: str) -> ControlOp {
         "pin" => ControlOp.Pin, "reload_shaders" | "reload-shaders" => ControlOp.ReloadShaders,
         "reload" => ControlOp.Reload, "dev.set" => ControlOp.DevSet, "mode" => ControlOp.Mode,
         "toast" => ControlOp.Toast, "active_tab" => ControlOp.ActiveTab, "search" => ControlOp.Search,
-        "run" => ControlOp.Run, "quicklinks.list" => ControlOp.QuicklinksList,
+        "run" => ControlOp.Run, "open_url" | "open-url" | "open" => ControlOp.OpenUrl,
+        "commands" => ControlOp.Commands, "quicklinks.list" => ControlOp.QuicklinksList,
         "quicklinks.add" => ControlOp.QuicklinksAdd, "quicklinks.remove" => ControlOp.QuicklinksRemove,
         "quicklinks.save_tab" => ControlOp.QuicklinksSaveTab, "snippets.list" => ControlOp.SnippetsList,
         "snippets.add" => ControlOp.SnippetsAdd, "snippets.remove" => ControlOp.SnippetsRemove,
+        "import" => ControlOp.Import,
         "ai_model" | "ai-model" => ControlOp.AiModel,
         "opencode_url" | "opencode-url" | "opencode.url" => ControlOp.OpenCodeUrl,
         "opencode_password" | "opencode-password" | "opencode.password" => ControlOp.OpenCodePassword,
@@ -159,10 +161,13 @@ priv fn ctl_row_kind_name(k: DisplayRowKind) -> str {
 
 priv fn ctl_rows_json(rows: Vec<DisplayRow>) -> str {
     let out: Vec<CtlRowWire> = Vec.with_capacity(rows.len())
+    let win = std.os.windows()
     for r in rows {
+        let is_path_row = r.kind is DisplayRowKind.Entry || r.kind is DisplayRowKind.App || r.kind is DisplayRowKind.Script || (r.kind is DisplayRowKind.Command && r.uri_key == DIRECT_PATH_URI_KEY)
+        let copy_text = if win && is_path_row { win_normalize_fs_path(r.copy_text) } else { r.copy_text.clone() }
         out.push(CtlRowWire {
             kind: ctl_row_kind_name(r.kind), title: r.title.clone(), subtitle: r.subtitle.clone(),
-            url: r.url.clone(), copy_text: r.copy_text.clone(), key: r.uri_key.clone(),
+            url: r.url.clone(), copy_text, key: r.uri_key.clone(),
         })
     }
     std.json.encode<Vec<CtlRowWire>>(out)
@@ -183,14 +188,30 @@ priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> 
     .None
 }
 
-priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Option<SnippetId> {
+/// Resolve a snippet selector for removal: prefer a case-insensitive keyword match over a name
+/// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
+/// ambiguous matches instead of deleting the first row.
+priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
     let low = std.text.lower(std.text.trim(kw))
+    let kw_hit: Option<SnippetId> = .None
     for s in store.items {
-        if std.text.lower(s.keyword) == low || std.text.lower(s.name) == low {
-            return .Some(s.id)
+        if s.keyword_lower.len() > 0 && s.keyword_lower == low {
+            if kw_hit is .Some { return .Err("ambiguous snippet keyword: $kw") }
+            kw_hit = .Some(s.id)
         }
     }
-    .None
+    if kw_hit is .Some(id) { return .Ok(id) }
+    let name_hit: Option<SnippetId> = .None
+    for s in store.items {
+        if s.name_lower == low {
+            if name_hit is .Some { return .Err("ambiguous snippet name: $kw") }
+            name_hit = .Some(s.id)
+        }
+    }
+    match name_hit {
+        .Some(id) => .Ok(id)
+        .None => .Err("snippet not found: $kw")
+    }
 }
 
 priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
@@ -213,6 +234,14 @@ priv struct CtlQuicklinkMutation {
     next: Vec<Quicklink> = []
     select_kw: str = ""
     toast_kw: str = ""
+    renamed: Option<(str, str)> = Option<(str, str)>.None
+}
+
+priv fn ctl_opt_str(req: std.json.Value, key: str, fallback: str) -> str {
+    match json_get(req, key) {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        _ => fallback.clone()
+    }
 }
 
 priv fn ctl_mutate_quicklinks(
@@ -224,13 +253,24 @@ priv fn ctl_mutate_quicklinks(
     host: HostHandle,
     mode: RunMode,
 ) -> CtlQuicklinkMutation needs { AppServices, std.sys.Fs } {
+    let renamed: Option<(str, str)> = .None
     let (next, select_kw, toast_kw, reply) = match op {
         ControlOp.QuicklinksAdd => {
             let kw = json_str(req, "keyword")
-            let nm_in = json_str(req, "name")
+            let orig = json_str(req, "orig_keyword")
+            let prev = if std.text.trim(orig).len() > 0 { ctl_find_quicklink(links, orig) } else { Option<Quicklink>.None }
+            let (nm_in, sym_in, app_in) = match prev {
+                .Some(old) => (
+                    ctl_opt_str(req, "name", old.name),
+                    ctl_opt_str(req, "symbol", old.symbol),
+                    ctl_opt_str(req, "app", old.app),
+                )
+                .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"))
+            }
             let nm = if std.text.trim(nm_in).len() > 0 { nm_in } else { kw.clone() }
-            let (nx, err) = quicklinks_upsert(links, json_str(req, "orig_keyword"), QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: json_str(req, "symbol"), app: json_str(req, "app") })
+            let (nx, err) = quicklinks_upsert(links, orig, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in })
             if err.len() > 0 { return CtlQuicklinkMutation { reply: ctl_err_json(err) } }
+            if prev is .Some { renamed = quicklink_rename_pair(orig, kw) }
             let rep = ctl_ok_saved_quicklink(nx, kw)
             (nx, kw, "", rep)
         }
@@ -259,7 +299,7 @@ priv fn ctl_mutate_quicklinks(
     if persist && !save_quicklink_change(home, links, next) {
         return CtlQuicklinkMutation { reply: ctl_err_json("failed to persist quicklinks") }
     }
-    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw }
+    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed }
 }
 
 /// Switch to `raw_mode` (any `ViewMode` alias or onboarding step), returning its canonical mode name.
@@ -474,11 +514,14 @@ priv fn ctl_dispatch_live(
             app_exec_ctl_root_row(mut st, mut vs, host, top, aff_q, now_ns)
             ctl_run_reply_json(snap, st.visible)
         }
+        ControlOp.OpenUrl => ctl_open_url_reply(mut st, mut vs, host, json_str(req, "url"), now_ns),
+        ControlOp.Commands => ctl_ok_json(deep_link_catalog_json(st.platform)),
         ControlOp.QuicklinksList => ctl_ok_json(ctl_quicklinks_list_json(st.catalog.quicklinks)),
         ControlOp.QuicklinksAdd | ControlOp.QuicklinksRemove | ControlOp.QuicklinksSaveTab => {
             let m = ctl_mutate_quicklinks(st.catalog.quicklinks, parsed_op, req, st.home, st.is_live(), host, st.run_mode())
             if m.ok {
                 st.catalog.quicklinks = m.next
+                if m.renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, m.select_kw) }
                 if m.toast_kw.len() > 0 && st.visible { app_set_toast(mut st, "Saved quicklink \"${m.toast_kw}\"", now_ns) }
@@ -502,6 +545,7 @@ priv fn ctl_dispatch_live(
             }
             m.reply
         }
+        ControlOp.Import => ctl_import_live(mut st, host, req, now_ns),
         ControlOp.AiModel => {
             let previous = st.overrides.ai_model.clone()
             let reply = ctl_apply_ai_model(mut st.overrides, req, st.home)
@@ -517,7 +561,7 @@ priv fn ctl_dispatch_live(
                 if st.is_live() { let url = st.overrides.opencode_url.clone(); let _ = app_oc_set_url(mut st, host, url, now_ns) }
                 if st.visible {
                     let eff = opencode_effective_url(st.overrides.opencode_url)
-                    app_set_toast(mut st, if st.overrides.opencode_url.len() > 0 { "OpenCode URL set to $eff" } else { "OpenCode URL reset to 127.0.0.1:4096" }, now_ns)
+                    app_set_toast(mut st, if st.overrides.opencode_url.len() > 0 { "OpenCode URL set to $eff" } else { "OpenCode URL reset to auto-discovery" }, now_ns)
                 }
                 st.dirty = true
             }
@@ -540,6 +584,96 @@ priv fn ctl_dispatch_live(
     }
 }
 
+priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platform) -> Vec<DisplayRow> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let q = json_str(req, "query")
+    let memo = DevToolMemo {}
+    dt_sync_memo(mut memo, q)
+    let links = merge_quicklinks_tsv(load_quicklinks_tsv_raw(home))
+    let snips = load_snippet_store(home)
+    let rates = rates_decode_cache_tsv(load_rates_cache_tsv(home)).table
+    let now_s = now_epoch_s()
+    let tz_offset_s = host_tz_offset_s()
+    let ctx = RootQueryContext {
+        now_s,
+        tz_offset_s,
+        dt_target_tz_offset_s: dt_query_target_offset_s(q, now_s, tz_offset_s),
+        platform,
+        limit: ctl_search_limit(req),
+        dt_memo: memo,
+    }
+    let saved_ov = load_override_store(home)
+    let ov = OverrideStore.new()
+    ov.fallbacks = saved_ov.fallbacks
+    ov.fallbacks_set = saved_ov.fallbacks_set
+    ov.default_currency = saved_ov.default_currency.clone()
+    build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), builtin_commands_for(platform), [],
+        links, snips.items, [], [], [], [], [], rates, UsageStore.new(), ov, q, SearchScope.Root, ctx,
+    )
+}
+
+/// POSIX 0600 mode bits for offline `ctl` advisory lock files.
+priv const CTL_LOCK_FILE_MODE: u32 = 384
+
+/// Acquire an exclusive advisory lock for offline `ctl` mutations of config file `name`.
+/// Kept under the cache directory so synced config folders stay clean, and never unlinked so
+/// concurrent writers always serialize on the same inode.
+priv fn ctl_lock_offline_config(home: str, name: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = host_cache_dir(home, "locks")
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.OsPath.from_str("$dir/$name.lock")
+    let fd = std.sys.Fs.open_mode_os(path, std.sys.OpenHow.ReadWriteCreateNoFollow, CTL_LOCK_FILE_MODE)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    fd
+}
+
+priv fn ctl_migrate_quicklink_key_offline(home: str, move pair: (str, str)) needs { Store, std.sys.Fs } {
+    let pairs: Vec<(str, str)> = [pair]
+    match host_read_config(home, "overrides.tsv") {
+        ConfigRead.Text { text } => {
+            let ov = OverrideStore.decode_tsv(text)
+            if OverrideStore.migrate_legacy_keys(mut ov, pairs) { save_override_store(home, ov) }
+        }
+        ConfigRead.Missing => {
+            let ov = OverrideStore.new()
+            if OverrideStore.migrate_legacy_keys(mut ov, pairs) { save_override_store(home, ov) }
+        }
+        ConfigRead.Failed => ()
+    }
+    let us = load_usage_store(home)
+    if UsageStore.migrate_legacy_keys(mut us, pairs) { save_usage_store(home, us) }
+}
+
+priv fn ctl_offline_mutate_quicklinks(home: str, op: ControlOp, req: std.json.Value) -> str needs { AppServices, std.sys.Fs } {
+    if home.len() == 0 {
+        return ctl_mutate_quicklinks(merge_quicklinks_tsv(""), op, req, home, true, HostHandle { raw: 0 }, RunMode.Live).reply
+    }
+    let lock_fd = try { ctl_lock_offline_config(home, "quicklinks.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock quicklinks")
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let links = merge_quicklinks_tsv(load_quicklinks_tsv_raw(home))
+    let m = ctl_mutate_quicklinks(links, op, req, home, true, HostHandle { raw: 0 }, RunMode.Live)
+    if m.ok {
+        if m.renamed is .Some(pair) { ctl_migrate_quicklink_key_offline(home, move pair) }
+    }
+    m.reply
+}
+
+priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
+    if home.len() == 0 {
+        return ctl_mutate_snippets(load_snippet_store(home), op, req, home, true).reply
+    }
+    let lock_fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let snips = load_snippet_store(home)
+    if snips.read_failed { return ctl_err_json("Could not read snippets") }
+    ctl_mutate_snippets(move snips, op, req, home, true).reply
+}
+
 /// Offline control fallback when Switchblade.app is not running: config-backed quicklinks/snippets, OpenCode URL/password, active browser tab, and status.
 priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let req = json_parse(raw_json) ?? return ctl_err_json("invalid json request")
@@ -549,18 +683,22 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         ControlOp.Status => {
             let links = merge_quicklinks_tsv(load_quicklinks_tsv_raw(home))
             let snips = load_snippet_store(home)
-            ctl_ok_json("{\"running\":false,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"visible\":false,\"mode\":\"root\",\"quicklinks\":${links.len()},\"snippets\":${snips.items.len()}}")
+            let snips_json = if snips.read_failed { "null" } else { "${snips.items.len()}" }
+            ctl_ok_json("{\"running\":false,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"visible\":false,\"mode\":\"root\",\"quicklinks\":${links.len()},\"snippets\":$snips_json}")
         }
         ControlOp.ActiveTab => ctl_ok_encode(ctl_active_tab_wire(host_read_active_browser_tab(HostHandle { raw: 0 }, RunMode.Live))),
         ControlOp.QuicklinksList => ctl_ok_json(ctl_quicklinks_list_json(merge_quicklinks_tsv(load_quicklinks_tsv_raw(home)))),
         ControlOp.QuicklinksAdd | ControlOp.QuicklinksRemove | ControlOp.QuicklinksSaveTab => {
-            let links = merge_quicklinks_tsv(load_quicklinks_tsv_raw(home))
-            ctl_mutate_quicklinks(links, parsed_op, req, home, true, HostHandle { raw: 0 }, RunMode.Live).reply
+            ctl_offline_mutate_quicklinks(home, parsed_op, req)
         }
-        ControlOp.SnippetsList => ctl_ok_json(ctl_snippets_list_json(load_snippet_store(home))),
+        ControlOp.SnippetsList => {
+            let snips = load_snippet_store(home)
+            if snips.read_failed { ctl_err_json("Could not read snippets") } else { ctl_ok_json(ctl_snippets_list_json(snips)) }
+        }
         ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
-            ctl_mutate_snippets(load_snippet_store(home), parsed_op, req, home, true).reply
+            ctl_offline_mutate_snippets(home, parsed_op, req)
         }
+        ControlOp.Import => ctl_import_offline(home, req),
         ControlOp.AiModel => {
             let ov = match host_read_config(home, "overrides.tsv") {
                 ConfigRead.Text { text } => OverrideStore.decode_tsv(text)
@@ -578,24 +716,13 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
             let (_, _, _, reply) = ctl_apply_opencode_password(home, req, true)
             reply
         }
-        ControlOp.Search => {
-            let q = json_str(req, "query")
-            let memo = DevToolMemo {}
-            dt_sync_memo(mut memo, q)
-            let links = merge_quicklinks_tsv(load_quicklinks_tsv_raw(home))
-            let snips = load_snippet_store(home)
-            let rates = rates_decode_cache_tsv(load_rates_cache_tsv(home)).table
-            let ctx = RootQueryContext { now_s: now_epoch_s(), tz_offset_s: 0, limit: ctl_search_limit(req), dt_memo: memo }
-            let rows = build_root_rows_borrowed(
-                CatalogIndex.new(), SearchIndex.from_entries([]), builtin_commands(), [],
-                links, snips.items, [], [], [], [], [], rates, UsageStore.new(), OverrideStore.new(), q, SearchScope.Root, ctx,
-            )
-            ctl_ok_json(ctl_rows_json(rows))
-        }
+        ControlOp.Search => ctl_ok_json(ctl_rows_json(ctl_offline_search_rows(home, req, Platform.detect()))),
+        ControlOp.Commands => ctl_ok_json(deep_link_catalog_json(Platform.detect())),
         ControlOp.Inspect | ControlOp.Screenshot | ControlOp.LogsTail | ControlOp.Quit
             | ControlOp.Show | ControlOp.Hide | ControlOp.Pin | ControlOp.Reload | ControlOp.ReloadShaders | ControlOp.DevSet
-            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.Unknown => {
-            ctl_err_json("Switchblade is not running — launch Switchblade.app or --headless-daemon to run '$op_str'")
+            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl | ControlOp.Unknown => {
+            let app = if std.os.macos() { "Switchblade.app" } else { "Switchblade" }
+            ctl_err_json("Switchblade is not running — launch $app or --headless-daemon to run '$op_str'")
         }
     }
 }

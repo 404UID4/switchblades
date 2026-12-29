@@ -208,14 +208,15 @@ test "Linux builtin commands, programs, and fallback toasts have zero macOS leak
 
 test "Linux Settings rows, sections, snapshot labels, and rendered text runs have zero macOS leaks" {
     let rows = settings_visible_rows_for("", Platform.Linux)
-    assert rows.len() == 27
+    assert rows.len() == 32
     for kept in [
         SettingRow.WindowGaps, SettingRow.Accent, SettingRow.UiScale, SettingRow.LabsFocusedSearch, SettingRow.Widgets, SettingRow.Aliases, SettingRow.FallbackCommands,
         SettingRow.ClipboardHistory, SettingRow.ClipRetention,
-        SettingRow.ClipMaxItems, SettingRow.ClipEnterAction, SettingRow.ClipIgnoredApps, SettingRow.ClipIgnoredPatterns, SettingRow.LinkPreviews, SettingRow.ClipInSearch,
+        SettingRow.ClipMaxItems, SettingRow.ClipMaxBytes, SettingRow.ClipEnterAction, SettingRow.ClipIgnoredApps, SettingRow.ClipIgnoredPatterns, SettingRow.ClipIgnoreSecrets, SettingRow.LinkPreviews, SettingRow.ClipInSearch,
         SettingRow.ExtensionsFolder, SettingRow.OpenCodeUrl, SettingRow.OpenCodePassword, SettingRow.OpenCodeCliHint, SettingRow.AiCommandsModel,
         SettingRow.AutoUpdates, SettingRow.CheckUpdates, SettingRow.SendFeedback,
         SettingRow.LabsExpandMotion, SettingRow.LabsHideRowTypes, SettingRow.LabsInlineGhost,
+        SettingRow.Appearance, SettingRow.FilesInSearch, SettingRow.DefaultCurrency,
     ] {
         assert has_setting_row(rows, kept)
     }
@@ -228,9 +229,9 @@ test "Linux Settings rows, sections, snapshot labels, and rendered text runs hav
     }
 
     let secs = settings_sections_for(Platform.Linux)
-    assert secs.len() == 7
-    assert secs[0].title() == "General" && secs[1].title() == "Appearance" && secs[2].title() == "Clipboard"
-    assert secs[3].title() == "Extensions" && secs[4].title() == "OpenCode" && secs[5].title() == "Updates" && secs[6].title() == "Labs"
+    assert secs.len() == 9
+    assert secs[0].title() == "General" && secs[1].title() == "Search" && secs[2].title() == "Appearance" && secs[3].title() == "Hotkeys" && secs[4].title() == "Clipboard"
+    assert secs[5].title() == "Extensions" && secs[6].title() == "OpenCode" && secs[7].title() == "Updates" && secs[8].title() == "Labs"
     assert settings_visible_rows_for("spotlight", Platform.Linux).len() == 0
     assert settings_visible_rows_for("dock", Platform.Linux).len() == 0
 
@@ -238,7 +239,7 @@ test "Linux Settings rows, sections, snapshot labels, and rendered text runs hav
     st.platform = Platform.Linux
     st.catalog.cmds = builtin_commands_for(Platform.Linux)
     let snap = settings_snapshot(st)
-    assert snap.rows.len() == 4 && snap.tabs.len() == 7
+    assert snap.rows.len() == 2 && snap.tabs.len() == 9
     assert !has_macos_leak(snap.summon_hotkey)
 
     for r in rows {
@@ -266,7 +267,7 @@ test "Linux Settings rows, sections, snapshot labels, and rendered text runs hav
             tab_rows = tab_rows + tab_snap.rows.len()
             render_settings_view(mut vs, tab_snap, "", 0.0, FrameOptions { mode: ViewMode.Settings }, 0, 0.0, GlassConfig {}, "", full)
         }
-        assert tab_rows == 27
+        assert tab_rows == 32
         render_settings_page_view(mut vs, proof_settings_page("ignored-apps"), "", full, GlassConfig {})
         render_settings_page_view(mut vs, SettingsPage.Aliases { items: [AliasListItem { alias: "gt", key: "app:/opt/ghostty", title: "Ghostty", symbol: "terminal" }], sel: 0, scroll: 0.0 }, "", full, GlassConfig {})
         let alias_pop = ActionsMenuState { open: true, alias_ed: AliasEditorState { active: true, key: "app:/opt/ghostty", title: "Ghostty", symbol: "terminal", current: "gt", draft: "gt", cursor: 2 } }
@@ -424,8 +425,8 @@ test "macOS command and settings catalogs preserve every macOS feature unchanged
     }
     let (mac_lock_prog, _) = cmd_program_for(SystemAction.LockScreen, Platform.MacOS)
     assert mac_lock_prog == "/usr/bin/osascript"
-    assert settings_visible_rows_for("", Platform.MacOS).len() == 45
-    assert settings_sections_for(Platform.MacOS).len() == 9
+    assert settings_visible_rows_for("", Platform.MacOS).len() == 49
+    assert settings_sections_for(Platform.MacOS).len() == 10
 }
 
 test "Windows calendar commands and local contact settings" {
@@ -461,7 +462,7 @@ test "Windows calendar commands and local contact settings" {
     assert settings_visible_rows_for("auto-expand", p) == [SettingRow.SnippetsAutoExpand]
     assert has_setting_row(rows, SettingRow.MeetingNotifications)
     let secs = settings_sections_for(p)
-    assert secs.len() == 9 && secs[6] == SettingsSection.Permissions
+    assert secs.len() == 10 && secs[7] == SettingsSection.Permissions
 }
 
 test "platform detection matches the compiler target without filesystem access" {
@@ -544,6 +545,7 @@ test "Windows offers native session, app and window commands while omitting unsu
     }
     let rows = settings_visible_rows_for("", p)
     assert has_setting_row(rows, SettingRow.ClipboardHistory)
+    assert has_setting_row(rows, SettingRow.ClipMaxBytes)
     assert has_setting_row(rows, SettingRow.ClipInSearch)
     assert has_setting_row(rows, SettingRow.MenuBarIcon)
     assert has_setting_row(rows, SettingRow.SummonHotkey)
@@ -560,6 +562,17 @@ test "Windows offers native session, app and window commands while omitting unsu
     assert !has_setting_row(rows, SettingRow.Accessibility)
     assert SettingRow.CmdTabSwitcher.title_for(p) == "Replace Alt+Tab Switcher"
     assert SettingRow.MenuBarIcon.title_for(p) == "Show Tray Icon"
+    assert SettingRow.LoginItem.title_for(p) == "Start with Windows"
+    assert SettingRow.ClipEnterAction.title_for(p) == "Enter Key"
+    assert SettingRow.LoginItem.title_for(Platform.MacOS) == "Launch at Login"
+    assert SettingRow.ClipEnterAction.title_for(Platform.MacOS) == "Return Key"
+    assert extensions_folder_label(p) == "%USERPROFILE%\\.config\\switchblade\\extensions"
+    assert extensions_folder_label(Platform.MacOS) == "~/.config/switchblade/extensions"
+    assert oc_path_basename("C:\\Users\\Ada\\repo\\") == "repo"
+    assert oc_path_basename("C:\\Users\\Ada\\repo") == "repo"
+    assert oc_path_basename("/home/ada/repo/") == "repo"
+    assert oc_path_basename("\\\\") == ""
+    assert ViewMode.parse("menus") is .Some(ViewMode.MenuItems)
 }
 
 test "Windows onboarding uses the active summon shortcut and skips macOS permissions" {
@@ -571,11 +584,16 @@ test "Windows onboarding uses the active summon shortcut and skips macOS permiss
         vs.linux_keys = true
         let _ = render_onboarding_view(mut vs, st, FrameOptions { mode: ViewMode.Onboarding, headless: true }, ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H })
         let text = bytes_into_str(vs.text)
-        assert text.contains("Alt+Space")
+        assert text.contains("Alt+Space") && text.contains("Ctrl+Space")
         assert !text.contains("compositor") && !has_macos_leak(text)
+        let deploy_els: Vec<UiElement> = []
+        ui_onboarding_elements(st, mut deploy_els)
+        let has_opt = for e in deploy_els { if e.ref_id == "onboarding:hotkey:opt" && e.label == "Alt+Space" && e.selected { break true } } else { false }
+        let has_cmd = for e in deploy_els { if e.ref_id == "onboarding:hotkey:cmd" && e.label == "Ctrl+Space" && !e.selected { break true } } else { false }
+        assert has_opt && has_cmd
         st.onboarding.ix = 1
         assert !(st.onb_step() is OnbStep.Permissions)
-        // Windows gets the App Icon finish chips on the last page, without macOS's hotkey choice.
+        // Windows gets the App Icon finish chips on the last page.
         st.onboarding.ix = 2
         let els: Vec<UiElement> = []
         ui_onboarding_elements(st, mut els)
@@ -606,6 +624,73 @@ test "Windows OpenDictionary enters the view instead of the unavailable toast" {
             app_run_system_action(mut st, mut vs, host, SystemAction.OpenDictionary, 1000)
             assert st.mode is ViewMode.Dictionary
             assert !std.text.contains(st.overlay.toast, "Unavailable")
+        }
+    }
+}
+
+test "keycap labels strip trailing plus, translate Windows keys, and order Windows modifiers" {
+    assert view_key_label(true, "Ctrl+") == "Ctrl"
+    assert view_key_label(true, "+") == "+"
+    assert view_key_label(true, "⎋") == "Esc"
+    assert view_key_label(false, "⎋") == "⎋"
+    assert view_key_label(false, "⌘") == "⌘"
+    assert footer_actions_hint_for(Platform.Windows).keys[0] == "Ctrl"
+    assert footer_actions_hint_for(Platform.MacOS).keys[0] == "⌘"
+    if std.os.windows() {
+        assert view_key_label(true, "⇥") == "Tab"
+        assert view_key_label(true, "↵") == "Enter"
+        assert view_key_label(true, "⌫") == "Backspace"
+        let ordered = view_order_keycaps(true, ["⌥", "⌘", "⌫"])
+        assert ordered.len() == 3 && ordered[0] == "⌘" && ordered[1] == "⌥" && ordered[2] == "⌫"
+        let all_mods = view_order_keycaps(true, ["⇧", "⌥", "⌘", "⌃", "K"])
+        assert all_mods[0] == "⌃" && all_mods[1] == "⌘" && all_mods[2] == "⌥" && all_mods[3] == "⇧" && all_mods[4] == "K"
+    }
+    let mac_order = view_order_keycaps(false, ["⌥", "⌘", "⌫"])
+    assert mac_order[0] == "⌥" && mac_order[1] == "⌘" && mac_order[2] == "⌫"
+}
+
+test "Linux omits macOS System Settings panes and maps Shift keycap" {
+    assert settings_panes_for(Platform.Linux).len() == 0
+    assert settings_panes_for(Platform.MacOS).len() > 0
+    assert view_key_label(true, "⌘") == "Ctrl"
+    assert view_key_label(true, "⌥") == "Alt"
+    assert view_key_label(true, "⇧") == "Shift"
+    assert view_key_label(false, "⇧") == "⇧"
+}
+
+test "Windows Run as Administrator toasts in demo mode and stays blocked from general URL allowlists" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let runas = "switchblade-runas:C:\\Windows\\System32\\notepad.exe"
+            assert !open_url_allowed(runas)
+            assert !app_url_path_allowed(runas)
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            vs.linux_keys = true
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.Windows
+            st.visible = true
+            let exe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            st.rows = [DisplayRow { kind: DisplayRowKind.App, title: "Windows PowerShell", subtitle: "", kind_label: "Application", copy_text: exe.clone(), uri_key: "app:$exe" }]
+            st.selected = 0
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD | MOD_SHIFT, 1000)
+            assert st.overlay.toast == "Run as Administrator (demo)"
+            assert st.visible
+
+            app_clear_toast(mut st)
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 1100)
+            assert st.overlay.actions.open
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD | MOD_SHIFT, 1200)
+            assert !st.overlay.actions.open
+            assert st.overlay.toast == "Run as Administrator (demo)"
+
+            app_clear_toast(mut st)
+            let pkg = "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+            st.rows = [DisplayRow { kind: DisplayRowKind.App, title: "Notepad", subtitle: "", kind_label: "Application", copy_text: pkg.clone(), uri_key: "app:$pkg" }]
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.RunAsAdmin, 1300)
+            assert st.overlay.toast == ""
         }
     }
 }

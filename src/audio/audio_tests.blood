@@ -15,6 +15,17 @@ test "audio TSV parses volume, mute and one row per device direction" {
     assert a.volume_pct == 100 && a.muted && !a.has_volume && a.devices.len() == 0
 }
 
+test "audio TSV strips trailing CR on CRLF lines for volume, legacy names and UID hashes" {
+    let a = AudioState.new()
+    let uid = std.text.repeat("a", AUDIO_UID_HASH_LEN)
+    let raw = "VOL\t55\t0\t1\r\nDEV\t11\tout\t1\tusb\tDesk Speakers\r\nDEV\t12\tin\t1\tusb\tUSB Mic\t$uid\r\n\r\n"
+    AudioState.parse_tsv(mut a, raw)
+    assert a.volume_pct == 55 && !a.muted && a.has_volume
+    assert a.devices.len() == 2
+    assert a.devices[0].name == "Desk Speakers" && a.devices[0].uid_hash == ""
+    assert a.devices[1].name == "USB Mic" && a.devices[1].uid_hash == uid
+}
+
 test "audio transports map every wire word and fall back to Other" {
     assert audio_transport_from_wire("builtin") is AudioTransport.BuiltIn
     assert audio_transport_from_wire("airplay") is AudioTransport.AirPlay
@@ -140,7 +151,14 @@ test "Screen OCR records parse to copied text, empty or cancelled" {
     if screen_ocr_parse("OK\tHello\nWorld") is ScreenOcrResult.Copied { text } {
         assert text == "Hello\nWorld"
     }
-    assert screen_ocr_parse("ERROR") is ScreenOcrResult.Failed
+    assert screen_ocr_parse("ERROR") is ScreenOcrResult.Failed { .. }
+    if screen_ocr_parse("ERROR\n") is ScreenOcrResult.Failed { reason } {
+        assert reason == ""
+    }
+    assert screen_ocr_parse("ERROR\tInstall tesseract to use Screen OCR") is ScreenOcrResult.Failed { .. }
+    if screen_ocr_parse("ERROR\tInstall tesseract to use Screen OCR\n") is ScreenOcrResult.Failed { reason } {
+        assert reason == "Install tesseract to use Screen OCR"
+    }
     assert screen_ocr_parse("EMPTY\n") is ScreenOcrResult.Empty
     assert screen_ocr_parse("CANCEL\n") is ScreenOcrResult.Cancelled
     assert screen_ocr_parse("") is ScreenOcrResult.Cancelled
@@ -257,6 +275,27 @@ test "Audio click glides, drag follows sub-percent motion without rewriting, and
             app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, a: 'k', mods: MOD_CMD, ..host_event_zero() }, 109)
             app_dispatch_event(mut st, mut vs, host, drag, 110)
             assert st.overlay.actions.open && st.live.audio.volume_pct == 50
+        }
+    }
+}
+
+test "live app_audio_reload and app_audio_on_ready ignore an empty not-yet-ready snapshot" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            assert st.is_live() && !st.live.audio.loaded
+            st.dirty = false
+            app_audio_reload(mut st)
+            assert !st.live.audio.loaded && st.live.audio.devices.len() == 0 && !st.dirty
+
+            AudioState.parse_tsv(mut st.live.audio, "VOL\t42\t0\t1\nDEV\t71\tout\t1\tusb\tStudio Display Speakers\n")
+            st.dirty = false
+            app_audio_reload(mut st)
+            assert st.live.audio.loaded && st.live.audio.volume_pct == 42 && st.live.audio.devices.len() == 1 && !st.dirty
+
+            app_audio_on_ready(mut st, host)
+            assert st.live.audio.loaded && st.live.audio.volume_pct == 42 && st.live.audio.devices.len() == 1 && !st.dirty
         }
     }
 }

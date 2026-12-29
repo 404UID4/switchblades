@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "gui2_linux.h"
+#include "text_linux_atlas.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +14,24 @@
 
 #define FONT_SLOTS 96u
 #define GLYPH_CAP  8192u
+
+// Per-codepoint Fontconfig fallback + built-in Cairo A8 keycap symbols (text_linux_fallback.c).
+bool   sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face_index);
+int8_t sb_text_dyn_fb_intern(char (*paths)[512], int *indices, uint32_t *io_count, uint32_t cap, const char *path, int face_index);
+bool  sb_text_has_builtin_symbol(uint32_t cp);
+float sb_text_builtin_symbol_advance(uint32_t cp, float em_px);
+bool  sb_text_raster_builtin_symbol(uint32_t cp, uint32_t w, uint32_t h, uint8_t *dst);
+
+#define DYN_FB_MAX   16u
+#define DYN_FB_CACHE 128u
+#define DYN_FB_WKEY  239u // 239..254 reserved for dynamic Fontconfig fallbacks; 255 is fallback_reg
+#define BUILTIN_GID_FLAG (1u << 21)
+
+typedef struct {
+    uint32_t cp;
+    int8_t   path_ix; // -1 = none found, 0..DYN_FB_MAX-1 = index in dyn_fb_paths
+    bool     used;
+} CpFallbackEntry;
 
 // TextRun.face slots, matching libs/ui/mac/metal_mac.m: 0..3 regular..bold, 4 mono, 5 light,
 // 6 regular with tabular figures, 7 italic, 8 medium italic, 9 serif, 10 serif semibold,
@@ -66,10 +84,15 @@ struct Gui2LinuxText {
     char         serif_bold[512];
     char         serif_ital[512];
     char         fallback_reg[512];
+    char         dyn_fb_paths[DYN_FB_MAX][512];
+    int          dyn_fb_indices[DYN_FB_MAX];
+    uint32_t     dyn_fb_count;
+    CpFallbackEntry cp_cache[DYN_FB_CACHE];
     FontSlot     fonts[FONT_SLOTS];
     uint64_t     lru_tick;
     GlyphEntry   glyphs[GLYPH_CAP];
     uint8_t     *atlas;
+    uint32_t     atlas_dim;
     uint32_t     pen_x, pen_y, shelf_h;
     bool         dirty;
     bool         reset_pending;
@@ -133,26 +156,27 @@ Gui2LinuxText *gui2_linux_text_create(void) {
             if (access((dst), R_OK) == 0) _ok = true; else (dst)[0] = 0; \
         } _ok; })
     if (!TRY_BUNDLED(t->sans_reg, "Inter-Regular.otf") && !TRY_BUNDLED(t->sans_reg, "Inter-Regular.ttf") &&
-        !fc_find("Inter:weight=regular", t->sans_reg, sizeof(t->sans_reg))) {
+        !fc_find("Inter,sans-serif:weight=regular", t->sans_reg, sizeof(t->sans_reg))) {
         fc_find("sans-serif:weight=regular", t->sans_reg, sizeof(t->sans_reg));
     }
     if (!TRY_BUNDLED(t->sans_med, "Inter-Medium.otf") && !TRY_BUNDLED(t->sans_med, "Inter-Medium.ttf") &&
-        !fc_find("Inter:weight=medium", t->sans_med, sizeof(t->sans_med))) {
+        !fc_find("Inter,sans-serif:weight=medium", t->sans_med, sizeof(t->sans_med))) {
         snprintf(t->sans_med, sizeof(t->sans_med), "%s", t->sans_reg);
     }
     if (!TRY_BUNDLED(t->sans_semi, "Inter-SemiBold.otf") && !TRY_BUNDLED(t->sans_semi, "Inter-SemiBold.ttf") &&
-        !fc_find("Inter:weight=semibold", t->sans_semi, sizeof(t->sans_semi))) {
-        if (!fc_find("Inter:weight=bold", t->sans_semi, sizeof(t->sans_semi)))
+        !fc_find("Inter,sans-serif:weight=semibold", t->sans_semi, sizeof(t->sans_semi))) {
+        if (!fc_find("Inter,sans-serif:weight=bold", t->sans_semi, sizeof(t->sans_semi)))
             snprintf(t->sans_semi, sizeof(t->sans_semi), "%s", t->sans_reg);
     }
     if (!TRY_BUNDLED(t->sans_bold, "Inter-Bold.otf") && !TRY_BUNDLED(t->sans_bold, "Inter-Bold.ttf") &&
-        !fc_find("Inter:weight=bold", t->sans_bold, sizeof(t->sans_bold))) {
+        !fc_find("Inter,sans-serif:weight=bold", t->sans_bold, sizeof(t->sans_bold))) {
         snprintf(t->sans_bold, sizeof(t->sans_bold), "%s", t->sans_semi);
     }
+    // Include generic monospace in the same pattern: FcFontMatch always succeeds and would
+    // otherwise resolve a missing JetBrains Mono to the proportional sans-serif default.
     if (!TRY_BUNDLED(t->mono_reg, "JetBrainsMono-Regular.ttf") &&
-        !fc_find("JetBrains Mono:weight=regular", t->mono_reg, sizeof(t->mono_reg))) {
-        if (!fc_find("monospace:weight=regular", t->mono_reg, sizeof(t->mono_reg)))
-            snprintf(t->mono_reg, sizeof(t->mono_reg), "%s", t->sans_reg);
+        !fc_find("JetBrains Mono,monospace:weight=regular", t->mono_reg, sizeof(t->mono_reg))) {
+        snprintf(t->mono_reg, sizeof(t->mono_reg), "%s", t->sans_reg);
     }
     if (!TRY_BUNDLED(t->sans_ital, "Inter-Italic.otf") && !TRY_BUNDLED(t->sans_ital, "Inter-Italic.ttf") &&
         !fc_find("Inter:weight=regular:slant=italic", t->sans_ital, sizeof(t->sans_ital))) {
@@ -178,15 +202,15 @@ Gui2LinuxText *gui2_linux_text_create(void) {
     if (!fc_find("DejaVu Sans:weight=regular", t->fallback_reg, sizeof(t->fallback_reg))) {
         snprintf(t->fallback_reg, sizeof(t->fallback_reg), "%s", t->sans_reg);
     }
-    t->atlas = (uint8_t *)calloc((size_t)GUI2_LINUX_GLYPH_ATLAS_DIM * GUI2_LINUX_GLYPH_ATLAS_DIM, 1);
+    // Atlas is allocated lazily on the first rasterized glyph (512x512, doubling up to 2048x2048).
     t->hb_buf = hb_buffer_create();
-    if (!t->atlas || !t->hb_buf) { gui2_linux_text_destroy(t); return NULL; }
-    t->pen_x = 1; t->pen_y = 1; t->shelf_h = 0; t->dirty = true;
+    if (!t->hb_buf) { gui2_linux_text_destroy(t); return NULL; }
+    t->pen_x = 1; t->pen_y = 1; t->shelf_h = 0; t->dirty = false;
     return t;
 }
 
 static void text_atlas_reset(Gui2LinuxText *t) {
-    memset(t->atlas, 0, (size_t)GUI2_LINUX_GLYPH_ATLAS_DIM * GUI2_LINUX_GLYPH_ATLAS_DIM);
+    if (t->atlas && t->atlas_dim > 0u) memset(t->atlas, 0, (size_t)t->atlas_dim * t->atlas_dim);
     memset(t->glyphs, 0, sizeof(t->glyphs));
     t->pen_x = 1u;
     t->pen_y = 1u;
@@ -214,11 +238,14 @@ static inline bool face_is_italic(uint8_t face) {
     return face == FACE_ITALIC || face == FACE_ITALIC_MEDIUM || face == FACE_SERIF_ITALIC;
 }
 
-static FontSlot *get_font(Gui2LinuxText *t, uint16_t size_milli, uint8_t weight, float scale, bool fallback) {
+static FontSlot *get_font_slot(Gui2LinuxText *t, uint16_t size_milli, uint8_t weight, float scale, uint8_t wkey_override, const char *path_override, int face_index) {
+    bool fallback = (path_override != NULL);
     float pt = (float)size_milli / 16.0f;
     if (pt < 6.0f) pt = 6.0f;
-    uint32_t px_q4 = (uint32_t)fmaxf(64.0f, roundf(pt * scale * 4.0f));
-    uint8_t wkey = fallback ? 255u : weight;
+    float sc = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+    // Quarter-pixel font size (16 q4 = 4 px floor so 1x and 0.9x UI text keeps its real pt size).
+    uint32_t px_q4 = (uint32_t)fmaxf(16.0f, roundf(pt * sc * 4.0f));
+    uint8_t wkey = fallback ? wkey_override : (weight < DYN_FB_WKEY ? weight : 0u);
     uint64_t key = ((uint64_t)px_q4 << 8) | (uint64_t)wkey;
 
     uint32_t empty_ix = FONT_SLOTS, lru_ix = 0;
@@ -240,7 +267,7 @@ static FontSlot *get_font(Gui2LinuxText *t, uint16_t size_milli, uint8_t weight,
     }
 
     const char *path = t->sans_reg;
-    if (fallback) path = t->fallback_reg;
+    if (fallback) path = path_override;
     else if (weight == FACE_MONO) path = t->mono_reg;
     else if (weight == 3u) path = t->sans_bold;
     else if (weight == 2u) path = t->sans_semi;
@@ -252,7 +279,7 @@ static FontSlot *get_font(Gui2LinuxText *t, uint16_t size_milli, uint8_t weight,
     else if (weight == FACE_SERIF_ITALIC) path = t->serif_ital;
 
     FT_Face face = NULL;
-    if (FT_New_Face(t->ft, path, 0, &face) != 0) return NULL;
+    if (FT_New_Face(t->ft, path, (FT_Long)(face_index >= 0 ? face_index : 0), &face) != 0) return NULL;
     FT_Set_Char_Size(face, 0, (FT_F26Dot6)roundf(((float)px_q4 / 4.0f) * 64.0f), 72, 72);
 
     t->fonts[slot].key = key;
@@ -285,6 +312,80 @@ static FontSlot *get_font(Gui2LinuxText *t, uint16_t size_milli, uint8_t weight,
     return &t->fonts[slot];
 }
 
+static FontSlot *get_font(Gui2LinuxText *t, uint16_t size_milli, uint8_t weight, float scale, bool fallback) {
+    return get_font_slot(t, size_milli, weight, scale, 255u, fallback ? t->fallback_reg : NULL, 0);
+}
+
+static FontSlot *resolve_dyn_fallback(Gui2LinuxText *t, uint32_t cp, uint16_t size_milli, float scale, FT_UInt *out_gid) {
+    if (!t || cp < 0x20u || cp > 0x10FFFFu) return NULL;
+    uint32_t h = (cp * 2654435761u) & (DYN_FB_CACHE - 1u);
+    int8_t pix = -2;
+    if (t->cp_cache[h].used && t->cp_cache[h].cp == cp) {
+        pix = t->cp_cache[h].path_ix;
+    } else {
+        char path[512] = { 0 };
+        int face_ix = 0;
+        pix = sb_text_fc_find_for_cp(cp, path, sizeof(path), &face_ix)
+            ? sb_text_dyn_fb_intern(t->dyn_fb_paths, t->dyn_fb_indices, &t->dyn_fb_count, DYN_FB_MAX, path, face_ix)
+            : -1;
+        t->cp_cache[h] = (CpFallbackEntry){ .cp = cp, .path_ix = pix, .used = true };
+    }
+    if (pix < 0) return NULL;
+    FontSlot *ds = get_font_slot(t, size_milli, 0, scale, (uint8_t)(DYN_FB_WKEY + (uint8_t)pix), t->dyn_fb_paths[pix], t->dyn_fb_indices[pix]);
+    if (!ds) return NULL;
+    FT_UInt g = FT_Get_Char_Index(ds->ft_face, cp);
+    if (!g) return NULL;
+    if (out_gid) *out_gid = g;
+    return ds;
+}
+
+static GlyphEntry *raster_builtin_glyph(Gui2LinuxText *t, FontSlot *fs, uint32_t cp) {
+    uint64_t key = (fs->key << 24) | ((uint64_t)(BUILTIN_GID_FLAG | (cp & 0x1FFFFFu)) << 2);
+    uint32_t h = (uint32_t)((key * 11400714819323198485uLL) >> 51) & (GLYPH_CAP - 1u);
+    for (uint32_t probe = 0; probe < 48u; probe++) {
+        uint32_t ix = (h + probe) & (GLYPH_CAP - 1u);
+        if (t->glyphs[ix].used && t->glyphs[ix].key == key) return &t->glyphs[ix];
+        if (!t->glyphs[ix].used) {
+            float em_px = (float)(fs->key >> 8) / 4.0f;
+            uint32_t gw = (uint32_t)fmaxf(6.0f, sb_text_builtin_symbol_advance(cp, em_px));
+            uint32_t gh = (uint32_t)fmaxf(6.0f, roundf(em_px * 0.90f));
+            uint32_t px = 0, py = 0, sh = 0;
+            bool grew = false, full = false;
+            if (!sb_r8_atlas_reserve(&t->atlas, &t->atlas_dim, GUI2_LINUX_GLYPH_ATLAS_DIM,
+                                     t->pen_x, t->pen_y, t->shelf_h, gw, gh, &px, &py, &sh, &grew, &full)) {
+                if (grew) t->dirty = true;
+                if (full) t->reset_pending = true;
+                return NULL;
+            }
+            if (grew) t->dirty = true;
+            uint8_t *tmp = (uint8_t *)calloc((size_t)gw * gh, 1);
+            if (!tmp) return NULL;
+            bool ok = sb_text_raster_builtin_symbol(cp, gw, gh, tmp);
+            if (ok) {
+                for (uint32_t r = 0; r < gh; r++) {
+                    memcpy(t->atlas + (size_t)(py + r) * t->atlas_dim + px, tmp + (size_t)r * gw, gw);
+                }
+            }
+            free(tmp);
+            if (!ok) return NULL;
+            GlyphEntry *e = &t->glyphs[ix];
+            e->key = key; e->used = true;
+            e->u0 = (uint16_t)px; e->v0 = (uint16_t)py;
+            e->w = (uint16_t)gw; e->h = (uint16_t)gh;
+            e->bearing_x = 0;
+            // Vertically center on the font's cap-height (matching keycap centering).
+            float mid = (fs->cap_px > 0.0f ? fs->cap_px : (fs->ascent_px - fs->descent_px)) * 0.5f;
+            e->bearing_y = (int16_t)lroundf(mid + (float)gh * 0.5f);
+            t->pen_x = px + gw + 2u; t->pen_y = py;
+            t->shelf_h = gh > sh ? gh : sh;
+            t->dirty = true;
+            return e;
+        }
+    }
+    t->reset_pending = true;
+    return NULL;
+}
+
 static GlyphEntry *raster_glyph(Gui2LinuxText *t, FontSlot *fs, uint32_t gid, uint32_t subbin) {
     uint64_t key = (fs->key << 24) | ((uint64_t)(gid & 0xFFFFFu) << 2) | (subbin & 3u);
     uint32_t h = (uint32_t)((key * 11400714819323198485uLL) >> 51) & (GLYPH_CAP - 1u);
@@ -309,15 +410,13 @@ static GlyphEntry *raster_glyph(Gui2LinuxText *t, FontSlot *fs, uint32_t gid, ui
                 e->bearing_y = (int16_t)fs->ft_face->glyph->bitmap_top;
                 return e;
             }
-            if (gw + 3u > GUI2_LINUX_GLYPH_ATLAS_DIM || gh + 3u > GUI2_LINUX_GLYPH_ATLAS_DIM) return NULL;
-
-            uint32_t px = t->pen_x, py = t->pen_y, sh = t->shelf_h;
-            if (px + gw + 2u >= GUI2_LINUX_GLYPH_ATLAS_DIM) {
-                px = 1u; py += sh + 2u; sh = 0u;
-            }
-            if (py + gh + 2u >= GUI2_LINUX_GLYPH_ATLAS_DIM) {
-                // Defer full-atlas clear to the next frame start so glyphs already emitted in this frame keep valid UVs.
-                t->reset_pending = true;
+            uint32_t px = 0, py = 0, sh = 0;
+            bool grew = false, full = false;
+            if (!sb_r8_atlas_reserve(&t->atlas, &t->atlas_dim, GUI2_LINUX_GLYPH_ATLAS_DIM,
+                                     t->pen_x, t->pen_y, t->shelf_h, gw, gh, &px, &py, &sh, &grew, &full)) {
+                if (grew) t->dirty = true;
+                // Defer full-atlas clear to the next frame start so glyphs already emitted keep valid UVs.
+                if (full) t->reset_pending = true;
                 return NULL;
             }
             e->key = key; e->used = true;
@@ -327,7 +426,7 @@ static GlyphEntry *raster_glyph(Gui2LinuxText *t, FontSlot *fs, uint32_t gid, ui
             e->u0 = (uint16_t)px;
             e->v0 = (uint16_t)py;
             for (uint32_t r = 0; r < gh; r++) {
-                memcpy(t->atlas + (size_t)(py + r) * GUI2_LINUX_GLYPH_ATLAS_DIM + px,
+                memcpy(t->atlas + (size_t)(py + r) * t->atlas_dim + px,
                        bm->buffer + (size_t)r * (size_t)bm->pitch, gw);
             }
             t->pen_x = px + gw + 2u;
@@ -351,19 +450,33 @@ static uint32_t utf8_decode_at(const uint8_t *s, uint32_t len, uint32_t i) {
     return c;
 }
 
-static float glyph_advance_px(FontSlot *fb, const uint8_t *utf8, uint32_t len, const hb_glyph_info_t *gi, const hb_glyph_position_t *gp) {
-    if (gi->codepoint == 0 && fb) {
+static float glyph_advance_px(
+    Gui2LinuxText *t, FontSlot *fs, FontSlot *fb, uint16_t size_milli, float scale,
+    const uint8_t *utf8, uint32_t len, const hb_glyph_info_t *gi, const hb_glyph_position_t *gp
+) {
+    if (gi->codepoint == 0) {
         uint32_t cp = utf8_decode_at(utf8, len, gi->cluster);
-        FT_UInt fgid = FT_Get_Char_Index(fb->ft_face, cp);
-        if (fgid && FT_Load_Glyph(fb->ft_face, fgid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-            return (float)fb->ft_face->glyph->advance.x / 64.0f;
+        if (fb) {
+            FT_UInt fgid = FT_Get_Char_Index(fb->ft_face, cp);
+            if (fgid && FT_Load_Glyph(fb->ft_face, fgid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                return (float)fb->ft_face->glyph->advance.x / 64.0f;
+            }
+        }
+        FT_UInt dgid = 0;
+        FontSlot *ds = resolve_dyn_fallback(t, cp, size_milli, scale, &dgid);
+        if (ds && FT_Load_Glyph(ds->ft_face, dgid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+            return (float)ds->ft_face->glyph->advance.x / 64.0f;
+        }
+        if (sb_text_has_builtin_symbol(cp)) {
+            return sb_text_builtin_symbol_advance(cp, (float)(fs->key >> 8) / 4.0f);
         }
     }
     return (float)gp->x_advance / 64.0f;
 }
 
 static float shape_and_measure_px(
-    Gui2LinuxText *t, FontSlot *fs, FontSlot *fb, const uint8_t *utf8, uint32_t len,
+    Gui2LinuxText *t, FontSlot *fs, FontSlot *fb, uint16_t size_milli, float scale,
+    const uint8_t *utf8, uint32_t len,
     hb_glyph_info_t **out_info, hb_glyph_position_t **out_pos, unsigned int *out_count
 ) {
     hb_buffer_clear_contents(t->hb_buf);
@@ -376,7 +489,7 @@ static float shape_and_measure_px(
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->hb_buf, &count);
     float adv = 0.0f;
     for (unsigned int i = 0; i < count; i++) {
-        adv += glyph_advance_px(fb, utf8, len, &info[i], &pos[i]);
+        adv += glyph_advance_px(t, fs, fb, size_milli, scale, utf8, len, &info[i], &pos[i]);
     }
     if (out_info) *out_info = info;
     if (out_pos) *out_pos = pos;
@@ -405,8 +518,9 @@ uint64_t gui2_linux_text_measure_milli(Gui2LinuxText *t, const uint8_t *utf8, ui
     FontSlot *fs = get_font(t, size_milli, weight, scale, false);
     if (!fs) return 0;
     FontSlot *fb = get_font(t, size_milli, weight, scale, true);
-    float px = shape_and_measure_px(t, fs, fb, utf8, len, NULL, NULL, NULL);
-    float pt = px / fmaxf(scale, 1.0f);
+    float sc = (isfinite(scale) && scale > 0.0f) ? fmaxf(scale, 0.25f) : 1.0f;
+    float px = shape_and_measure_px(t, fs, fb, size_milli, sc, utf8, len, NULL, NULL, NULL);
+    float pt = px / sc;
     return (uint64_t)fmaxf(0.0f, roundf(pt * 16.0f));
 }
 
@@ -452,9 +566,10 @@ uint64_t gui2_linux_text_field_offsets(
     hb_glyph_info_t *info = NULL;
     hb_glyph_position_t *pos = NULL;
     unsigned int n = 0;
-    (void)shape_and_measure_px(t, fs, fb, utf8, len, &info, &pos, &n);
+    float sc = (isfinite(scale) && scale > 0.0f) ? fmaxf(scale, 0.25f) : 1.0f;
+    (void)shape_and_measure_px(t, fs, fb, size_milli, sc, utf8, len, &info, &pos, &n);
     if (n == 0 || !info || !pos || hb_buffer_get_direction(t->hb_buf) != HB_DIRECTION_RTL) return 0;
-    float inv_scale = 1.0f / fmaxf(scale, 1.0f);
+    float inv_scale = 1.0f / sc;
     uint64_t k = count;
     while (k > 0 && bytes[k - 1] == (uint64_t)len) out[--k] = 0.0f;
     uint32_t c_hi = len;
@@ -464,7 +579,7 @@ uint64_t gui2_linux_text_field_offsets(
         if (c_lo >= c_hi) return 0;
         float x0 = x;
         while (i < n && info[i].cluster == c_lo) {
-            x += glyph_advance_px(fb, utf8, len, &info[i], &pos[i]);
+            x += glyph_advance_px(t, fs, fb, size_milli, sc, utf8, len, &info[i], &pos[i]);
             i++;
         }
         float x1 = x;
@@ -481,13 +596,18 @@ uint64_t gui2_linux_text_field_offsets(
 
 static uint32_t push_glyph_inst(
     Gui2LinuxText *t, FontSlot *fs, uint32_t gid, float gx, float gy,
-    blood_f16x4 col, uint32_t clip_ix, GlyphInst *out_glyphs, uint32_t gn
+    blood_f16x4 col, uint32_t clip_ix, GlyphInst *out_glyphs, uint32_t glyph_start, uint32_t gn
 ) {
     float fl_x = floorf(gx);
     uint32_t subbin = (uint32_t)floorf((gx - fl_x) * 4.0f) & 3u;
+    uint32_t prev_dim = t->atlas_dim;
     GlyphEntry *ge = raster_glyph(t, fs, gid, subbin);
+    if (prev_dim > 0u && t->atlas_dim != prev_dim) {
+        float r = (float)prev_dim / (float)t->atlas_dim;
+        sb_atlas_rescale_uvs(out_glyphs, glyph_start, gn, r, r);
+    }
     if (!ge || ge->w == 0 || ge->h == 0) return gn;
-    float inv_dim = 1.0f / (float)GUI2_LINUX_GLYPH_ATLAS_DIM;
+    float inv_dim = 1.0f / (float)t->atlas_dim;
     out_glyphs[gn++] = (GlyphInst){
         .pos = (blood_f32x2){ fl_x + (float)ge->bearing_x, gy - (float)ge->bearing_y },
         .color = col,
@@ -500,18 +620,18 @@ static uint32_t push_glyph_inst(
 }
 
 static uint32_t emit_shaped(
-    Gui2LinuxText *t, FontSlot *fs, FontSlot *fb,
+    Gui2LinuxText *t, FontSlot *fs, FontSlot *fb, uint16_t size_milli, float scale,
     const uint8_t *utf8, uint32_t len,
     float box_x_px, float box_w_px, float baseline_px,
     uint8_t align, blood_f16x4 col,
     uint32_t clip_ix, bool truncate,
-    GlyphInst *out_glyphs, uint32_t gn, uint32_t glyph_cap
+    GlyphInst *out_glyphs, uint32_t glyph_start, uint32_t gn, uint32_t glyph_cap
 ) {
     if (len == 0) return gn;
     unsigned int count = 0;
     hb_glyph_info_t *info = NULL;
     hb_glyph_position_t *pos = NULL;
-    float total_w_px = shape_and_measure_px(t, fs, fb, utf8, len, &info, &pos, &count);
+    float total_w_px = shape_and_measure_px(t, fs, fb, size_milli, scale, utf8, len, &info, &pos, &count);
 
     // Ellipsis truncation when single-line text overflows rect.w (matches CoreText CTLineCreateTruncatedLine!)
     bool need_trunc = truncate && box_w_px > 20.0f && total_w_px > box_w_px + 2.0f;
@@ -536,26 +656,55 @@ static uint32_t emit_shaped(
         FontSlot *use_fs = fs;
         uint32_t gid = info[i].codepoint;
         float adv = (float)pos[i].x_advance / 64.0f;
-        if (gid == 0 && fb) {
+        uint32_t builtin_cp = 0;
+        if (gid == 0) {
             uint32_t cp = utf8_decode_at(utf8, len, info[i].cluster);
-            FT_UInt fgid = FT_Get_Char_Index(fb->ft_face, cp);
+            FT_UInt fgid = fb ? FT_Get_Char_Index(fb->ft_face, cp) : 0;
             if (fgid) {
                 use_fs = fb;
                 gid = fgid;
-                if (FT_Load_Glyph(fb->ft_face, fgid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                    adv = (float)fb->ft_face->glyph->advance.x / 64.0f;
+            } else {
+                FT_UInt dgid = 0;
+                FontSlot *ds = resolve_dyn_fallback(t, cp, size_milli, scale, &dgid);
+                if (ds) { use_fs = ds; gid = dgid; }
+                else if (sb_text_has_builtin_symbol(cp)) {
+                    builtin_cp = cp;
+                    adv = sb_text_builtin_symbol_advance(cp, (float)(fs->key >> 8) / 4.0f);
                 }
+            }
+            if (gid != 0 && FT_Load_Glyph(use_fs->ft_face, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                adv = (float)use_fs->ft_face->glyph->advance.x / 64.0f;
             }
         }
         if (need_trunc && pen_x + adv > limit_x) {
             if (ell_gid && gn < glyph_cap) {
-                gn = push_glyph_inst(t, fs, ell_gid, pen_x, baseline_px, col, clip_ix, out_glyphs, gn);
+                gn = push_glyph_inst(t, fs, ell_gid, pen_x, baseline_px, col, clip_ix, out_glyphs, glyph_start, gn);
             }
             break;
         }
         float gx = pen_x + (float)pos[i].x_offset / 64.0f;
         float gy = baseline_px - (float)pos[i].y_offset / 64.0f;
-        gn = push_glyph_inst(t, use_fs, gid, gx, gy, col, clip_ix, out_glyphs, gn);
+        if (builtin_cp != 0) {
+            uint32_t prev_dim = t->atlas_dim;
+            GlyphEntry *ge = raster_builtin_glyph(t, fs, builtin_cp);
+            if (prev_dim > 0u && t->atlas_dim != prev_dim) {
+                float r = (float)prev_dim / (float)t->atlas_dim;
+                sb_atlas_rescale_uvs(out_glyphs, glyph_start, gn, r, r);
+            }
+            if (ge && ge->w > 0 && ge->h > 0) {
+                float inv_dim = 1.0f / (float)t->atlas_dim;
+                out_glyphs[gn++] = (GlyphInst){
+                    .pos = (blood_f32x2){ roundf(gx) + (float)ge->bearing_x, gy - (float)ge->bearing_y },
+                    .color = col,
+                    .size = (blood_f16x2){ (_Float16)ge->w, (_Float16)ge->h },
+                    .uv_pos = (blood_f16x2){ (_Float16)((float)ge->u0 * inv_dim), (_Float16)((float)ge->v0 * inv_dim) },
+                    .uv_size = (blood_f16x2){ (_Float16)((float)ge->w * inv_dim), (_Float16)((float)ge->h * inv_dim) },
+                    .clip_ix = clip_ix,
+                };
+            }
+        } else {
+            gn = push_glyph_inst(t, use_fs, gid, gx, gy, col, clip_ix, out_glyphs, glyph_start, gn);
+        }
         pen_x += adv;
     }
     return gn;
@@ -573,7 +722,8 @@ uint32_t gui2_linux_text_shape_runs(
 ) {
     if (!t) return 0;
     if (!overlay_layer && glyph_start == 0 &&
-        (t->reset_pending || t->pen_y + t->shelf_h + 96u >= GUI2_LINUX_GLYPH_ATLAS_DIM)) {
+        (t->reset_pending || (t->atlas_dim >= GUI2_LINUX_GLYPH_ATLAS_DIM &&
+                              t->pen_y + t->shelf_h + 96u >= GUI2_LINUX_GLYPH_ATLAS_DIM))) {
         text_atlas_reset(t);
     }
     uint32_t gn = glyph_start;
@@ -613,9 +763,9 @@ uint32_t gui2_linux_text_shape_runs(
         bool can_trunc = (tr->byte_len > 3u && tr->rect[2] >= 48.0f);
 
         gn = emit_shaped(
-            t, fs, fb, text_bytes + tr->byte_off, tr->byte_len,
+            t, fs, fb, tr->size_milli, scale, text_bytes + tr->byte_off, tr->byte_len,
             box_x_px, box_w_px, baseline_px, al, col,
-            clip_ix, can_trunc, out_glyphs, gn, glyph_cap
+            clip_ix, can_trunc, out_glyphs, glyph_start, gn, glyph_cap
         );
     }
 
@@ -627,4 +777,8 @@ uint32_t gui2_linux_text_shape_runs(
 
 const uint8_t *gui2_linux_text_atlas_pixels(const Gui2LinuxText *t) {
     return t ? t->atlas : NULL;
+}
+
+uint32_t sb_text_atlas_dim(const Gui2LinuxText *t) {
+    return t ? t->atlas_dim : 0u;
 }

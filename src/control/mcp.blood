@@ -11,11 +11,13 @@ pub struct CtlLogsArgs { pub limit: u32 = 50, pub clear: bool = false }
 @derive(std.Json) pub struct CtlModeArgs { pub mode: str, pub reveal: bool = false }
 @derive(std.Json) pub struct CtlSearchArgs { pub query: str, pub limit: u32 = 10 }
 @derive(std.Json) pub struct CtlRunArgs { pub command: str, pub reveal: bool = false }
+@derive(std.Json) pub struct CtlOpenUrlArgs { pub url: str }
 @derive(std.Json) pub struct CtlToastArgs { pub message: str, pub reveal: bool = false }
-@derive(std.Json) pub struct CtlQuicklinkAddArgs { pub keyword: str, pub url: str, pub name: str = "", pub symbol: str = "", pub app: str = "" }
+@derive(std.Json) pub struct CtlQuicklinkAddArgs { pub keyword: str, pub url: str, pub name: str = "", pub symbol: str = "", pub app: str = "", @std.Json(omit_empty: true) pub orig_keyword: str = "" }
 @derive(std.Json) pub struct CtlKeywordArgs { pub keyword: str }
 @derive(std.Json) pub struct CtlSaveTabArgs { pub keyword: str = "", pub name: str = "" }
 @derive(std.Json) pub struct CtlSnippetAddArgs { pub name: str, pub content: str, pub keyword: str = "" }
+@derive(std.Json) pub struct CtlImportArgs { pub path: str, @std.Json(omit_empty: true) pub format: str = "auto", pub dry_run: bool = false }
 @derive(std.Json) pub struct CtlPinArgs { pub mode: str }
 @derive(std.Json) pub struct CtlReloadShadersArgs { pub dir: str }
 
@@ -56,11 +58,11 @@ priv fn mcp_response_is_error(ctl_resp: str) -> bool {
 }
 
 @derive(Copy)
-priv enum McpArgShape { Empty, Inspect, Path, Logs, Mode, Search, Run, Toast, QuicklinkAdd, Keyword, SaveTab, SnippetAdd }
+priv enum McpArgShape { Empty, Inspect, Path, Logs, Mode, Search, Run, Toast, QuicklinkAdd, Keyword, SaveTab, SnippetAdd, Import }
 
 priv struct McpToolSpec { name: str, op: str, shape: McpArgShape, desc: str }
 
-priv const MCP_TOOLS: [McpToolSpec; 19] = [
+priv const MCP_TOOLS: [McpToolSpec; 20] = [
     McpToolSpec { name: "switchblade_status", op: "status", shape: McpArgShape.Empty, desc: "Read Switchblade's version, running status, socket, visibility, active view mode, and catalog counts." },
     McpToolSpec { name: "switchblade_inspect", op: "inspect", shape: McpArgShape.Inspect, desc: "Read Switchblade's semantic UI tree, exact control rects, state flags, and GPU frame-buffer layout audit." },
     McpToolSpec { name: "switchblade_screenshot", op: "screenshot", shape: McpArgShape.Path, desc: "Render an offscreen 1500x920 Display-P3 PNG without screen capture or focus theft and return frame stats + layout audit warnings." },
@@ -74,12 +76,13 @@ priv const MCP_TOOLS: [McpToolSpec; 19] = [
     McpToolSpec { name: "switchblade_toast", op: "toast", shape: McpArgShape.Toast, desc: "Show a brief status toast message in Switchblade." },
     McpToolSpec { name: "switchblade_active_tab", op: "active_tab", shape: McpArgShape.Empty, desc: "Read the URL, title, and browser name of the active macOS browser tab (Brave, Safari, Chrome, Arc, etc.)." },
     McpToolSpec { name: "switchblade_quicklinks_list", op: "quicklinks.list", shape: McpArgShape.Empty, desc: "List all configured quicklinks in Switchblade." },
-    McpToolSpec { name: "switchblade_quicklinks_add", op: "quicklinks.add", shape: McpArgShape.QuicklinkAdd, desc: "Add or update a quicklink in Switchblade. Include {query} in url to make it searchable; app opens it in that app instead of the default browser." },
+    McpToolSpec { name: "switchblade_quicklinks_add", op: "quicklinks.add", shape: McpArgShape.QuicklinkAdd, desc: "Add or update a quicklink in Switchblade. Pass orig_keyword to update or rename an existing quicklink. Include {query} in url to make it searchable; app opens it in that app instead of the default browser." },
     McpToolSpec { name: "switchblade_quicklinks_remove", op: "quicklinks.remove", shape: McpArgShape.Keyword, desc: "Remove or hide a quicklink by keyword." },
     McpToolSpec { name: "switchblade_quicklinks_save_active_tab", op: "quicklinks.save_tab", shape: McpArgShape.SaveTab, desc: "Save the currently active browser tab as a Switchblade quicklink with an auto-suggested or custom keyword." },
     McpToolSpec { name: "switchblade_snippets_list", op: "snippets.list", shape: McpArgShape.Empty, desc: "List all saved text snippets in Switchblade." },
     McpToolSpec { name: "switchblade_snippets_add", op: "snippets.add", shape: McpArgShape.SnippetAdd, desc: "Add a reusable text snippet to Switchblade." },
     McpToolSpec { name: "switchblade_snippets_remove", op: "snippets.remove", shape: McpArgShape.Keyword, desc: "Delete a snippet by keyword or name." },
+    McpToolSpec { name: "switchblade_import", op: "import", shape: McpArgShape.Import, desc: "Import snippets and quicklinks from a local export file (Raycast, Alfred, Espanso YAML, CSV/TSV, macOS Text Replacements plist/JSON, TextExpander plist, or JSON). Supports format override and dry_run preview." },
 ]
 
 priv fn mcp_shape_schema(shape: McpArgShape) -> str {
@@ -92,10 +95,11 @@ priv fn mcp_shape_schema(shape: McpArgShape) -> str {
         McpArgShape.Search => "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"query\"],\"additionalProperties\":false}"
         McpArgShape.Run => "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"reveal\":{\"type\":\"boolean\"}},\"required\":[\"command\"],\"additionalProperties\":false}"
         McpArgShape.Toast => "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"reveal\":{\"type\":\"boolean\"}},\"required\":[\"message\"],\"additionalProperties\":false}"
-        McpArgShape.QuicklinkAdd => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"}},\"required\":[\"keyword\",\"url\"],\"additionalProperties\":false}"
+        McpArgShape.QuicklinkAdd => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"},\"orig_keyword\":{\"type\":\"string\"}},\"required\":[\"keyword\",\"url\"],\"additionalProperties\":false}"
         McpArgShape.Keyword => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"}},\"required\":[\"keyword\"],\"additionalProperties\":false}"
         McpArgShape.SaveTab => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"additionalProperties\":false}"
         McpArgShape.SnippetAdd => "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"keyword\":{\"type\":\"string\"}},\"required\":[\"name\",\"content\"],\"additionalProperties\":false}"
+        McpArgShape.Import => "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"auto\",\"raycast\",\"alfred\",\"espanso\",\"csv\",\"macos-plist\",\"textexpander\",\"json\"]},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
     }
 }
 
@@ -119,24 +123,123 @@ priv fn mcp_find_tool_idx(name: str) -> Option<u64> {
     .None
 }
 
-priv fn mcp_args_object_json(args: std.json.Value) -> str {
+priv fn mcp_shape_allows_key(shape: McpArgShape, key: str) -> bool {
+    match shape {
+        McpArgShape.Empty => false
+        McpArgShape.Inspect => key == "mode"
+        McpArgShape.Path => key == "path"
+        McpArgShape.Logs => key == "limit" || key == "clear"
+        McpArgShape.Mode => key == "mode" || key == "reveal"
+        McpArgShape.Search => key == "query" || key == "limit"
+        McpArgShape.Run => key == "command" || key == "reveal"
+        McpArgShape.Toast => key == "message" || key == "reveal"
+        McpArgShape.QuicklinkAdd => key == "keyword" || key == "url" || key == "name" || key == "symbol" || key == "app" || key == "orig_keyword"
+        McpArgShape.Keyword => key == "keyword"
+        McpArgShape.SaveTab => key == "keyword" || key == "name"
+        McpArgShape.SnippetAdd => key == "name" || key == "content" || key == "keyword"
+        McpArgShape.Import => key == "path" || key == "format" || key == "dry_run"
+    }
+}
+
+/// Normalize a JSON number token that represents an exact non-negative `u32` (including integral
+/// forms such as `1.0`, `0.0`, or `1e2`) into canonical base-10 digits, rejecting negatives,
+/// fractional values, and overflows without floating-point rounding.
+priv fn mcp_normalize_u32_json(raw: str) -> Option<str> {
+    if raw.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if raw.byte(0) == '-' {
+        neg = true
+        i = 1
+    }
+    let digits = std.bytes.Bytes.with_capacity(raw.len())
+    while i < raw.len() && std.text.is_ascii_digit(raw.byte(i)) {
+        digits.push_byte(raw.byte(i))
+        i = i + 1
+    }
+    if digits.len() == 0 { return .None }
+    let frac_len: i64 = 0
+    if i < raw.len() && raw.byte(i) == '.' {
+        i = i + 1
+        let f_start = i
+        while i < raw.len() && std.text.is_ascii_digit(raw.byte(i)) {
+            digits.push_byte(raw.byte(i))
+            i = i + 1
+        }
+        if i == f_start { return .None }
+        frac_len = (i - f_start).to_i64()
+    }
+    let exp: i64 = 0
+    if i < raw.len() && (raw.byte(i) == 'e' || raw.byte(i) == 'E') {
+        i = i + 1
+        let exp_neg = false
+        if i < raw.len() && (raw.byte(i) == '+' || raw.byte(i) == '-') {
+            exp_neg = raw.byte(i) == '-'
+            i = i + 1
+        }
+        let e_start = i
+        let e_val: i64 = 0
+        while i < raw.len() && std.text.is_ascii_digit(raw.byte(i)) {
+            if e_val < 1_000_000 {
+                e_val = e_val * 10 + (raw.byte(i) - '0').to_i64()
+            }
+            i = i + 1
+        }
+        if i == e_start { return .None }
+        exp = if exp_neg { -e_val } else { e_val }
+    }
+    if i != raw.len() { return .None }
+    let ds = bytes_into_str(digits)
+    let first: u64 = 0
+    while first < ds.len() && ds.byte(first) == '0' { first = first + 1 }
+    if first == ds.len() { return .Some("0") }
+    if neg { return .None }
+    let last: u64 = ds.len() - 1
+    while last > first && ds.byte(last) == '0' { last = last - 1 }
+    let tz = (ds.len() - 1 - last).to_i64()
+    let shift = exp - frac_len + tz
+    if shift < 0 { return .None }
+    let sig_len = (last - first + 1).to_i64()
+    if sig_len + shift > 10 { return .None }
+    let val: u64 = 0
+    for k: u64 in first..(last + 1) {
+        val = val * 10 + (ds.byte(k) - '0').to_u64()
+    }
+    for _ in 0..shift.to_u64() {
+        val = val * 10
+    }
+    if val > std.u32.MAX.to_u64() { return .None }
+    .Some("$val")
+}
+
+priv fn mcp_args_object_json(shape: McpArgShape, args: std.json.Value) -> Option<str> {
     match args {
-        std.json.Value.Null => "{}"
+        std.json.Value.Null => .Some("{}")
         std.json.Value.Object { keys, values } => {
             let b = std.bytes.Bytes.with_capacity(64)
             b.push_str("{")
             let wrote = false
+            let has_limit = shape is McpArgShape.Logs | McpArgShape.Search
             for i in 0..keys.len() {
-                if !(values[i] is std.json.Value.Null) {
-                    if wrote { b.push_str(",") }
-                    b.push_str("${jstr(keys[i])}:${std.json.encode<std.json.Value>(values[i])}")
-                    wrote = true
+                let k = keys[i]
+                if !mcp_shape_allows_key(shape, k) { return .None }
+                if values[i] is std.json.Value.Null { continue }
+                let enc = if has_limit && k == "limit" {
+                    match values[i] {
+                        std.json.Value.Number { value: n } => mcp_normalize_u32_json(n.text) ?? return .None
+                        _ => return .None
+                    }
+                } else {
+                    std.json.encode<std.json.Value>(values[i])
                 }
+                if wrote { b.push_str(",") }
+                b.push_str("${jstr(k)}:$enc")
+                wrote = true
             }
             b.push_str("}")
-            bytes_into_str(b)
+            .Some(bytes_into_str(b))
         }
-        _ => std.json.encode<std.json.Value>(args)
+        _ => .None
     }
 }
 
@@ -147,8 +250,9 @@ priv fn mcp_decode_req<T: std.Json>(op: str, raw: str) -> Option<str> {
 
 priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
     let op = MCP_TOOLS[idx].op
-    let raw = mcp_args_object_json(args)
-    match MCP_TOOLS[idx].shape {
+    let shape = MCP_TOOLS[idx].shape
+    let raw = mcp_args_object_json(shape, args) ?? return .None
+    match shape {
         McpArgShape.Empty => mcp_decode_req<CtlEmptyArgs>(op, raw)
         McpArgShape.Inspect => mcp_decode_req<CtlInspectArgs>(op, raw)
         McpArgShape.Path => mcp_decode_req<CtlPathArgs>(op, raw)
@@ -157,10 +261,16 @@ priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
         McpArgShape.Search => mcp_decode_req<CtlSearchArgs>(op, raw)
         McpArgShape.Run => mcp_decode_req<CtlRunArgs>(op, raw)
         McpArgShape.Toast => mcp_decode_req<CtlToastArgs>(op, raw)
-        McpArgShape.QuicklinkAdd => mcp_decode_req<CtlQuicklinkAddArgs>(op, raw)
+        McpArgShape.QuicklinkAdd => {
+            // Validate required fields and types, then forward `raw` so omitted optional
+            // fields stay absent (distinct from explicit "") when updating via `orig_keyword`.
+            let _ = (try std.json.decode<CtlQuicklinkAddArgs>(raw)).ok() ?? return .None
+            .Some(if raw.len() <= 2 { ctl_op_req_json(op) } else { "{\"op\":${jstr(op)},${raw[1..raw.len()]}" })
+        }
         McpArgShape.Keyword => mcp_decode_req<CtlKeywordArgs>(op, raw)
         McpArgShape.SaveTab => mcp_decode_req<CtlSaveTabArgs>(op, raw)
         McpArgShape.SnippetAdd => mcp_decode_req<CtlSnippetAddArgs>(op, raw)
+        McpArgShape.Import => mcp_decode_req<CtlImportArgs>(op, raw)
     }
 }
 
@@ -197,16 +307,111 @@ priv fn mcp_handle_line(home: str, explicit_sock: str, line: str) -> Option<str>
     .Some(mcp_result_envelope(id_json, payload))
 }
 
-/// Stdio loop for `switchblade mcp`.
-priv fn mcp_run_stdio(home: str, explicit_sock: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+/// Maximum bytes accepted for one MCP JSON-RPC line before rejecting it as oversized.
+/// Matches the 16 MiB private-file read cap so ASCII-escaped Unicode (up to 6x UTF-8) fits cleanly.
+priv const MCP_MAX_LINE_BYTES: u64 = 16_777_216
+priv const MCP_COMPACT_AFTER_BYTES: u64 = 65_536
+
+priv enum McpReadLine {
+    Line { text: str },
+    TooLong,
+    InvalidUtf8,
+    Eof,
+}
+
+priv struct McpLineReader {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pos: u64 = 0
+    max_bytes: u64 = MCP_MAX_LINE_BYTES
+}
+
+priv fn mcp_find_newline(raw: [u8], from: u64) -> Option<u64> {
+    for i: u64 in from..raw.len() {
+        if raw[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mcp_finish_line(raw: [u8], start: u64, end: u64, max_bytes: u64) -> McpReadLine {
+    let stop = if end > start && raw[end - 1] == '\r' { end - 1 } else { end }
+    if stop - start > max_bytes { return McpReadLine.TooLong }
+    try {
+        McpReadLine.Line { text: std.text.from_utf8_slice(raw[start..stop])? }
+    } catch {
+        std.Malformed { .. } => McpReadLine.InvalidUtf8
+    }
+}
+
+priv fn mcp_reader_compact(mut r: McpLineReader) {
+    let n = r.buf.len()
+    if r.pos >= n {
+        r.buf.clear()
+        r.pos = 0
+    } else if r.pos > MCP_COMPACT_AFTER_BYTES {
+        let rest = std.bytes.Bytes.with_capacity(n - r.pos)
+        rest.push_bytes(r.buf.view_of()[r.pos..n])
+        r.buf = rest
+        r.pos = 0
+    }
+}
+
+/// Read one newline-terminated line from `std.sys.Stdio`, discarding any line longer than
+/// `r.max_bytes` through its terminating `\n` so the next request on the stream stays framed.
+priv fn mcp_read_line(mut r: McpLineReader) -> McpReadLine needs { std.sys.Stdio } {
+    let discarding = false
+    let scan = r.pos
     while true {
-        match host_stdin_readline() {
-            .None => break ()
-            .Some(line) => {
-                if mcp_handle_line(home, explicit_sock, line) is .Some(reply) {
-                    let _ = std.os.print("$reply\n") ?? ()
-                }
+        let n = r.buf.len()
+        if mcp_find_newline(r.buf.view_of(), scan) is .Some(nl) {
+            let start = r.pos
+            r.pos = nl + 1
+            let out = if discarding {
+                McpReadLine.TooLong
+            } else {
+                mcp_finish_line(r.buf.view_of(), start, nl, r.max_bytes)
             }
+            mcp_reader_compact(mut r)
+            return out
+        }
+        scan = n
+        if discarding || n - r.pos > r.max_bytes + 1 {
+            discarding = true
+            r.buf.clear()
+            r.pos = 0
+            scan = 0
+        } else {
+            let before_pos = r.pos
+            mcp_reader_compact(mut r)
+            scan = scan - (before_pos - r.pos)
+        }
+        let got = try { std.sys.Stdio.read_in(mut r.buf)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 {
+            if discarding { return McpReadLine.TooLong }
+            let end = r.buf.len()
+            if r.pos >= end { return McpReadLine.Eof }
+            let out = mcp_finish_line(r.buf.view_of(), r.pos, end, r.max_bytes)
+            r.buf.clear()
+            r.pos = 0
+            return out
+        }
+    }
+    McpReadLine.Eof
+}
+
+/// Stdio loop for `switchblade mcp`.
+priv fn mcp_run_stdio(home: str, explicit_sock: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let reader = McpLineReader {}
+    while true {
+        let reply: Option<str> = match mcp_read_line(mut reader) {
+            McpReadLine.Eof => break ()
+            McpReadLine.TooLong => .Some(mcp_error_envelope("null", -32600, "Request exceeds 16 MiB limit"))
+            McpReadLine.InvalidUtf8 => .Some(mcp_error_envelope("null", -32700, "Parse error"))
+            McpReadLine.Line { text } => mcp_handle_line(home, explicit_sock, text)
+        }
+        if reply is .Some(out) {
+            let _ = std.os.print("$out\n") ?? ()
         }
     }
     0

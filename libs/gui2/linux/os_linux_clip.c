@@ -1,6 +1,8 @@
 // Linux clipboard polling, write (text/PNG/file URI), paste-back, and password-manager guards.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_clip_secret.h"
+#include "os_linux_clip_watch.h"
 
 // ============================================================================
 // Clipboard (wl-clipboard -> xclip -> xsel) + PNG image clipboard + auto paste-back
@@ -18,7 +20,8 @@ static ClipBackend pick_clip_read_backend(void) {
     const char *x11 = getenv("DISPLAY");
     if (wl && wl[0] && os_lin_has_cmd("wl-paste")) return CLIP_BACKEND_WL;
     if (x11 && x11[0] && os_lin_has_cmd("xclip")) return CLIP_BACKEND_XCLIP;
-    if (x11 && x11[0] && os_lin_has_cmd("xsel")) return CLIP_BACKEND_XSEL;
+    // xsel cannot query X11 TARGETS (-t is a timeout in ms), so it cannot check password-manager
+    // concealed markers; keep xsel for writes only and fail closed for reads/polling.
     return CLIP_BACKEND_NONE;
 }
 
@@ -34,12 +37,25 @@ static ClipBackend pick_clip_write_backend(void) {
 typedef struct {
     uint64_t until_ns;
     bool     valid;
+    bool     empty;
     bool     concealed;
     bool     has_png;
     bool     has_text;
+    char     text_type[64];
 } ClipTypesSnap;
 
 static ClipTypesSnap g_clip_snap = { 0 };
+
+// Lower rank wins; 0 means not a plain-text target (so text/html and text/uri-list are ignored).
+static int clip_plain_text_rank(const char *t, size_t n) {
+    if ((n == 24u && strncasecmp(t, "text/plain;charset=utf-8", n) == 0) ||
+        (n == 25u && strncasecmp(t, "text/plain; charset=utf-8", n) == 0)) return 1;
+    if (n == 11u && memcmp(t, "UTF8_STRING", n) == 0) return 2;
+    if (n == 10u && strncasecmp(t, "text/plain", n) == 0) return 3;
+    if (n == 6u && memcmp(t, "STRING", n) == 0) return 4;
+    if (n == 4u && memcmp(t, "TEXT", n) == 0) return 5;
+    return 0;
+}
 
 static ClipTypesSnap linux_clipboard_inspect(ClipBackend be) {
     uint64_t now = os_lin_mono_ns();
@@ -48,9 +64,7 @@ static ClipTypesSnap linux_clipboard_inspect(ClipBackend be) {
     ClipTypesSnap snap = { 0 };
     char *argv_wl[] = { (char *)"wl-paste", (char *)"--list-types", NULL };
     char *argv_xc[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"TARGETS", NULL };
-    // xsel has no --list-types; ask it for TARGETS so a password manager's concealed markers still show.
-    char *argv_xs[] = { (char *)"xsel", (char *)"-ob", (char *)"-t", (char *)"TARGETS", NULL };
-    char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : (be == CLIP_BACKEND_XCLIP ? argv_xc : (be == CLIP_BACKEND_XSEL ? argv_xs : NULL));
+    char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : (be == CLIP_BACKEND_XCLIP ? argv_xc : NULL);
     if (!argv) return snap;
 
     char lbuf[4096];
@@ -64,11 +78,8 @@ static ClipTypesSnap linux_clipboard_inspect(ClipBackend be) {
         return snap;
     }
     if (ln == 0 || (code != 0 && ln + 1u < sizeof(lbuf))) {
-        if (be == CLIP_BACKEND_XSEL) {
-            // Some xsel builds reject `-t TARGETS`; keep the historical text-present assumption.
-            snap.valid = true;
-            snap.has_text = true;
-        }
+        // wl-paste and xclip exit 0/1 with empty stdout when nothing is copied.
+        if (ln == 0 && (code == 0 || code == 1)) snap.empty = true;
         snap.until_ns = now + 120000000uLL;
         g_clip_snap = snap;
         return snap;
@@ -94,9 +105,25 @@ static ClipTypesSnap linux_clipboard_inspect(ClipBackend be) {
         }
     }
     snap.valid = true;
-    snap.has_png = (strstr(lbuf, "image/png") != NULL);
-    snap.has_text = (strstr(lbuf, "text/") != NULL || strstr(lbuf, "UTF8_STRING") != NULL ||
-                     strstr(lbuf, "STRING") != NULL || strstr(lbuf, "TEXT") != NULL);
+    int best_rank = 0;
+    const char *p = lbuf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const char *end = nl ? nl : (p + strlen(p));
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) end--;
+        size_t tlen = (size_t)(end - p);
+        if (tlen == 9u && strncasecmp(p, "image/png", 9u) == 0) snap.has_png = true;
+        int rank = clip_plain_text_rank(p, tlen);
+        if (rank > 0 && (best_rank == 0 || rank < best_rank) && tlen < sizeof(snap.text_type)) {
+            best_rank = rank;
+            memcpy(snap.text_type, p, tlen);
+            snap.text_type[tlen] = '\0';
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    snap.has_text = (best_rank > 0);
     snap.until_ns = now + 120000000uLL;
     g_clip_snap = snap;
     return snap;
@@ -138,6 +165,7 @@ static bool linux_write_clipboard_argv(char *const argv[], const uint8_t *data, 
                 (void)dup2(dn, STDERR_FILENO);
                 if (dn > STDERR_FILENO) close(dn);
             }
+            unsetenv("ARGV0");
             execvp(argv[0], argv);
             _exit(127);
         }
@@ -193,18 +221,17 @@ static bool linux_write_clipboard_argv(char *const argv[], const uint8_t *data, 
     return ok;
 }
 
-uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t cap) {
-    (void)host;
+static uint64_t linux_read_clipboard_text(uint8_t *buf, uint64_t cap, bool *out_empty_ok) {
+    if (out_empty_ok) *out_empty_ok = false;
     if (!buf || cap < 2u) return 0;
     ClipBackend be = pick_clip_read_backend();
     if (be == CLIP_BACKEND_NONE) return 0;
     ClipTypesSnap snap = linux_clipboard_inspect(be);
-    if (!snap.valid || snap.concealed || !snap.has_text) return 0;
+    if (!snap.valid || snap.concealed || !snap.has_text || !snap.text_type[0]) return 0;
 
-    char *argv_wl[] = { (char *)"wl-paste", (char *)"--no-newline", NULL };
-    char *argv_xc[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", NULL };
-    char *argv_xs[] = { (char *)"xsel", (char *)"-ob", NULL };
-    char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : (be == CLIP_BACKEND_XCLIP ? argv_xc : argv_xs);
+    char *argv_wl[] = { (char *)"wl-paste", (char *)"--no-newline", (char *)"--type", snap.text_type, NULL };
+    char *argv_xc[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", snap.text_type, NULL };
+    char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
 
     Gui2LinuxChildOpts opts = { .timeout_ms = 150, .merge_stderr = false, .drain_to_eof = false };
     int code = 127;
@@ -214,8 +241,85 @@ uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t ca
     // inspect window. Re-read TARGETS now and discard the bytes rather than record a secret.
     g_clip_snap.until_ns = 0;
     ClipTypesSnap after = linux_clipboard_inspect(be);
-    if (after.concealed) return 0;
-    return (uint64_t)gui2_linux_utf8_floor(buf, got, (size_t)cap);
+    if (!after.valid || after.concealed) return 0;
+    uint64_t n = (uint64_t)gui2_linux_utf8_floor(buf, got, (size_t)cap);
+    if (n == 0 && code == 0 && out_empty_ok) *out_empty_ok = true;
+    return n;
+}
+
+uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host;
+    return linux_read_clipboard_text(buf, cap, NULL);
+}
+
+// Matches macOS CLIP_IMG_MAX_COMPRESSED_BYTES and the write-side PNG limit.
+#define OS_LIN_CLIP_IMG_MAX_BYTES   (16u * 1024u * 1024u)
+#define OS_LIN_CLIP_IMG_TIMEOUT_MS  1500
+#define OS_LIN_CLIP_IMG_BACKOFF_NS  2000000000uLL
+#define OS_LIN_CLIP_SELF_ECHO_NS    2000000000uLL
+
+static uint64_t g_last_clip_hash         = 0;
+static uint64_t g_last_img_hash          = 0;
+static OsLinClipGenGate g_clip_gate      = { 0 };
+static uint64_t g_self_text_hash         = 0;
+static uint64_t g_self_img_hash          = 0;
+static uint64_t g_self_write_until_ns    = 0;
+static uint64_t g_img_backoff_until_ns   = 0;
+static bool     g_img_oversize_logged    = false;
+
+static bool linux_clip_begin_poll(ClipBackend be, bool is_img, uint64_t *out_gen) {
+    bool changed = false;
+    bool skip = os_lin_clip_gate_begin(&g_clip_gate, be == CLIP_BACKEND_WL, be == CLIP_BACKEND_XCLIP,
+                                       is_img, &changed, out_gen);
+    if (changed) {
+        g_clip_snap.until_ns = 0;
+        g_last_clip_hash = g_last_img_hash = g_img_backoff_until_ns = 0;
+        g_img_oversize_logged = false;
+    }
+    return skip;
+}
+static char     g_clip_src_id[128]       = { 0 };
+static char     g_clip_src_name[128]     = { 0 };
+
+static void linux_capture_clip_source(uint64_t host) {
+    g_clip_src_id[0] = '\0';
+    g_clip_src_name[0] = '\0';
+    if (gui2_linux_shell_is_headless(host)) return;
+    (void)os_lin_active_app(g_clip_src_id, sizeof(g_clip_src_id),
+                            g_clip_src_name, sizeof(g_clip_src_name));
+}
+
+// Allocate max + 2 bytes (one sentinel byte past max plus NUL) so an exact 16 MiB PNG hits EOF
+// cleanly while anything larger unambiguously triggers `n > OS_LIN_CLIP_IMG_MAX_BYTES`.
+static uint8_t *linux_read_clipboard_png(ClipBackend be, size_t *out_len, bool *out_oversize, bool *out_timeout) {
+    if (out_len) *out_len = 0;
+    if (out_oversize) *out_oversize = false;
+    if (out_timeout) *out_timeout = false;
+    char *argv_wl[] = { (char *)"wl-paste", (char *)"--type", (char *)"image/png", NULL };
+    char *argv_xc[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"image/png", NULL };
+    char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
+    const size_t cap = OS_LIN_CLIP_IMG_MAX_BYTES + 2u;
+    uint8_t *img = (uint8_t *)malloc(cap);
+    if (!img) return NULL;
+    Gui2LinuxChildOpts opts = { .timeout_ms = OS_LIN_CLIP_IMG_TIMEOUT_MS, .merge_stderr = false, .drain_to_eof = false };
+    int code = 127;
+    size_t n = gui2_linux_run_child(argv, &opts, (char *)img, cap, &code);
+    if (n > OS_LIN_CLIP_IMG_MAX_BYTES) {
+        if (out_oversize) *out_oversize = true;
+        free(img);
+        return NULL;
+    }
+    if (code == 124) {
+        if (out_timeout) *out_timeout = true;
+        free(img);
+        return NULL;
+    }
+    if (code != 0 || n < 24u || img[0] != 0x89u || img[1] != 'P' || img[2] != 'N' || img[3] != 'G') {
+        free(img);
+        return NULL;
+    }
+    if (out_len) *out_len = n;
+    return img;
 }
 
 uint64_t switchblade_mac_write_clipboard(uint64_t host, const uint8_t *text, uint64_t text_len) {
@@ -226,53 +330,139 @@ uint64_t switchblade_mac_write_clipboard(uint64_t host, const uint8_t *text, uin
     char *argv_xc[] = { (char *)"xclip", (char *)"-i", (char *)"-selection", (char *)"clipboard", NULL };
     char *argv_xs[] = { (char *)"xsel", (char *)"-ib", NULL };
     char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : (be == CLIP_BACKEND_XCLIP ? argv_xc : argv_xs);
-    return linux_write_clipboard_argv((char *const *)argv, text, (size_t)text_len, 250) ? 1u : 0u;
+    bool ok = linux_write_clipboard_argv((char *const *)argv, text, (size_t)text_len, 250);
+    if (ok) {
+        g_img_backoff_until_ns = 0;
+        g_img_oversize_logged = false;
+        g_last_img_hash = 0;
+        g_self_img_hash = 0;
+        g_last_clip_hash = (text && text_len > 0) ? os_lin_fnv1a_bytes(text, (size_t)text_len) : 0;
+        g_self_text_hash = g_last_clip_hash;
+        g_self_write_until_ns = g_last_clip_hash ? (os_lin_mono_ns() + OS_LIN_CLIP_SELF_ECHO_NS) : 0;
+    }
+    return ok ? 1u : 0u;
 }
 
-static uint64_t g_last_clip_hash = 0;
-static uint64_t g_last_img_hash  = 0;
-
 uint64_t switchblade_mac_clipboard_sync(uint64_t host) {
-    uint8_t tmp[4096];
-    uint64_t n = switchblade_mac_read_clipboard(host, tmp, sizeof(tmp));
-    if (n > 0) g_last_clip_hash = os_lin_fnv1a_bytes(tmp, (size_t)n);
+    ClipBackend be = pick_clip_read_backend();
+    g_last_clip_hash = 0;
+    g_last_img_hash = 0;
+    g_self_text_hash = 0;
+    g_self_img_hash = 0;
+    g_self_write_until_ns = 0;
+    bool exact = false;
+    uint64_t gen = os_lin_clip_selection_gen(be == CLIP_BACKEND_WL, be == CLIP_BACKEND_XCLIP, &exact);
+    g_clip_gate = (OsLinClipGenGate){ .last_gen = gen };
+    // Match the 64 KiB poll buffer so existing >4 KiB clips are skipped on startup.
+    const size_t sync_cap = 65536u;
+    uint8_t *tmp = (uint8_t *)malloc(sync_cap);
+    if (tmp) {
+        uint64_t n = switchblade_mac_read_clipboard(host, tmp, sync_cap);
+        if (n > 0) g_last_clip_hash = os_lin_fnv1a_bytes(tmp, (size_t)n);
+        free(tmp);
+    }
+    // Also seed g_last_img_hash so an existing PNG on the clipboard is skipped on startup.
+    if (be == CLIP_BACKEND_WL || be == CLIP_BACKEND_XCLIP) {
+        ClipTypesSnap snap = linux_clipboard_inspect(be);
+        if (snap.valid && !snap.concealed && snap.has_png) {
+            size_t n = 0;
+            uint8_t *img = linux_read_clipboard_png(be, &n, NULL, NULL);
+            if (img) { g_last_img_hash = os_lin_fnv1a_bytes(img, n); free(img); }
+        }
+    }
+    if (exact && gen != 0) os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
     return 1;
 }
 
 uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0) return 0;
-    uint64_t n = switchblade_mac_read_clipboard(host, buf, cap);
-    if (n == 0) return 0;
+    ClipBackend be = pick_clip_read_backend();
+    uint64_t gen = 0;
+    if (be == CLIP_BACKEND_NONE || linux_clip_begin_poll(be, false, &gen)) return 0;
+    ClipTypesSnap snap = linux_clipboard_inspect(be);
+    if (snap.empty || (snap.valid && snap.concealed)) {
+        g_last_clip_hash = g_last_img_hash = 0;
+        os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
+        return 0;
+    }
+    if (!snap.valid) return 0;
+    if (!snap.has_text) {
+        g_last_clip_hash = 0;
+        os_lin_clip_gate_done(&g_clip_gate, gen, true, !snap.has_png);
+        return 0;
+    }
+    if (!snap.has_png) { g_last_img_hash = 0; os_lin_clip_gate_done(&g_clip_gate, gen, false, true); }
+    bool empty_ok = false;
+    uint64_t n = linux_read_clipboard_text(buf, cap, &empty_ok);
+    if (n == 0) {
+        if (empty_ok) { g_last_clip_hash = 0; os_lin_clip_gate_done(&g_clip_gate, gen, true, false); }
+        return 0;
+    }
+    os_lin_clip_gate_done(&g_clip_gate, gen, true, false);
     uint64_t h = os_lin_fnv1a_bytes(buf, (size_t)n);
     if (h == g_last_clip_hash) return 0;
+    if (g_self_text_hash != 0 && h == g_self_text_hash && os_lin_mono_ns() <= g_self_write_until_ns) {
+        g_self_text_hash = 0; g_last_clip_hash = h; return 0;
+    }
     g_last_clip_hash = h;
+    linux_capture_clip_source(host);
     return n;
 }
 
 uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *d, uint64_t dl, uint8_t *o, uint64_t oc) {
-    (void)host;
     if (!d || dl == 0 || !o || oc == 0) return 0;
     ClipBackend be = pick_clip_read_backend();
-    if (be != CLIP_BACKEND_WL && be != CLIP_BACKEND_XCLIP) return 0;
+    uint64_t gen = 0;
+    if ((be != CLIP_BACKEND_WL && be != CLIP_BACKEND_XCLIP) || linux_clip_begin_poll(be, true, &gen)) return 0;
     ClipTypesSnap snap = linux_clipboard_inspect(be);
-    if (!snap.valid || snap.concealed || !snap.has_png) return 0;
+    if (snap.empty || (snap.valid && snap.concealed)) {
+        g_last_clip_hash = g_last_img_hash = 0;
+        os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
+        return 0;
+    }
+    if (!snap.valid || !snap.has_png) {
+        if (snap.valid) {
+            g_last_img_hash = g_img_backoff_until_ns = 0; g_img_oversize_logged = false;
+            os_lin_clip_gate_done(&g_clip_gate, gen, !snap.has_text, true);
+        }
+        return 0;
+    }
+    if (!snap.has_text) g_last_clip_hash = 0;
+    else if (g_last_clip_hash != 0) { os_lin_clip_gate_done(&g_clip_gate, gen, false, true); return 0; }
+    if (g_img_backoff_until_ns > os_lin_mono_ns()) return 0;
 
-    char *argv_wl[] = { (char *)"wl-paste", (char *)"--type", (char *)"image/png", NULL };
-    char *argv_xc[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"image/png", NULL };
-    char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
-
-    size_t max_img = 4u * 1024u * 1024u;
-    uint8_t *img = (uint8_t *)malloc(max_img + 1u);
+    size_t n = 0;
+    bool oversize = false, timed_out = false;
+    uint8_t *img = linux_read_clipboard_png(be, &n, &oversize, &timed_out);
+    if (oversize) {
+        g_img_backoff_until_ns = os_lin_mono_ns() + OS_LIN_CLIP_IMG_BACKOFF_NS;
+        os_lin_clip_gate_done(&g_clip_gate, gen, false, true);
+        if (!g_img_oversize_logged || os_lin_debug_on()) {
+            g_img_oversize_logged = true;
+            fprintf(stderr, "switchblade: skipping clipboard image larger than %u MiB\n",
+                    (unsigned)(OS_LIN_CLIP_IMG_MAX_BYTES / (1024u * 1024u)));
+        }
+        return 0;
+    }
+    if (timed_out) { g_clip_snap = (ClipTypesSnap){ .until_ns = os_lin_mono_ns() + 1000000000uLL }; return 0; }
     if (!img) return 0;
-    Gui2LinuxChildOpts opts = { .timeout_ms = 400, .merge_stderr = false, .drain_to_eof = false };
-    int code = 127;
-    size_t n = gui2_linux_run_child((char *const *)argv, &opts, (char *)img, max_img + 1u, &code);
-    if (code != 0 || n < 24u || img[0] != 0x89u || img[1] != 'P' || img[2] != 'N' || img[3] != 'G') {
+    g_img_oversize_logged = false;
+
+    g_clip_snap.until_ns = 0;
+    ClipTypesSnap after = linux_clipboard_inspect(be);
+    if (!after.valid || after.concealed) {
+        if (after.valid) os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
+        free(img); return 0;
+    }
+    os_lin_clip_gate_done(&g_clip_gate, gen, false, true);
+    uint64_t h = os_lin_fnv1a_bytes(img, n);
+    if (h == g_last_img_hash) { free(img); return 0; }
+    if (g_self_img_hash != 0 && h == g_self_img_hash && os_lin_mono_ns() <= g_self_write_until_ns) {
+        g_self_img_hash = 0;
+        g_last_img_hash = h;
         free(img);
         return 0;
     }
-    uint64_t h = os_lin_fnv1a_bytes(img, n);
-    if (h == g_last_img_hash) { free(img); return 0; }
     g_last_img_hash = h;
 
     char dir[512]; os_lin_cstr_from_slice(dir, sizeof(dir), d, dl);
@@ -285,11 +475,19 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *d, u
     uint32_t pw = ((uint32_t)img[16] << 24) | ((uint32_t)img[17] << 16) | ((uint32_t)img[18] << 8) | img[19];
     uint32_t ph = ((uint32_t)img[20] << 24) | ((uint32_t)img[21] << 16) | ((uint32_t)img[22] << 8) | img[23];
     free(img);
+    linux_capture_clip_source(host);
     int w = snprintf((char *)o, (size_t)oc, "%s\t%u\t%u\t%zu", out_path, pw, ph, n);
     return (w > 0 && (uint64_t)w < oc) ? (uint64_t)w : 0;
 }
 
-uint64_t switchblade_mac_clipboard_source(uint64_t host, uint8_t *o, uint64_t oc) { (void)host;(void)o;(void)oc; return 0; }
+uint64_t switchblade_mac_clipboard_source(uint64_t host, uint8_t *o, uint64_t oc) {
+    if (!o || oc == 0 || gui2_linux_shell_is_headless(host)) return 0;
+    if (g_clip_src_id[0] == '\0' && g_clip_src_name[0] == '\0') return 0;
+    int w = snprintf((char *)o, (size_t)oc, "%s\t%s", g_clip_src_id, g_clip_src_name);
+    if (w <= 0) return 0;
+    size_t n = (uint64_t)w < oc ? (size_t)w : (size_t)(oc - 1u);
+    return (uint64_t)gui2_linux_utf8_floor(o, n, (size_t)oc);
+}
 
 uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, uint64_t pl) {
     (void)host;
@@ -299,7 +497,8 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > OS_LIN_CLIP_IMG_MAX_BYTES) {
         close(fd);
         return 0;
     }
@@ -321,7 +520,16 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
     char *argv_wl[] = { (char *)"wl-copy", (char *)"--type", (char *)"image/png", NULL };
     char *argv_xc[] = { (char *)"xclip", (char *)"-i", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"image/png", NULL };
     char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
-    bool ok = linux_write_clipboard_argv((char *const *)argv, buf, got, 250);
+    bool ok = linux_write_clipboard_argv((char *const *)argv, buf, got, 1000);
+    if (ok) {
+        g_img_backoff_until_ns = 0;
+        g_img_oversize_logged = false;
+        g_last_clip_hash = 0;
+        g_self_text_hash = 0;
+        g_last_img_hash = os_lin_fnv1a_bytes(buf, got);
+        g_self_img_hash = g_last_img_hash;
+        g_self_write_until_ns = os_lin_mono_ns() + OS_LIN_CLIP_SELF_ECHO_NS;
+    }
     free(buf);
     return ok ? 1u : 0u;
 }
@@ -370,7 +578,7 @@ uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *p, u
     char *argv_xc[] = { (char *)"xclip", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"text/uri-list", (char *)"-i", NULL };
     char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
     bool ok = linux_write_clipboard_argv((char *const *)argv, (const uint8_t *)uri, ulen, 250);
-    if (ok) g_last_clip_hash = os_lin_fnv1a_bytes((const uint8_t *)uri, ulen);
+    if (ok) { g_last_clip_hash = 0; g_last_img_hash = 0; }
     return ok ? 1u : 0u;
 }
 
@@ -537,9 +745,26 @@ uint64_t switchblade_mac_ax_paste_back(uint64_t h, const uint8_t *b, uint64_t l,
 }
 
 uint64_t switchblade_mac_clipboard_set_secret(const uint8_t *text, uint64_t text_len) {
-    // Write via the active Linux backend (updates g_last_clip_hash so Switchblade skips re-recording).
-    // TODO: advertise x-kde-passwordManagerHint once multi-target clipboard serving is wired in-process.
-    return switchblade_mac_write_clipboard(0u, text, text_len);
+    if (!text || text_len == 0) return 0u;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *x11 = getenv("DISPLAY");
+    bool ok = false;
+    if (wl && wl[0]) {
+        if (!os_lin_has_cmd("wl-copy") || !os_lin_wl_copy_supports_sensitive()) {
+            fprintf(stderr, "switchblade: refusing to copy secret without concealment (requires wl-clipboard 2.3+ with wl-copy --sensitive)\n");
+            return 0u;
+        }
+        char *argv[] = { (char *)"wl-copy", (char *)"--sensitive", NULL };
+        ok = linux_write_clipboard_argv(argv, text, (size_t)text_len, 250);
+    } else if (x11 && x11[0]) {
+        // xclip/xsel only advertise a single target; serve CLIPBOARD via libxcb with concealment hints.
+        ok = os_lin_x11_set_secret(text, (size_t)text_len);
+    }
+    if (ok) {
+        g_clip_snap.until_ns = 0;
+        g_last_clip_hash = os_lin_fnv1a_bytes(text, (size_t)text_len);
+    }
+    return ok ? 1u : 0u;
 }
 
 uint64_t switchblade_mac_ax_paste_back_image(uint64_t h, const uint8_t *p, uint64_t pl) {
@@ -564,4 +789,11 @@ uint64_t switchblade_mac_write_clipboard_rich(uint64_t h, const uint8_t *t, uint
 uint64_t switchblade_mac_ax_paste_back_rich(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml) {
     (void)r; (void)rl; (void)m; (void)ml;
     return switchblade_mac_ax_paste_back(h, t, tl, 0uLL);
+}
+
+uint64_t switchblade_mac_ax_paste_back_secret(uint64_t h, const uint8_t *b, uint64_t l) {
+    if (h == 0uLL || gui2_linux_shell_is_headless(h)) return 0;
+    PasteTool tool = pick_paste_tool();
+    if (tool == PASTE_TOOL_NONE || !switchblade_mac_clipboard_set_secret(b, l)) return 0;
+    return spawn_delayed_ctrl_v(h, tool, 0uLL);
 }

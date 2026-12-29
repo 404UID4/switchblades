@@ -13,15 +13,24 @@ extern "C" {
 #endif
 
 // TextRun.face slots 0..3 are system sans (regular/medium/semibold/bold), 4 mono, 5 light sans,
-// 6 tabular-digits mono, 7 internal Windows icon font (lowered IconRuns); UI_FACE_USER..UI_FACE_SLOTS-1 are app-registered faces.
-#define UI_FACE_MONO         4u
-#define UI_FACE_LIGHT        5u
-#define UI_FACE_TABULAR_MONO 6u
-#define UI_FACE_ICON         7u
-#define UI_FACE_USER         16u
-#define UI_FACE_SLOTS        256u
+// 6 tabular-figures regular sans, 7..8 italic sans (regular/medium), 9..11 serif (regular/semibold/italic),
+// 12..13 tabular-figures sans (medium/light), 15 internal Windows icon font (lowered IconRuns);
+// UI_FACE_USER..UI_FACE_SLOTS-1 are app-registered faces.
+#define UI_FACE_MONO           4u
+#define UI_FACE_LIGHT          5u
+#define UI_FACE_TABULAR_MONO   6u
+#define UI_FACE_ITALIC         7u
+#define UI_FACE_ITALIC_MEDIUM  8u
+#define UI_FACE_SERIF          9u
+#define UI_FACE_SERIF_BOLD     10u
+#define UI_FACE_SERIF_ITALIC   11u
+#define UI_FACE_TABULAR_MEDIUM 12u
+#define UI_FACE_TABULAR_LIGHT  13u
+#define UI_FACE_ICON           15u
+#define UI_FACE_USER           16u
+#define UI_FACE_SLOTS          256u
 static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
-    if (face > UI_FACE_TABULAR_MONO && face < UI_FACE_USER) return 0u;
+    if (face > UI_FACE_TABULAR_LIGHT && face < UI_FACE_USER) return 0u;
     return face < UI_FACE_SLOTS ? face : 0u;
 }
 // TextRun.align: bits 0..1 horizontal align (0..2), bits 4..5 backdrop polarity, bit 7 overlay.
@@ -155,6 +164,19 @@ void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
 // flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
 void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+
+// DirectWrite ClearType blend parameters resolved from IDWriteRenderingParams (per-monitor when
+// hmonitor is non-NULL, otherwise the system default) and IDWriteGlyphRunAnalysis::GetAlphaBlendParams.
+typedef struct UiClearTypeParams {
+    float gamma;                       // DirectWrite blend gamma (default 1.8)
+    float enhanced_contrast;           // DirectWrite ClearType enhanced contrast (default 0.5)
+    float grayscale_enhanced_contrast; // DirectWrite grayscale enhanced contrast (default 1.0)
+    float cleartype_level;             // 0.0 (grayscale) .. 1.0 (full ClearType)
+    bool  bgr;                         // true when pixel geometry is DWRITE_PIXEL_GEOMETRY_BGR
+    bool  flat;                        // true when pixel geometry is DWRITE_PIXEL_GEOMETRY_FLAT
+} UiClearTypeParams;
+
+bool           ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearTypeParams *out);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,
@@ -186,18 +208,21 @@ typedef enum UiWinSurfaceKind {
 
 typedef struct UiWinSurface {
     UiWinSurfaceKind kind;
-    void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
+    void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND or UI_WIN_SURFACE_DCOMP
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
     bool             is_overlay;  // Overlay HUD surface (disables ClearType; 0 B companion atlas)
+    bool             theme_light; // Initial opaque clear theme (false = dark, true = light)
 } UiWinSurface;
 
 typedef struct UiGpu UiGpu;
 
-// Re-reads OS ClearType settings (SPI_GETFONTSMOOTHING{,TYPE,CONTRAST,ORIENTATION}) and the
-// BLOOD_UI_CLEARTYPE environment override. Safe to call on WM_SETTINGCHANGE from any thread.
+// Re-reads OS ClearType enablement (SPI_GETFONTSMOOTHING{,TYPE}) and BLOOD_UI_CLEARTYPE, and
+// invalidates cached per-monitor DirectWrite IDWriteRenderingParams. Safe from any thread.
 void     ui_gpu_refresh_cleartype(void);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);
+// Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
+void     ui_gpu_set_theme(UiGpu *g, bool light);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token);
 // Renders one full frame (quads, vibrancy, tris, images, strokes, text) and returns encode+submit us.
@@ -261,10 +286,10 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
 // -----------------------------------------------------------------------------
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
-// (UI_CAP_GLASS stays unset until D3D12 implements per-quad QUAD_FROST blur.)
 // -----------------------------------------------------------------------------
 #define UI_CAP_WIN_ALL (        \
     UI_CAP_TRIS               | \
+    UI_CAP_GLASS              | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
     UI_CAP_SHADER_RELOAD      | \
@@ -290,6 +315,9 @@ typedef enum UiWinCursor {
 // Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
 // (windowed or headless) without a host handle. Race-free and safe from any thread.
 void     blood_win_wake_ui(void);
+// Returns the live Win32 HWND (opaque void*) owning host, or NULL when invalid or headless.
+// Safe to pass to blood_win_set_titlebar, blood_win_set_window_opacity, and blood_win_set_window_icon.
+void    *blood_win_hwnd_for_host(uint64_t host);
 // Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
 // via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
@@ -427,6 +455,12 @@ void            blood_win_on_appearance_change(uint64_t host);
 // -----------------------------------------------------------------------------
 // C23 UI Automation provider (uia_win.c)
 // -----------------------------------------------------------------------------
+// Shared window-title buffer capacity (255 UTF-8 bytes plus NUL; at most 255 UTF-16 units plus NUL).
+#define UI_WIN_TITLE_CAP 256
+// Converts a NUL-terminated UTF-8 title into dst (including its trailing NUL), or copies fallback
+// when title_utf8 is NULL/empty or conversion fails. Defined in uia_win.c.
+void       ui_win_title_to_wide(const char *title_utf8, wchar_t dst[UI_WIN_TITLE_CAP], const wchar_t *fallback);
+
 typedef struct UiWinA11y UiWinA11y;
 // Invoked while holding UiWinA11y's shared SRWLock so ui_win_a11y_destroy drains in-flight
 // callbacks before teardown frees ctx. Must be non-blocking and never re-enter ui_win_a11y_*.

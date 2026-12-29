@@ -142,12 +142,17 @@ pub struct OverrideStore {
     /// Include retained clips in Root search, independently of recording and the Latest Clip widget.
     pub clip_in_search: bool = true
     pub clip_in_search_set: bool = false
+    /// Include files and folders in Root search (`FS` row). Search Files always shows them.
+    pub files_in_search: bool = true
+    /// The fiat code money converts to when a query names no target (`DC` row once changed from USD).
+    pub default_currency: str = DEFAULT_CURRENCY
     /// Whether selecting a link in Clipboard fetches remote preview metadata (`LP` row; defaults to true).
     pub link_previews: bool = true
     pub link_previews_set: bool = false
-    /// How long unpinned clips stay and how many are kept.
+    /// How long unpinned clips stay, how many are kept, and their total storage cap.
     pub clip_retention: ClipRetention = ClipRetention.Quarter
     pub clip_max_items: ClipMaxItems = ClipMaxItems.TwoThousand
+    pub clip_max_bytes: ClipMaxBytes = ClipMaxBytes.Mb512
     /// What Return does on a clip.
     pub clip_enter_action: ClipEnterAction = ClipEnterAction.Paste
     /// Lowercased bundle IDs and app names skipped while recording (`I\t` rows once customized).
@@ -156,6 +161,8 @@ pub struct OverrideStore {
     pub ignored_apps_custom: bool = false
     /// User-defined wildcard/substring patterns skipped while recording text clips (`J\t` rows).
     pub ignored_patterns: Vec<str> = []
+    /// Skip high-confidence API keys, tokens, and private keys while recording (`IS` row only when false).
+    pub ignore_secrets: bool = true
     /// Panel startup and Labs flags (`F` = compact panel on open, `L` = spring expand; both default false).
     pub labs_focused_search: bool = false
     pub labs_focused_search_set: bool = false
@@ -175,7 +182,7 @@ pub struct OverrideStore {
     pub contacts_opened: bool = false
     pub contacts_opened_set: bool = false
     pub ext_off: Vec<str> = []
-    /// Settings › General › Fallback Commands, in order (`FB` rows once changed from Google, GitHub).
+    /// Settings › Search › Fallback Commands, in order (`FB` rows once changed from Google, GitHub).
     pub fallbacks: Vec<str> = []
     pub fallbacks_set: bool = false
 }
@@ -215,6 +222,19 @@ pub fn OverrideStore.demo() -> OverrideStore {
     demo_terminal_shortcut(mut o, "app:/Applications/Ghostty.app")
     let _ = OverrideStore.toggle_pin(mut o, "app:/Applications/Safari.app")
     let _ = OverrideStore.toggle_pin(mut o, "app:/Applications/Ghostty.app")
+    o
+}
+
+/// Platform-aware demo overrides paired with `CatalogIndex.demo_for`; keeps `OverrideStore.demo()`
+/// unchanged for macOS and existing unit tests.
+pub fn OverrideStore.demo_for(platform: Platform) -> OverrideStore {
+    if !platform.is_windows() { return OverrideStore.demo() }
+    let o = OverrideStore.new()
+    o.hyperkey = HyperkeyConfig { enabled: true, quick: HyperkeyQuick.Escape }
+    OverrideStore.set_hotkey(mut o, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+    demo_terminal_shortcut(mut o, WIN_DEMO_TERMINAL_KEY)
+    let _ = OverrideStore.toggle_pin(mut o, WIN_DEMO_EDGE_KEY)
+    let _ = OverrideStore.toggle_pin(mut o, WIN_DEMO_TERMINAL_KEY)
     o
 }
 
@@ -260,6 +280,22 @@ pub fn OverrideStore.toggle_pin(mut o: OverrideStore, key: str) -> bool {
         o.pins.push(key.clone())
         true
     }
+}
+
+/// Put `key` right after the pin `prev`, or first when `prev` is "", pinning it if it wasn't. Pins that
+/// Root doesn't show keep their places. True when the order changed.
+pub fn OverrideStore.place_pin(mut o: OverrideStore, key: str, prev: str) -> bool {
+    if key.len() == 0 || key == prev || (prev.len() > 0 && !OverrideStore.is_pinned(o, prev)) { return false }
+    let next: Vec<str> = if prev.len() == 0 { [key.clone()] } else { [] }
+    for p in o.pins {
+        if p != key { next.push(p.clone()) }
+        if p == prev { next.push(key.clone()) }
+    }
+    if next == o.pins { return false }
+    o.pin_keys = Map.new()
+    for i: u64 in 0..next.len() { o.pin_keys.insert(next[i].clone(), i) }
+    o.pins = next
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -413,7 +449,7 @@ priv fn override_lookup_migration(key: str, pairs: Vec<(str, str)>) -> Option<st
     .None
 }
 
-/// Migrate pins, hidden items, aliases, and hotkeys across `(legacy_key, canonical_key)` pairs.
+/// Migrate pins, hidden items, aliases, hotkeys, and Root fallbacks across `(legacy_key, canonical_key)` pairs.
 pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, str)>) -> bool {
     if pairs.len() == 0 { return false }
     let changed = false
@@ -494,6 +530,24 @@ pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, 
         }
     }
     o.hotkeys = next_hks
+
+    let cur_fb = OverrideStore.fallback_keys(o)
+    let next_fb: Vec<str> = []
+    let fb_changed = false
+    for fk in cur_fb {
+        let k = match override_lookup_migration(fk, pairs) {
+            .Some(nk) => {
+                fb_changed = true
+                nk
+            }
+            .None => fk.clone()
+        }
+        if !fallback_has(next_fb, k) { next_fb.push(k) }
+    }
+    if fb_changed {
+        OverrideStore.set_fallback_keys(mut o, next_fb)
+        changed = true
+    }
     changed
 }
 

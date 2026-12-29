@@ -93,11 +93,13 @@ if [ "$DEV_MODE" = "1" ]; then
   DEFAULT_EXEC_NAME="switchblade-dev"
   # Unconditional dev bundle identifier so dev & prod TCC/Defaults/LaunchServices never collide.
   BUNDLE_ID="com.anomaly.switchblade.dev"
+  URL_SCHEME="switchblade-dev"
 else
   APP_BUNDLE_DIR="Switchblade.app"
   BUNDLE_DISPLAY_NAME="Switchblade"
   DEFAULT_EXEC_NAME="switchblade"
   BUNDLE_ID="${SWITCHBLADE_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
+  URL_SCHEME="switchblade"
 fi
 EXEC_NAME="${SWITCHBLADE_EXECUTABLE:-$DEFAULT_EXEC_NAME}"
 BUNDLE_VER="${SWITCHBLADE_VERSION:-$DEFAULT_VER}"
@@ -172,11 +174,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$BUNDLE_BUILD</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLName</key><string>$BUNDLE_ID</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>$URL_SCHEME</string>
+      </array>
+    </dict>
+  </array>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Switchblade displays and creates calendar events and opens meeting links locally.</string>
   <key>NSCalendarsUsageDescription</key><string>Switchblade displays and creates calendar events and opens meeting links locally.</string>
   <key>NSCameraUsageDescription</key><string>Switchblade previews your camera locally in Camera Mirror mode.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Switchblade runs optional macOS system commands you trigger.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Switchblade uses Automation to list or switch your open browser tabs, save the current page, and run system or media commands you trigger.</string>
   <key>NSBluetoothAlwaysUsageDescription</key><string>Switchblade lists your paired Bluetooth devices and connects or disconnects them locally.</string>
   <key>NSBluetoothPeripheralUsageDescription</key><string>Switchblade lists your paired Bluetooth devices and connects or disconnects them locally.</string>
   <key>NSContactsUsageDescription</key><string>Switchblade searches your contacts and shows upcoming birthdays locally in memory.</string>

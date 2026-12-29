@@ -75,6 +75,7 @@ typedef struct {
     int index;
     uint64_t host;
     HANDLE stop;
+    HANDLE prev_thread;
 } CameraJob;
 
 typedef struct {
@@ -91,6 +92,7 @@ typedef struct {
     CameraFrame spare;
     HANDLE thread;
     HANDLE stop;
+    HANDLE retiring;
 } CameraState;
 
 static CameraState g_cam;
@@ -477,15 +479,24 @@ static bool camera_refresh_format(IMFSourceReader *reader, uint32_t *w, uint32_t
     if (ok) {
         UINT32 ds = 0u;
         bool has_stride = SUCCEEDED(mt->lpVtbl->GetUINT32(mt, &MF_MT_DEFAULT_STRIDE, &ds));
-        int32_t signed_stride = has_stride ? (int32_t)ds : (int32_t)(uw * 4u);
-        int64_t abs_stride = signed_stride < 0 ? -(int64_t)signed_stride : (int64_t)signed_stride;
-        int64_t min_stride = (int64_t)uw * 4;
-        if (abs_stride < min_stride) abs_stride = min_stride;
-        *w = uw;
-        *h = uh;
-        *stride = (uint32_t)abs_stride;
-        // A positive Media Foundation RGB stride is a bottom-up DIB; negative is top-down.
-        *bottom_up = signed_stride >= 0;
+        LONG fallback = -(LONG)(uw * 4u);
+        if (!has_stride) {
+            GUID subtype = MFVideoFormat_RGB32;
+            (void)mt->lpVtbl->GetGUID(mt, &MF_MT_SUBTYPE, &subtype);
+            LONG calc = 0;
+            if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(subtype.Data1, uw, &calc)) && calc != 0) {
+                fallback = calc;
+            }
+        }
+        uint32_t abs_stride = 0u;
+        bool is_bottom_up = false;
+        ok = sbcam_resolve_rgb32_stride(uw, has_stride, ds, (int32_t)fallback, &abs_stride, &is_bottom_up);
+        if (ok) {
+            *w = uw;
+            *h = uh;
+            *stride = abs_stride;
+            *bottom_up = is_bottom_up;
+        }
     }
     mt->lpVtbl->Release(mt);
     return ok;
@@ -509,7 +520,25 @@ static DWORD WINAPI camera_worker(LPVOID param) {
     uint32_t failure = SBCAM_STATUS_NO_CAMERA;
     bool stopped = false;
 
-    if (camera_mf_ready() && !camera_stop_requested(job)) {
+    if (job->prev_thread) {
+        HANDLE waits[2] = { job->stop, job->prev_thread };
+        DWORD wr = WaitForMultipleObjects(2u, waits, FALSE, 10000u);
+        if (wr == WAIT_OBJECT_0) {
+            stopped = true;
+            CameraState *s = camera_state();
+            if (s) {
+                EnterCriticalSection(&s->lock);
+                if (!s->retiring) { s->retiring = job->prev_thread; job->prev_thread = NULL; }
+                LeaveCriticalSection(&s->lock);
+            }
+        }
+        if (job->prev_thread) {
+            CloseHandle(job->prev_thread);
+            job->prev_thread = NULL;
+        }
+    }
+
+    if (!stopped && camera_mf_ready() && !camera_stop_requested(job)) {
         wchar_t names[SBCAM_MAX_DEVICES][SBCAM_DEVICE_NAME_MAX];
         int name_count = 0;
         if (camera_enum_activates(&devs, &dev_count, names, &name_count) &&
@@ -578,22 +607,40 @@ static DWORD WINAPI camera_worker(LPVOID param) {
                         }
                         IMFMediaBuffer *buf = NULL;
                         if (SUCCEEDED(sample->lpVtbl->ConvertToContiguousBuffer(sample, &buf)) && buf) {
-                            BYTE *ptr = NULL;
-                            DWORD max_len = 0u, cur_len = 0u;
-                            if (SUCCEEDED(buf->lpVtbl->Lock(buf, &ptr, &max_len, &cur_len)) && ptr) {
-                                size_t need = 0u;
-                                if (sbcam_frame_size(w, h, stride, &need) && cur_len >= need && max_len >= need &&
-                                    camera_frame_reserve(&work, (size_t)w * 4u * h) &&
-                                    sbcam_normalize_bgra(work.p, work.cap, w * 4u, ptr, (int32_t)stride, w, h, bottom_up)) {
-                                    work.w = w;
-                                    work.h = h;
-                                    work.stride = w * 4u;
-                                    CameraFrame recycled = { 0 };
-                                    if (camera_publish_frame(&work, job->epoch, job->host, &recycled)) {
-                                        work = recycled;
+                            bool copied = false;
+                            IMF2DBuffer *buf2d = NULL;
+                            if (SUCCEEDED(buf->lpVtbl->QueryInterface(buf, &IID_IMF2DBuffer, (void **)&buf2d)) && buf2d) {
+                                BYTE *scanline0 = NULL;
+                                LONG pitch = 0;
+                                if (SUCCEEDED(buf2d->lpVtbl->Lock2D(buf2d, &scanline0, &pitch)) && scanline0) {
+                                    if (camera_frame_reserve(&work, (size_t)w * 4u * h) &&
+                                        sbcam_normalize_bgra_scanline0(work.p, work.cap, w * 4u, scanline0, (int32_t)pitch, w, h)) {
+                                        copied = true;
                                     }
+                                    (void)buf2d->lpVtbl->Unlock2D(buf2d);
                                 }
-                                (void)buf->lpVtbl->Unlock(buf);
+                                buf2d->lpVtbl->Release(buf2d);
+                            } else {
+                                BYTE *ptr = NULL;
+                                DWORD max_len = 0u, cur_len = 0u;
+                                if (SUCCEEDED(buf->lpVtbl->Lock(buf, &ptr, &max_len, &cur_len)) && ptr) {
+                                    size_t need = 0u;
+                                    if (sbcam_frame_size(w, h, stride, &need) && cur_len >= need && max_len >= need &&
+                                        camera_frame_reserve(&work, (size_t)w * 4u * h) &&
+                                        sbcam_normalize_bgra(work.p, work.cap, w * 4u, ptr, (int32_t)stride, w, h, bottom_up)) {
+                                        copied = true;
+                                    }
+                                    (void)buf->lpVtbl->Unlock(buf);
+                                }
+                            }
+                            if (copied) {
+                                work.w = w;
+                                work.h = h;
+                                work.stride = w * 4u;
+                                CameraFrame recycled = { 0 };
+                                if (camera_publish_frame(&work, job->epoch, job->host, &recycled)) {
+                                    work = recycled;
+                                }
                             }
                             buf->lpVtbl->Release(buf);
                         }
@@ -646,8 +693,16 @@ static void camera_stop_stream(uint64_t host, bool clear_texture) {
     }
     if (stop) (void)SetEvent(stop);
     if (th) {
-        (void)WaitForSingleObject(th, wait_ms);
-        CloseHandle(th);
+        if (WaitForSingleObject(th, wait_ms) == WAIT_TIMEOUT && s) {
+            // Keep the handle so the next worker can wait off the UI thread before reopening.
+            EnterCriticalSection(&s->lock);
+            HANDLE old = s->retiring;
+            s->retiring = th;
+            LeaveCriticalSection(&s->lock);
+            if (old) CloseHandle(old);
+        } else {
+            CloseHandle(th);
+        }
     }
     if (stop) CloseHandle(stop);
     if (clear_texture && host != 0u) (void)blood_ui_clear_external_texture(host, SBCAM_EXTERNAL_SLOT);
@@ -721,14 +776,25 @@ static uint32_t camera_start_stream(uint64_t host, int index) {
     job->index = pick;
     job->host = host;
     job->stop = stop_worker;
+    HANDLE prev_thread = NULL;
+    EnterCriticalSection(&s->lock);
+    prev_thread = s->retiring;
+    s->retiring = NULL;
+    LeaveCriticalSection(&s->lock);
+    job->prev_thread = prev_thread;
     HANDLE th = CreateThread(NULL, 0u, camera_worker, job, 0u, NULL);
     if (!th) {
+        if (prev_thread) {
+            EnterCriticalSection(&s->lock);
+            if (!s->retiring) { s->retiring = prev_thread; prev_thread = NULL; }
+            LeaveCriticalSection(&s->lock);
+            if (prev_thread) CloseHandle(prev_thread);
+        }
         CloseHandle(stop_worker);
         CloseHandle(stop_ui);
         free(job);
         return camera_fail_start(epoch, SBCAM_STATUS_NO_CAMERA);
     }
-    CloseHandle(stop_worker);
     EnterCriticalSection(&s->lock);
     if (s->epoch == epoch && s->active) {
         s->thread = th;

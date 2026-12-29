@@ -418,6 +418,19 @@ test "a missing local provider parses as Unavailable with honest copy and no age
     assert std.text.contains(sub, "Outlook")
     assert sched_unavailable_toast(Platform.Windows) == "Calendar unavailable · classic Outlook required"
     assert sched_unavailable_toast(Platform.MacOS) == "Calendar unavailable"
+    provide { TextMeasure.Proportional } {
+        assert view_text_w(sub, TYPE_LABEL, 0) < 670.0
+        let st = test_launcher(ViewMode.Schedule, true)
+        st.visible = true
+        st.platform = Platform.Windows
+        st.live.schedule = sc
+        let vs = LauncherViewState.new()
+        vs.linux_keys = true
+        LauncherViewState.settle_motion(mut vs)
+        render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Schedule, headless: true }, 1234, 1234)
+        let snap = build_ui_snapshot(st, vs)
+        assert snap.audit_warnings.len() == 0
+    }
 }
 
 test "insert_event keeps events ordered by start" {
@@ -476,4 +489,25 @@ test "schedule footer hides the Open hint while Calendar is loading" {
         render_schedule_view(mut vs_stale, stale, Platform.MacOS, CatalogIndex.new(), "", 0.0, 0, 0.0, GlassConfig {}, options, ActionsMenuState {}, "", now, 0, full)
     }
     assert !vs_stale.footer_hits.any(|h: FooterHit| -> bool { h.label == "Open" })
+}
+
+test "schedule TSV strips trailing CR on CRLF status and event rows" {
+    let now: i64 = 1795626000
+    let sc = ScheduleState.new()
+    ScheduleState.parse_tsv(mut sc, "STATUS\tunavailable\r\n", now)
+    assert sc.status is ScheduleStatus.Unavailable
+    ScheduleState.parse_tsv(mut sc, "STATUS\tprompt\r\n", now)
+    assert sc.status is ScheduleStatus.NeedsPermission
+    ScheduleState.parse_tsv(mut sc, "STATUS\tdenied\r\n", now)
+    assert sc.status is ScheduleStatus.Denied
+
+    let t0 = now + 600
+    let t1 = now + 1800
+    let raw = "STATUS\tok\r\nEV\t$t0\t$t1\t0\t0\t0\t0\tWork\tSync\t\t\thttps://meet.google.com/abc-defg-hij\r\nEV\t$t0\t$t1\t0\t0\t0\t0\tWork\tTZ Sync\t\t\t\t336699\t-18000\t-14400\r\n"
+    ScheduleState.parse_tsv(mut sc, raw, now)
+    assert sc.status is ScheduleStatus.Ready
+    assert sc.events.len() == 2
+    assert sc.events[0].notes == "https://meet.google.com/abc-defg-hij"
+    assert sc.events[0].video_url == "https://meet.google.com/abc-defg-hij"
+    assert sc.events[1].has_tz_offset && sc.events[1].tz_offset_s == -18000 && sc.events[1].end_tz_offset_s == -14400
 }

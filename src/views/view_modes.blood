@@ -34,7 +34,9 @@ priv fn cam_device_label(cam: CameraState, toast: str) -> str {
 /// The Camera view's bottom-left camera switcher pill, sized in three steps to a label of
 /// `label_len` bytes; draw and hit-test share it.
 priv fn cam_device_pill_rect(label_len: u64) -> ui.Rect {
-    let w: f32 = if label_len > 26 { 290.0 } else if label_len > 14 { 236.0 } else { 154.0 }
+    let w: f32 = if std.os.windows() {
+        snap_half_pt(std.num.clamp(42.0 + label_len.to_f32() * 6.9, 96.0, 290.0))
+    } else if label_len > 26 { 290.0 } else if label_len > 14 { 236.0 } else { 154.0 }
     ui.Rect { x: 14.0, y: PANEL_H - 44.0, w, h: 30.0 }
 }
 
@@ -86,21 +88,9 @@ priv fn hit_test_camera_scan_pill(px: f32, py: f32) -> bool {
     hit_test_rect(cam_scan_pill_rect(), 2.0, px, py)
 }
 
-/// Hit-test an emoji tile in the grid at scroll `scroll_y`, shifted down when the draft strip is open.
+/// Hit-test an emoji tile in the flat grid at scroll `scroll_y`, shifted down when the draft strip is open.
 priv fn hit_test_emoji_tile(px: f32, py: f32, scroll_y: f32, count: u64, has_draft: bool) -> Option<u64> {
-    let lv = emoji_list_viewport_ex(count, has_draft)
-    if px < EMOJI_GRID_X {
-        Option<u64>.None
-    } else if lv.hit(py, scroll_y) is .Some(row) {
-        let cell_w = EMOJI_TILE_W + EMOJI_GAP
-        let col = ((px - EMOJI_GRID_X) / cell_w).floor().to_u64()
-        let lx = (px - EMOJI_GRID_X) - col.to_f32() * cell_w
-        let ly = py - lv.row_y(scroll_y, row)
-        let idx = row * EMOJI_COLS + col
-        if col < EMOJI_COLS && lx < EMOJI_TILE_W && ly < EMOJI_TILE_H && idx < count { Option<u64>.Some(idx) } else { Option<u64>.None }
-    } else {
-        Option<u64>.None
-    }
+    hit_test_emoji_tile_sectioned(px, py, scroll_y, count, has_draft, 0)
 }
 
 /// Render the Processes & Listening Ports view with live CPU/RAM/port badges and SIGTERM / SIGKILL controls.
@@ -165,6 +155,7 @@ priv fn render_emoji_view(
     mut vs: LauncherViewState,
     catalog: Vec<EmojiEntry>,
     hits: Vec<EmojiHit>,
+    fav_count: u64,
     query: str,
     query_w_pt: f32,
     query_sel_all: bool,
@@ -188,14 +179,15 @@ priv fn render_emoji_view(
             EmptyState { symbol: "plus.square.on.square", headline: "Add these emoji to your combo", message: "Press ↵ to append them to the draft above" }
         } else {
             let rem = EmojiDraftState.remaining(draft)
+            let save_key = if vs.linux_keys { "Ctrl+↵" } else { "⌘↵" }
             let msg = if rem == 0 {
-                "Press ⌘↵ to save it, or remove an emoji first"
+                "Press $save_key to save it, or remove an emoji first"
             } else if draft.items.len() == 0 {
                 "Paste up to ${EMOJI_COMBO_MAX_GLYPHS} emoji to add them"
             } else if rem == 1 {
-                "Only 1 slot left — trim the search or press ⌘↵ to save"
+                "Only 1 slot left — trim the search or press $save_key to save"
             } else {
-                "Only $rem slots left — trim the search or press ⌘↵ to save"
+                "Only $rem slots left — trim the search or press $save_key to save"
             }
             EmptyState { symbol: if rem == 0 { "checkmark.circle" } else { "plus.square.on.square" }, headline: "Combo holds up to ${EMOJI_COMBO_MAX_GLYPHS} emoji", message: msg }
         }
@@ -207,21 +199,19 @@ priv fn render_emoji_view(
         let es = EmptyState { symbol: "face.smiling", headline: "No matching emoji", message: "Try another keyword or clear your filter" }
         view_emit_empty_state(mut vs, es, full_clip)
     } else {
-        let cell_w = EMOJI_TILE_W + EMOJI_GAP
-        let lv = emoji_list_viewport_ex(cnt, drafting)
+        let fav = std.num.min(fav_count, cnt)
+        let lv = emoji_list_viewport_sectioned(cnt, drafting, fav)
         let grid_clip = lv.clip(scroll_y, 0.0, PANEL_W)
+        view_emit_list_sections(mut vs, lv, scroll_y, grid_clip)
         for row: u64 in lv.first_row(scroll_y)..lv.end_row(scroll_y) {
             for col: u64 in 0..EMOJI_COLS {
-                let idx = row * EMOJI_COLS + col
-                if idx >= cnt { break () }
-                let tx = EMOJI_GRID_X + col.to_f32() * cell_w
-                let ty = lv.row_y(scroll_y, row)
+                let idx = emoji_tile_at(row, col, cnt, fav) ?? break ()
                 let is_sel = idx == selected
-                let tile = ui.Rect { x: tx, y: ty, w: EMOJI_TILE_W, h: EMOJI_TILE_H }
+                let tile = emoji_tile_rect(lv, scroll_y, row, col)
                 if is_sel {
                     view_box(mut vs, tile, grid_clip, RADIUS_INNER, RULE_W, view_glass_themed(vs.th, GlassTone.Control), view_glass_themed(vs.th, GlassTone.ControlRim))
                     view_emit_selection_surface(mut vs, glass, tile, RADIUS_INNER, grid_clip)
-                } else if view_is_hovered(vs, RowHoverCheck { row: idx, selected: is_sel, actions_open: actions.open }) {
+                } else if emoji_tile_is_hovered(mut vs, tile, lv, idx, is_sel, actions.open, fav > 0) {
                     view_emit_hover_surface(mut vs, tile, RADIUS_INNER, grid_clip)
                 }
                 let em = catalog[hits[idx].emoji_idx]
@@ -351,14 +341,20 @@ priv fn render_camera_view(
     platform: Platform,
 ) {
     let feed_rect = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    // Match the panel glass card's corner radius (22 pt default, 8 pt under Windows DWM backdrops).
+    let corner_r: f32 = if vs.buffers.quads.len() > 0 {
+        std.simd.f16x4.to_array(vs.buffers.quads[0].radii)[0].to_f32()
+    } else {
+        PANEL_RADIUS
+    }
     if cam.status is CameraStatus.Live {
-        encode_icon_run(mut vs.icons, feed_rect, full_clip, 0, 0, ICON_CAMERA_FEED, if cam.mirrored { 1 } else { 0 }, 0.0, 0, 0, 0, 255)
+        encode_icon_run(mut vs.icons, feed_rect, full_clip, 0, 0, ICON_CAMERA_FEED, if cam.mirrored { 1 } else { 0 }, corner_r, 0, 0, 0, 255)
     } else if camera_shows_primer(cam.status) {
-        view_fill(mut vs, feed_rect, full_clip, PANEL_RADIUS, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.78))
+        view_fill(mut vs, feed_rect, full_clip, corner_r, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.78))
         let (head, sub, btn) = camera_perm_copy(cam.status is CameraStatus.Denied, platform)
         view_emit_permission_primer(mut vs, PermissionPrimer { symbol: if cam.status is CameraStatus.Denied { "video.slash.fill" } else { "camera.fill" }, headline: head, detail: sub, button: btn }, full_clip)
     } else {
-        view_fill(mut vs, feed_rect, full_clip, PANEL_RADIUS, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.78))
+        view_fill(mut vs, feed_rect, full_clip, corner_r, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.78))
         let sym = if cam.status is CameraStatus.Denied || cam.status is CameraStatus.NoCamera { "video.slash" } else { "camera" }
         view_emit_icon(mut vs, ui.Rect { x: PANEL_W * 0.5 - 18.0, y: 176.0, w: 36.0, h: 36.0 }, full_clip, sym, ICON_SF_SYMBOL, 0, 28.0, IconTint.Role { ink: Ink.Faint, state: State.Selected })
         view_ink_text(mut vs, ui.Rect { x: 40.0, y: 222.0, w: PANEL_W - 80.0, h: 22.0 }, full_clip, camera_status_headline(cam.status), TYPE_HEADLINE, 2, 1, Ink.Text, State.Rest)
@@ -385,30 +381,43 @@ priv fn render_camera_view(
     let dev_r = cam_device_pill_rect(left_txt.len())
     vm_emit_cam_pill(mut vs, dev_r, 15.0, full_clip)
     view_emit_icon(mut vs, dev_r.offset(11.0, 8.0).with_w(14.0).with_h(14.0), full_clip, if toast.len() > 0 { "checkmark.circle.fill" } else { "video.fill" }, ICON_SF_SYMBOL | RUN_OV, 1, 12.0, IconTint.Role { ink: if toast.len() > 0 { Ink.AccentSoft } else { Ink.Title }, state: State.Selected })
-    view_ink_text(mut vs, dev_r.offset(31.0, 5.0).with_w(dev_r.w - 57.0).with_h(20.0), full_clip, left_txt, TYPE_UI, 1, RUN_OV, Ink.Title, State.Selected)
+    let dev_txt_pad: f32 = if platform.is_windows() { 42.0 } else { 57.0 }
+    view_ink_text(mut vs, dev_r.offset(31.0, 5.0).with_w(dev_r.w - dev_txt_pad).with_h(20.0), full_clip, left_txt, TYPE_UI, 1, RUN_OV, Ink.Title, State.Selected)
     if !actions.open {
         let snap_r = cam_snap_rect()
         let act_r = cam_actions_rect(is_live)
         let right_x = snap_r.x
         let pill_y = snap_r.y
+        let win = platform.is_windows()
         if is_live {
             vm_emit_cam_pill(mut vs, snap_r.with_w(snap_r.w + act_r.w), 15.0, full_clip)
-            view_ink_text(mut vs, snap_r.offset(12.0, 5.0).with_w(46.0).with_h(20.0), full_clip, "Snap", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
-            vm_emit_cam_keycap(mut vs, right_x + 64.0, pill_y + 5.5, 20.0, if has_scan { "␣" } else { "↵" }, full_clip)
+            if win {
+                let snap_lbl = if has_scan { "Space" } else { "Enter" }
+                let snap_kw: f32 = if has_scan { 38.0 } else { 36.0 }
+                let snap_kx = right_x + snap_r.w - 10.0 - snap_kw
+                view_ink_text(mut vs, ui.Rect { x: right_x + 8.0, y: pill_y + 5.0, w: snap_kx - 6.0 - (right_x + 8.0), h: 20.0 }, full_clip, "Snap", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
+                vm_emit_cam_keycap(mut vs, snap_kx, pill_y + 5.5, snap_kw, snap_lbl, full_clip)
+            } else {
+                view_ink_text(mut vs, snap_r.offset(12.0, 5.0).with_w(46.0).with_h(20.0), full_clip, "Snap", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
+                vm_emit_cam_keycap(mut vs, right_x + 64.0, pill_y + 5.5, 20.0, if has_scan { "␣" } else { "↵" }, full_clip)
+            }
             view_layer_box(mut vs, act_r.offset(0.0, 8.0).with_w(1.0).with_h(14.0), full_clip, LAYER_OV, 0.0, 0.0, vs.th.border(Border.Strong, State.Rest), ui.Color.clear())
         } else {
             vm_emit_cam_pill(mut vs, act_r, 15.0, full_clip)
         }
-        view_ink_text(mut vs, snap_r.offset(101.0, 5.0).with_w(50.0).with_h(20.0), full_clip, "Actions", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
-        let mod_lbl = if platform.is_windows() { "Ctrl" } else { "⌘" }
-        let mod_w: f32 = if platform.is_windows() { 30.0 } else { 20.0 }
-        vm_emit_cam_keycap(mut vs, right_x + 158.0, pill_y + 5.5, mod_w, mod_lbl, full_clip)
-        vm_emit_cam_keycap(mut vs, right_x + 158.0 + mod_w + 3.0, pill_y + 5.5, 20.0, "K", full_clip)
+        let ctrl_mod = !platform.is_macos()
+        let mod_lbl = if ctrl_mod { "Ctrl" } else { "⌘" }
+        let mod_w: f32 = if ctrl_mod { 30.0 } else { 20.0 }
+        let act_tx: f32 = if ctrl_mod { 98.0 } else { 101.0 }
+        let act_kx: f32 = if ctrl_mod { 154.0 } else { 158.0 }
+        view_ink_text(mut vs, snap_r.offset(act_tx, 5.0).with_w(50.0).with_h(20.0), full_clip, "Actions", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
+        vm_emit_cam_keycap(mut vs, right_x + act_kx, pill_y + 5.5, mod_w, mod_lbl, full_clip)
+        vm_emit_cam_keycap(mut vs, right_x + act_kx + mod_w + 3.0, pill_y + 5.5, 20.0, "K", full_clip)
     }
     if cam.status is CameraStatus.Live && cam.shutter_flash > 0.001 {
         let fl: f32 = if cam.shutter_flash > 1.0 { 1.0 } else { cam.shutter_flash }
         let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: fl * 0.85 }
-        encode_quad(mut vs.buffers, feed_rect, full_clip, ui.QUAD_RECT, 0u32, 0.0, 0.0, white, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+        encode_quad(mut vs.buffers, feed_rect, full_clip, ui.QUAD_RECT, 0u32, corner_r, 0.0, white, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
     }
 }
 

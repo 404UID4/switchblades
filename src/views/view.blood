@@ -93,16 +93,23 @@ priv fn should_show_ask_hint(query: str, row_count: u64) -> bool {
 /// SF Symbol leading Root's Ask hint and its footer action: a plain chat bubble.
 priv const ASK_SYMBOL: str = "bubble.left.fill"
 
-/// Width of the top-right `Ask ⇥` hint, from its chat bubble to the keycap's right edge.
+/// Width of the top-right `Ask ⇥` hint for the active keycap style, from its chat bubble to the keycap's right edge.
+priv fn view_ask_hint_w_for(linux_keys: bool) -> f32 needs { TextMeasure } {
+    20.0 + view_text_w("Ask", TYPE_UI, 1) + 6.0 + footer_keycap_w(view_key_label(linux_keys, "⇥"))
+}
+
+/// Width of the top-right `Ask ⇥` hint on macOS.
 priv fn view_ask_hint_w() -> f32 needs { TextMeasure } {
-    20.0 + view_text_w("Ask", TYPE_UI, 1) + 6.0 + 20.0
+    view_ask_hint_w_for(false)
 }
 
 /// The `Ask ⇥` hint in the search row, ending flush at `PANEL_W - SPINE_X` and centred on the
 /// search text's line.
 priv fn view_emit_ask_hint(mut vs: LauncherViewState, full_clip: ui.Rect) needs { TextMeasure } {
     let aw = view_text_w("Ask", TYPE_UI, 1)
-    let x0 = PANEL_W - SPINE_X - view_ask_hint_w()
+    let lbl = view_key_label(vs.linux_keys, "⇥")
+    let cw = footer_keycap_w(lbl)
+    let x0 = PANEL_W - SPINE_X - (20.0 + aw + 6.0 + cw)
     let cap_y: f32 = 18.0
     view_emit_icon(
         mut vs, ui.Rect { x: x0, y: cap_y + 3.0, w: 14.0, h: 14.0 },
@@ -110,7 +117,7 @@ priv fn view_emit_ask_hint(mut vs: LauncherViewState, full_clip: ui.Rect) needs 
         IconTint.Role { ink: Ink.AccentSoft, state: State.Rest },
     )
     view_text(mut vs, ui.Rect { x: x0 + 20.0, y: cap_y, w: aw + 4.0, h: 20.0 }, full_clip, "Ask", size: TYPE_UI, weight: 1, ink: Ink.Quiet, state: State.Selected)
-    view_emit_keycap(mut vs, x0 + 20.0 + aw + 6.0, cap_y, 20.0, "⇥", full_clip, 0)
+    view_emit_keycap(mut vs, x0 + 20.0 + aw + 6.0, cap_y, cw, lbl, full_clip, 0)
 }
 
 /// The Root footer's quiet left label: empty at rest (showing only the Switchblade mark), else what the list holds.
@@ -326,7 +333,7 @@ priv fn view_emit_flip_rows(
             view_emit_selection_surface(mut vs, glass, ui.Rect { x: ROW_PILL_X, y: sel_y, w: pill_w, h: lv.row_height(selected) }, RADIUS_PILL, list_clip)
         }
     }
-    for i: u64 in 0..rows.len() {
+    for i: u64 in 0..lv.count {
         let ry = lv.row_y(scroll_y, i) + RootRowFlip.row_offset(vs.row_flip, i, flip_f)
         if i != hero && root_row_shows(ry, lv.row_height(i), list_clip) {
             view_emit_root_row(mut vs, st, rows[i], i, ry, lv.row_height(i), !strip_focused && i == selected, grouped, actions_open, cmd_held, hide_row_types, glass, LAYER_BASE, list_clip)
@@ -334,12 +341,18 @@ priv fn view_emit_flip_rows(
     }
     if hero < rows.len() {
         let hy = lv.row_y(scroll_y, hero) + RootRowFlip.row_offset(vs.row_flip, hero, flip_f)
-        if root_row_shows(hy, lv.row_height(hero), list_clip) {
+        // A dropped card may still hang past the list's edge, where the drag drew it whole.
+        let hero_clip = if vs.row_flip.held { ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: vs.panel_h } } else { list_clip }
+        if root_row_shows(hy, lv.row_height(hero), hero_clip) {
             let hero_sel = !strip_focused && hero == selected
             let pill = ui.Rect { x: ROW_PILL_X, y: hy, w: pill_w, h: lv.row_height(hero) }
-            view_emit_flip_lift(mut vs, pill, flip_f, list_clip)
-            if hero_sel { view_emit_selection_surface_on(mut vs, glass, pill, RADIUS_PILL, list_clip, 4) }
-            view_emit_root_row(mut vs, st, rows[hero], hero, hy, lv.row_height(hero), hero_sel, grouped, actions_open, cmd_held, hide_row_types, glass, LAYER_OV, list_clip)
+            if vs.row_flip.held {
+                view_emit_held_card(mut vs, glass, pill, hero_clip, flip_f, hero_sel)
+            } else {
+                view_emit_flip_lift(mut vs, pill, flip_f, list_clip)
+                if hero_sel { view_emit_selection_surface_on(mut vs, glass, pill, RADIUS_PILL, list_clip, 4) }
+            }
+            view_emit_root_row(mut vs, st, rows[hero], hero, hy, lv.row_height(hero), hero_sel, grouped, actions_open, cmd_held, hide_row_types, glass, LAYER_OV, hero_clip)
         }
     }
 }
@@ -381,7 +394,7 @@ priv fn view_emit_root_body(
         let top_is_ans = rows.len() > 0 && row_is_answer(rows[0])
         let is_ask_tab = tab_target == RootTabTarget.AskStage || tab_target == RootTabTarget.AskSubmit
         let show_ask = is_ask_tab && !top_is_ans && !actions.open && !vs.card_open && opts.scope is SearchScope.Root && should_show_ask_hint(query, rows.len())
-        let input_w = if show_ask { PANEL_W - SPINE_X * 2.0 - view_ask_hint_w() - 16.0 } else { PANEL_W - SPINE_X * 2.0 }
+        let input_w = if show_ask { PANEL_W - SPINE_X * 2.0 - view_ask_hint_w_for(vs.linux_keys) - 16.0 } else { PANEL_W - SPINE_X * 2.0 }
         let ghost = if opts.inline_ghost && !opts.query_sel_all && opts.cursor_at_end && query.len() > 0 && rows.len() > 0 && !top_is_ans {
             inline_ghost_suffix(query, rows[0].title)
         } else {
@@ -416,12 +429,14 @@ priv fn view_emit_root_body(
             let q_trim = std.text.trim(query)
             let es = if screenshots_is_active(st) { screenshots_empty_state(st.screenshots, query) } else if opts.active_ql_name.len() > 0 {
                 let sym = if opts.active_ql_symbol.len() > 0 { opts.active_ql_symbol.clone() } else { "magnifyingglass" }
-                EmptyState { symbol: sym, headline: "Search ${opts.active_ql_name}", message: "Type a query above and press ↵ to open" }
+                let ret_k = if opts.platform.is_windows() { "Enter" } else { "↵" }
+                EmptyState { symbol: sym, headline: "Search ${opts.active_ql_name}", message: "Type a query above and press $ret_k to open" }
             } else if parse_port_query(query) is .Some {
                 EmptyState { symbol: "network", headline: "Nothing listening on $q_trim", message: "Try another port or open Processes to inspect live sockets" }
             } else if q_trim.len() > 0 {
                 let q_disp = if q_trim.len() <= 36 { q_trim } else { "${q_trim[0..utf8_floor(q_trim, 35)]}…" }
-                EmptyState { symbol: "magnifyingglass", headline: "No results for “$q_disp”", message: "Check your spelling or press ⇥ to ask OpenCode" }
+                let tab_k = if opts.platform.is_windows() { "Tab" } else { "⇥" }
+                EmptyState { symbol: "magnifyingglass", headline: "No results for “$q_disp”", message: "Check your spelling or press $tab_k to ask OpenCode" }
             } else {
                 EmptyState { symbol: "magnifyingglass", headline: "No matching results", message: "Search for an app, file, or command above" }
             }
@@ -433,7 +448,9 @@ priv fn view_emit_root_body(
             let (flip_f, flip_moving) = RootRowFlip.eval(mut vs.row_flip, t_ns)
             moving = flip_moving
             let show_cmd_held = opts.cmd_held && !opts.knobs_open
-            if flip_moving && !compact {
+            if vs.pin_drag.dragging() {
+                moving = view_emit_pin_drag(mut vs, st, rows, lv, glass, opts.hide_row_types, scroll_y, list_clip, full_clip, t_ns)
+            } else if flip_moving && (!compact || vs.row_flip.held) {
                 view_emit_flip_sections(mut vs, lv, scroll_y, flip_f, list_clip)
                 view_emit_flip_rows(mut vs, st, rows, lv, glass, selected, strip_focused, scroll_y, flip_f, actions.open, show_cmd_held, opts.hide_row_types, list_clip)
             } else {
@@ -492,7 +509,7 @@ priv fn render_launcher(
     vs.query_sel_x1 = st.input.query_sel_x1
     vs.sb_alpha = scrollbar_alpha(ScrollbarState { scroll_last_ns: st.input.scroll_last_ns, hover: vs.hover_scrollbar, headless: options.headless }, t_ns)
     let backed = options.headless || (st.platform.is_windows() && (st.panel.glass.backdrop is GlassBackdrop.Auto | GlassBackdrop.None))
-    view_emit_glass_card(mut vs, st.panel.glass, backed, full_clip)
+    view_emit_glass_card(mut vs, st.panel.glass, backed, panel_corner_radius(st.platform, st.panel.glass.backdrop), full_clip)
     let (mode_a, _, mode_moving) = view_drive_mode_fade(mut vs, vs.frame_snap, t_s)
     widget_motion_frame(mut vs, options.mode, st.live.root_widgets, t_s)
     let pop_moving = view_drive_actions_popover(mut vs, st.overlay.actions.open, options, t_s)
@@ -505,7 +522,7 @@ priv fn render_launcher(
     if !(options.mode is ViewMode.Timers) && (vs.timer_roll.id != 0 || (vs.timer_roll.wheel is .Some)) { vs.timer_roll = TimerRoll {} }
     if !(options.mode is ViewMode.Audio) { view_reset_audio_volume(mut vs) }
     if !(options.mode is ViewMode.Storage) && vs.storage.time != 0.0 { vs.storage = StorageMotion {} }
-    let sy = snap_half_pt(st.scroll_y)
+    let sy = snap_half_pt(view_step_pin_drag(mut vs, st, t_ns))
     vs.fade = mode_a
     let body_moving = if template_form_open(st) {
         render_template_form_view(mut vs, st, now_s, full_clip)
@@ -531,8 +548,7 @@ priv fn render_launcher(
             } else if st.overlay.paste_deck.open {
                 render_paste_deck_view(mut vs, st.overlay.paste_deck, st.clipboard, st.catalog.cat, options, st.overlay.toast, now_s, t_ns, full_clip)
             } else {
-                render_clipboard_view(mut vs, st.clipboard, st.catalog.cat, st.input.clip_indices, options, st.query, st.input.query_w, st.selected, sy, st.panel.glass, st.overlay.actions, st.overlay.toast, now_s, full_clip)
-                false
+                render_clipboard_view(mut vs, st.clipboard, st.catalog.cat, st.input.clip_indices, options, st.query, st.input.query_w, st.selected, sy, st.panel.glass, st.overlay.actions, st.overlay.toast, now_s, t_ns, full_clip)
             }
         }
         ViewMode.Processes => {
@@ -543,7 +559,7 @@ priv fn render_launcher(
             if st.overlay.combo_ed.open {
                 render_emoji_combo_editor_view(mut vs, st.overlay.combo_ed, st.overlay.toast, full_clip)
             } else {
-                render_emoji_view(mut vs, st.catalog.emojis, st.catalog.emoji_hits, st.query, st.input.query_w, options.query_sel_all, st.selected, sy, st.panel.glass, st.overlay.actions, st.overlay.toast, st.overlay.combo_draft, full_clip)
+                render_emoji_view(mut vs, st.catalog.emojis, st.catalog.emoji_hits, emoji_fav_section_count(st), st.query, st.input.query_w, options.query_sel_all, st.selected, sy, st.panel.glass, st.overlay.actions, st.overlay.toast, st.overlay.combo_draft, full_clip)
             }
             false
         }
@@ -572,7 +588,7 @@ priv fn render_launcher(
             false
         }
         ViewMode.Storage => {
-            render_storage_view(mut vs, st, options, sy, full_clip, t_s)
+            render_storage_view(mut vs, st, options, sy, full_clip, t_s, now_s)
             false
         }
         ViewMode.Windows => {

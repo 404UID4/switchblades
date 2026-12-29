@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "shell_linux_internal.h"
+#include "shell_linux_hotkeys_portal.h"
 #include "../../ui/ui_host_table.h"
 #include <fcntl.h>
 #include <math.h>
@@ -11,8 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <xkbcommon/xkbcommon.h>
-#include <xkbcommon/xkbcommon-keysyms.h>
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 static _Atomic uint64_t g_active_handle;
@@ -52,28 +51,14 @@ void gui2_linux_shell_prepare_relaunch(uint64_t host) {
     }
 }
 
-static void push_ev_locked(LinuxShell *s, HostEvent ev) {
-    if (s->head != s->tail && (ev.kind == GUI2_EV_RESIZE || ev.kind == GUI2_EV_MOVE)) {
-        HostEvent *prev = &s->inbox[(s->tail + INBOX_CAP - 1u) % INBOX_CAP];
-        if (prev->kind == ev.kind && prev->mods == ev.mods) {
-            *prev = ev;
-            return;
-        }
-    }
-    uint32_t next = (s->tail + 1u) % INBOX_CAP;
-    if (next != s->head) {
-        s->inbox[s->tail] = ev;
-        s->tail = next;
-    }
-}
-
 static void push_ev(LinuxShell *s, HostEvent ev) {
     if (ev.kind == GUI2_EV_KEY || ev.kind == GUI2_EV_TEXT || ev.kind == GUI2_EV_DOWN ||
-        ev.kind == GUI2_EV_UP || ev.kind == GUI2_EV_SCROLL || ev.kind == GUI2_EV_HOTKEY) {
+        ev.kind == GUI2_EV_UP || ev.kind == GUI2_EV_SCROLL || ev.kind == GUI2_EV_HOTKEY ||
+        ev.kind == UI_EV_PREEDIT || ev.kind == UI_EV_COMMIT) {
         atomic_store(&g_last_activity_ns, sb_sh_mono_ns());
     }
     pthread_mutex_lock(&s->inbox_mu);
-    push_ev_locked(s, ev);
+    (void)sb_sh_inbox_push_locked(s, ev);
     pthread_mutex_unlock(&s->inbox_mu);
 }
 
@@ -109,65 +94,6 @@ void gui2_linux_shell_post_menu(uint64_t host, int32_t a, int32_t b) {
     if (!s) return;
     push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = a, .b = b, .t_ns = sb_sh_mono_ns() });
     sb_sh_wake(s);
-}
-
-uint32_t sb_sh_xkb_mods(struct xkb_state *st) {
-    if (!st) return 0;
-    uint32_t m = 0;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 1u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 2u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 4u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 8u;
-    return m;
-}
-
-// On Linux, Ctrl acts as the primary shortcut modifier (MOD_CMD = 1u, matching view_key_label's
-// ⌘ -> Ctrl keycaps) when Super is not held; clearing MOD_CTRL (8u) keeps KeyMods.only_cmd() true
-// for Ctrl+1..9, Ctrl+D, Ctrl+H, Ctrl+R, and Ctrl+C/X. Holding Super+Ctrl emits pure MOD_CTRL (8u)
-// so explicit ⌃ readline and ranking-reset chords remain reachable.
-uint32_t sb_sh_normalize_mods(uint32_t m) {
-    if ((m & 8u) != 0u) {
-        if ((m & 1u) == 0u) return (m & ~8u) | 1u;
-        return m & ~1u;
-    }
-    return m;
-}
-
-void sb_sh_push_xkb_key(LinuxShell *s, uint32_t kc_xkb, uint32_t override_mods, bool use_override) {
-    if (!s->xkb_st) return;
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, kc_xkb);
-    uint32_t mods = sb_sh_normalize_mods(use_override ? override_mods : sb_sh_xkb_mods(s->xkb_st));
-    uint64_t ts = sb_sh_mono_ns();
-    // Match libs/ui/mac/shell_mac.m (named_key_code) and src/ui_helpers.blood KEY_* constants.
-    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 13, .t_ns = ts });
-    else if (sym == XKB_KEY_Escape) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 27, .t_ns = ts });
-    else if (sym == XKB_KEY_BackSpace) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 127, .t_ns = ts });
-    else if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 9, .t_ns = ts });
-    else if (sym == XKB_KEY_space) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 32, .t_ns = ts });
-    else if (sym == XKB_KEY_Up) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF700, .t_ns = ts });
-    else if (sym == XKB_KEY_Down) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF701, .t_ns = ts });
-    else if (sym == XKB_KEY_Left) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF702, .t_ns = ts });
-    else if (sym == XKB_KEY_Right) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF703, .t_ns = ts });
-    else if (sym == XKB_KEY_Delete) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF728, .t_ns = ts });
-    else if (sym == XKB_KEY_Home) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF729, .t_ns = ts });
-    else if (sym == XKB_KEY_End) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF72B, .t_ns = ts });
-    else if (sym == XKB_KEY_Page_Up) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF72C, .t_ns = ts });
-    else if (sym == XKB_KEY_Page_Down) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = 0xF72D, .t_ns = ts });
-    else if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F20) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = (int32_t)(0xF704u + (uint32_t)(sym - XKB_KEY_F1)), .t_ns = ts });
-    else if ((mods & (1u | 8u)) != 0u) {
-        uint32_t cp = xkb_keysym_to_utf32(sym);
-        if (cp >= 'A' && cp <= 'Z') cp += 32u;
-        if (cp > 0 && cp < 127) push_ev(s, (HostEvent){ .kind = GUI2_EV_KEY, .mods = mods, .a = (int32_t)cp, .t_ns = ts });
-    } else {
-        uint32_t cp = xkb_state_key_get_utf32(s->xkb_st, kc_xkb);
-        if (cp >= 32u && cp != 127u) push_ev(s, (HostEvent){ .kind = GUI2_EV_TEXT, .mods = mods, .b = (int32_t)cp, .t_ns = ts });
-    }
-}
-
-void sb_sh_xkb_cleanup(LinuxShell *s) {
-    if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
-    if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
-    if (s->xkb_ctx) { xkb_context_unref(s->xkb_ctx); s->xkb_ctx = NULL; }
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
@@ -233,7 +159,11 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             return register_shell(s);
         }
         if (!s->png_path[0]) {
-            fprintf(stderr, "switchblade: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) server found; pass --headless-render <out.png> for offscreen capture\n");
+            if (getenv("WAYLAND_DISPLAY") || getenv("DISPLAY")) {
+                fprintf(stderr, "switchblade: failed to open a Wayland/X11 window or initialize the GPU renderer (check Vulkan/OpenGL drivers)\n");
+            } else {
+                fprintf(stderr, "switchblade: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) server found; pass --headless-render <out.png> for offscreen capture\n");
+            }
             if (s->daemon_fd >= 0) {
                 close(s->daemon_fd);
                 if (s->sock_path[0]) unlink(s->sock_path);
@@ -278,7 +208,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         // buffer was presented onto the new surface yet. Push an immediate redraw + wake so Wayland maps
         // xdg_toplevel and X11 paints frame 0 in 0 ms.
         uint64_t now = s->shown_at_ns;
-        push_ev(s, (HostEvent){ .kind = GUI2_EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = 0, .t_ns = now });
+        push_ev(s, (HostEvent){ .kind = GUI2_EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = now });
         push_ev(s, (HostEvent){ .kind = GUI2_EV_TICK, .a = GUI2_TICK_ANIMATION, .t_ns = now });
         sb_sh_wake(s);
     } else if (!want && s->visible) {
@@ -288,21 +218,43 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     return 1;
 }
 
+static int utf8_cp_at_index(const char *str, int want_ix, uint32_t *out_cp) {
+    const uint8_t *p = (const uint8_t *)str;
+    int n = 0;
+    while (*p) {
+        uint8_t c = p[0];
+        uint32_t cp = c;
+        size_t step = 1;
+        if ((c & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (p[1] & 0x3Fu); step = 2;
+        } else if ((c & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); step = 3;
+        } else if ((c & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) | ((uint32_t)(p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu); step = 4;
+        }
+        if (n == want_ix && out_cp) *out_cp = cp;
+        p += step;
+        n++;
+    }
+    return n;
+}
+
 static uint64_t headless_next_panel_event(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     if (ev_cap < 1) return 0;
     HostEvent ev = { 0 };
     ev.t_ns = 1000000000uLL + (uint64_t)s->script_step * 8333333uLL;
     int step = s->script_step++;
-    int qlen = (int)strlen(s->headless_query);
+    uint32_t qcp = 0, aqcp = 0;
+    int qlen = utf8_cp_at_index(s->headless_query, step, &qcp);
     int downs = s->headless_downs > 0 ? s->headless_downs : 0;
     int pin_n = s->headless_pin ? 1 : 0;
     int pre = qlen + downs + pin_n;
     int act_n = s->headless_actions ? 1 : 0;
-    int aqlen = (int)strlen(s->headless_actions_query);
+    int aqlen = utf8_cp_at_index(s->headless_actions_query, step - pre - act_n, &aqcp);
     int ticks = s->has_headless_ticks ? s->headless_ticks : 16;
 
     if (step < qlen) {
-        ev.kind = GUI2_EV_TEXT; ev.b = (int32_t)(unsigned char)s->headless_query[step];
+        ev.kind = GUI2_EV_TEXT; ev.b = (int32_t)qcp;
     } else if (step < qlen + downs) {
         ev.kind = GUI2_EV_KEY; ev.a = 0xF701;
     } else if (pin_n && step == qlen + downs) {
@@ -310,7 +262,7 @@ static uint64_t headless_next_panel_event(LinuxShell *s, HostEvent *ev_buf, uint
     } else if (act_n && step == pre) {
         ev.kind = GUI2_EV_KEY; ev.a = 107; ev.mods = 1u;
     } else if (step < pre + act_n + aqlen) {
-        ev.kind = GUI2_EV_TEXT; ev.b = (int32_t)(unsigned char)s->headless_actions_query[step - pre - act_n];
+        ev.kind = GUI2_EV_TEXT; ev.b = (int32_t)aqcp;
     } else if (step < pre + act_n + aqlen + ticks) {
         ev.kind = GUI2_EV_TICK;
     } else {
@@ -343,6 +295,9 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
             int64_t rem = (s->rep_next_ns > now) ? (int64_t)((s->rep_next_ns - now) / 1000000uLL) : 1;
             if (rem < 1) rem = 1;
             if (rem < timeout_ms) timeout_ms = (int)rem;
+        }
+        if (s->visible && s->focus.blur_pending) {
+            timeout_ms = sb_sh_focus_clamp_wait_ms(&s->focus, sb_sh_mono_ns(), timeout_ms);
         }
         if (timeout_ms < 1) timeout_ms = 1;
 
@@ -524,15 +479,79 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     s->ui_scale = next_ui;
     float base = s->base_scale > 0.0f ? s->base_scale : 2.0f;
     s->scale = base * s->ui_scale;
-    sb_sh_display_apply_scale(s);
+    if (!s->headless) sb_sh_display_apply_scale(s);
     if (s->gpu && (s->headless || s->visible)) {
         gui2_linux_gpu_resize(s->gpu, s->w_pt, s->h_pt, s->scale);
+    }
+    if (!s->headless && s->visible) {
+        push_ev(s, (HostEvent){ .kind = GUI2_EV_TICK, .a = GUI2_TICK_ANIMATION, .t_ns = sb_sh_mono_ns() });
+        sb_sh_wake(s);
     }
     return 1u;
 }
 float blood_ui_ui_scale(uint64_t host) {
     BORROW_SHELL(s, host);
     return (s && s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
+}
+
+static void shell_apply_logical_size(LinuxShell *s, uint32_t w_pt, uint32_t h_pt, bool defer_commit) {
+    if (w_pt < 16u) w_pt = 16u;
+    if (w_pt > 16384u) w_pt = 16384u;
+    if (h_pt < 16u) h_pt = 16u;
+    if (h_pt > 16384u) h_pt = 16384u;
+    if (w_pt == s->w_pt && h_pt == s->h_pt) return;
+    s->w_pt = w_pt;
+    s->h_pt = h_pt;
+    if (!s->headless) sb_sh_display_apply_size(s, false, defer_commit);
+    if (s->gpu && (s->headless || s->visible)) {
+        gui2_linux_gpu_resize(s->gpu, s->w_pt, s->h_pt, s->scale);
+    }
+}
+
+void gui2_linux_shell_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
+    BORROW_SHELL(s, host);
+    if (!s || w_pt == 0u || h_pt == 0u) return;
+    shell_apply_logical_size(s, w_pt, h_pt, false);
+}
+
+uint64_t gui2_linux_shell_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
+    BORROW_SHELL(s, host);
+    if (!s || !cursor || count == 0uLL) return 0uLL;
+    pthread_mutex_lock(&s->inbox_mu);
+    sb_ime_set_cursor(&s->ime, cursor[0]);
+    pthread_mutex_unlock(&s->inbox_mu);
+    if (!s->headless) sb_sh_display_ime_cursor(s);
+    return 1uLL;
+}
+
+uint64_t gui2_linux_shell_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !out || out_cap == 0uLL) return 0uLL;
+    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
+    pthread_mutex_lock(&s->inbox_mu);
+    size_t n = sb_ime_read_preedit(&s->ime, out, cap);
+    pthread_mutex_unlock(&s->inbox_mu);
+    if (n > 0u) atomic_store(&g_last_activity_ns, sb_sh_mono_ns());
+    return (uint64_t)n;
+}
+
+uint64_t gui2_linux_shell_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !out || out_cap == 0uLL) return 0uLL;
+    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
+    pthread_mutex_lock(&s->inbox_mu);
+    size_t n = sb_ime_pop_commit(&s->ime, out, cap);
+    pthread_mutex_unlock(&s->inbox_mu);
+    if (n > 0u) atomic_store(&g_last_activity_ns, sb_sh_mono_ns());
+    return (uint64_t)n;
+}
+
+uint64_t gui2_linux_shell_set_panel_height(uint64_t host, uint64_t h_pt, bool sync_tx) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    uint32_t next_h = sb_sh_clamp_panel_height(h_pt);
+    shell_apply_logical_size(s, s->w_pt, next_h, sync_tx);
+    return 1uLL;
 }
 
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) { (void)host; (void)msl_src; (void)msl_len; return 0; }
@@ -601,7 +620,8 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_mill
     (void)host; (void)corner_radius_milli; (void)start_hidden; return 1;
 }
 uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
-    (void)host; (void)visible; return 1;
+    if (visible) gui2_linux_theme_refresh(host);
+    return 1;
 }
 uint64_t switchblade_mac_detach_panel(uint64_t host) {
     (void)switchblade_mac_watch_stop(host);
@@ -618,7 +638,88 @@ uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_
     (void)host; (void)path; (void)path_len; return 0;
 }
 
+static void on_portal_hotkey(void *ctx, uint32_t id) {
+    LinuxShell *s = (LinuxShell *)ctx;
+    if (!s || id == 0u) return;
+    push_ev(s, (HostEvent){ .kind = GUI2_EV_HOTKEY, .a = (int32_t)id, .t_ns = sb_sh_mono_ns() });
+    sb_sh_wake(s);
+}
+
+static SbHotkeyMgr *ensure_hotkey_mgr(LinuxShell *s) {
+    if (!s->hk) {
+        s->hk = (SbHotkeyMgr *)calloc(1, sizeof(SbHotkeyMgr));
+        if (s->hk) s->hk->recording = s->hk_recording;
+    }
+    return s->hk;
+}
+
+static void shutdown_hotkeys(LinuxShell *s) {
+    if (!s || !s->hk) return;
+    if (s->hk->portal) {
+        sb_hk_portal_destroy(s->hk->portal);
+        s->hk->portal = NULL;
+    }
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root) {
+        SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+        SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+        sb_hk_x11_ungrab_all(s->hk, &ops);
+    }
+    free(s->hk);
+    s->hk = NULL;
+}
+
+uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    SbHotkeyMgr *mgr = ensure_hotkey_mgr(s);
+    if (!mgr) return 0uLL;
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root && s->xkb_map) {
+        SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+        SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+        return sb_hk_x11_register(mgr, &ops, s->xkb_map, id, key_code, mods) ? 1uLL : 0uLL;
+    }
+    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
+        return sb_hk_portal_register(mgr, NULL, on_portal_hotkey, s, id, key_code, mods) ? 1uLL : 0uLL;
+    }
+    return 0uLL;
+}
+
+uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->hk) return 0uLL;
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root) {
+        SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+        SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+        return sb_hk_x11_unregister(s->hk, &ops, id) ? 1uLL : 0uLL;
+    }
+    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
+        return sb_hk_portal_unregister(s->hk, id) ? 1uLL : 0uLL;
+    }
+    return 0uLL;
+}
+
+uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    bool rec = enabled != 0uLL;
+    s->hk_recording = rec;
+    if (s->hk) {
+        if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root) {
+            SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+            SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+            sb_hk_x11_set_recording(s->hk, &ops, s->xkb_map, rec);
+        } else if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
+            sb_hk_portal_set_recording(s->hk, rec);
+        } else {
+            s->hk->recording = rec;
+        }
+    }
+    return 1uLL;
+}
+
 static void destroy_shell(LinuxShell *s) {
+    // Join the portal thread and release X11 grabs before closing wake_w, display, or inbox_mu.
+    shutdown_hotkeys(s);
     if (s->daemon_fd >= 0) {
         close(s->daemon_fd);
         if (s->sock_path[0]) unlink(s->sock_path);

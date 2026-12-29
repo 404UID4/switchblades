@@ -87,8 +87,12 @@ typedef struct SwitchbladeDesktop {
 
     id                 screen_obs;
     id                 key_obs;
+    id                 ax_change_obs;
+    id                 ax_active_obs;
     id                 ws_app_obs;
     id                 ws_wake_obs;
+    id                 ws_session_resign_obs;
+    id                 ws_session_active_obs;
     id                 appearance_obs;
 } SwitchbladeDesktop;
 
@@ -165,6 +169,12 @@ static inline NSRect launcher_card_screen_rect(const SwitchbladeDesktop *d) {
     if (!win) return NSMakeRect(200, 300, 750, 460);
     return win.frame;
 }
+
+// ax_access_mac.m
+DESKTOP_INTERNAL void ax_access_watch(SwitchbladeDesktop *d);
+DESKTOP_INTERNAL void ax_access_unwatch(SwitchbladeDesktop *d);
+DESKTOP_INTERNAL void ax_access_on_key(void);
+DESKTOP_INTERNAL void ax_request_access(void);
 
 // desktop_mac.m
 DESKTOP_INTERNAL void     desktop_yield_window_for_system_ui(void);

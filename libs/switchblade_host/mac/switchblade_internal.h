@@ -91,6 +91,9 @@ void     gui2_notify_install_delegate(void);
 // Bluetooth paired-device enumeration (bluetooth_mac.m).
 bool     gui2_bluetooth_perm_prompt_active(void);
 
+// Open Browser Tabs Automation prompt (tabs_mac.m).
+bool     gui2_tabs_perm_prompt_active(void);
+
 // Script Commands & Tier 0 Extensions (scripts_mac.m, ext_mac.m).
 #define GUI2_SUBTASK_STDIN_MAX      (256u * 1024u)
 #define GUI2_SUBTASK_ENV_MAX        (64u * 1024u)
@@ -103,8 +106,12 @@ void     gui2_scripts_push_progress(NSString *tag, uint64_t mode_code, NSString 
 uint64_t gui2_scripts_run_async(void *ctx, Gui2AsyncNotifyCb cb, bool headless, const uint8_t *path, uint64_t path_len, uint64_t mode_code, const uint8_t *arg, uint64_t arg_len, const uint8_t *stdin_text, uint64_t stdin_len, const uint8_t *cwd, uint64_t cwd_len, const uint8_t *sel, uint64_t sel_len);
 void     gui2_scripts_push_result_record(NSString *tag, int exit_code, uint64_t mode_code, NSString *text);
 
-// Active browser tab (ctl_mac.m).
+// Active browser tab & OS deep-link queue (ctl_mac.m, url_mac.m).
 uint64_t gui2_ctl_read_active_browser_tab(pid_t prev_pid, uint8_t *buf, uint64_t cap);
+bool     switchblade_ctl_enqueue_url(const char *json, size_t len);
+bool     switchblade_ctl_has_pending_url(void);
+void     switchblade_url_attach(uint64_t host);
+void     switchblade_url_detach(uint64_t host);
 
 // Desktop host state & wake-up helpers (desktop_mac.m).
 uint64_t switchblade_desktop_attached_host(uint64_t host);
@@ -118,13 +125,19 @@ void     switchblade_post_oc_ready(void *host_ctx, int32_t menu_a);
 
 // Global snippet auto-expansion (snippets_mac.m) & shared desktop paste helpers (desktop_mac.m).
 bool switchblade_desktop_is_headless(void);
+// Cached kCGSessionOnConsoleKey state; lock-free atomic load, safe inside event-tap callbacks.
+bool switchblade_session_on_console(void);
+bool ax_can_post_events(void);
 bool ax_is_password_manager_bundle(NSString *bid);
 void switchblade_desktop_expand_snippet_for_pid(pid_t expected_pid, NSUInteger backspace_utf16_count, NSString *expanded_text, uint64_t cursor_back);
 void switchblade_snippets_on_panel_visible(bool visible);
+void switchblade_snippets_on_console(bool on_console);
 void switchblade_snippets_shutdown(void);
 
 // Summon key capture (summon_keys_mac.m): main thread only.
 void switchblade_summon_keys_on_visible(bool visible);
+void switchblade_summon_keys_on_trust(bool trusted);
+void switchblade_summon_keys_on_console(bool on_console);
 void switchblade_summon_keys_shutdown(void);
 // HID worker: request the tap separately from consuming F18. No waiting under the core lock.
 void switchblade_summon_keys_request_hyper(bool on);
@@ -132,6 +145,7 @@ bool switchblade_summon_keys_set_hyper(bool on, bool shift, uint32_t quick);
 
 // Tap thread publishes liveness without entering the HID queue.
 void switchblade_hyperkey_on_tap(bool live);
+void switchblade_hyperkey_on_console(bool on_console);
 bool switchblade_hyperkey_consuming(void);
 void switchblade_hyperkey_shutdown(void);
 // A quick Hyperkey press set to Caps Lock: flip the Caps Lock state.

@@ -74,6 +74,23 @@ typedef struct DWRITE_FONT_AXIS_RANGE {
 } DWRITE_FONT_AXIS_RANGE;
 _Static_assert(sizeof(DWRITE_FONT_AXIS_RANGE) == 12, "DWRITE_FONT_AXIS_RANGE size");
 
+// Matches Windows SDK <dwrite.h> DWRITE_FONT_FEATURE_TAG (little-endian OpenType tag).
+typedef UINT32 DWRITE_FONT_FEATURE_TAG;
+#define DWRITE_FONT_FEATURE_TAG_LINING_FIGURES  0x6D756E6Cu // DWRITE_MAKE_OPENTYPE_TAG('l','n','u','m')
+#define DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES 0x6D756E74u // DWRITE_MAKE_OPENTYPE_TAG('t','n','u','m')
+
+typedef struct DWRITE_FONT_FEATURE {
+    DWRITE_FONT_FEATURE_TAG nameTag;
+    UINT32                  parameter;
+} DWRITE_FONT_FEATURE;
+_Static_assert(sizeof(DWRITE_FONT_FEATURE) == 8, "DWRITE_FONT_FEATURE size");
+
+typedef struct DWRITE_TYPOGRAPHIC_FEATURES {
+    DWRITE_FONT_FEATURE *features;
+    UINT32               featureCount;
+} DWRITE_TYPOGRAPHIC_FEATURES;
+_Static_assert(sizeof(DWRITE_TYPOGRAPHIC_FEATURES) == 16, "DWRITE_TYPOGRAPHIC_FEATURES size");
+
 // Matches Windows SDK <dwrite.h> DWRITE_INFORMATIONAL_STRING_ID.
 #define DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME 17u
 
@@ -109,6 +126,12 @@ typedef enum DWRITE_TEXTURE_TYPE {
     DWRITE_TEXTURE_ALIASED_1x1 = 0,
     DWRITE_TEXTURE_CLEARTYPE_3x1 = 1
 } DWRITE_TEXTURE_TYPE;
+
+typedef enum DWRITE_PIXEL_GEOMETRY {
+    DWRITE_PIXEL_GEOMETRY_FLAT = 0,
+    DWRITE_PIXEL_GEOMETRY_RGB = 1,
+    DWRITE_PIXEL_GEOMETRY_BGR = 2
+} DWRITE_PIXEL_GEOMETRY;
 
 typedef enum DWRITE_READING_DIRECTION {
     DWRITE_READING_DIRECTION_LEFT_TO_RIGHT = 0,
@@ -191,6 +214,7 @@ typedef struct IDWriteFontSet           IDWriteFontSet;
 typedef struct IDWriteFontSetBuilder    IDWriteFontSetBuilder;
 typedef struct IDWriteFontSetBuilder1   IDWriteFontSetBuilder1;
 typedef struct IDWriteFontFallback      IDWriteFontFallback;
+typedef struct IDWriteRenderingParams   IDWriteRenderingParams;
 typedef struct IDWriteGlyphRunAnalysis  IDWriteGlyphRunAnalysis;
 typedef struct IDWriteTextAnalysisSource IDWriteTextAnalysisSource;
 typedef struct IDWriteTextAnalysisSink  IDWriteTextAnalysisSink;
@@ -380,11 +404,26 @@ typedef struct IDWriteFontSetBuilder1Vtbl {
 } IDWriteFontSetBuilder1Vtbl;
 struct IDWriteFontSetBuilder1 { const IDWriteFontSetBuilder1Vtbl *lpVtbl; };
 
-// IDWriteGlyphRunAnalysis (GetAlphaTextureBounds=3, CreateAlphaTexture=4).
+// IDWriteRenderingParams (GetGamma=3, GetEnhancedContrast=4, GetClearTypeLevel=5, GetPixelGeometry=6, GetRenderingMode=7).
+typedef struct IDWriteRenderingParamsVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteRenderingParams);
+    FLOAT                 (STDMETHODCALLTYPE *GetGamma)(IDWriteRenderingParams *This);            // 3
+    FLOAT                 (STDMETHODCALLTYPE *GetEnhancedContrast)(IDWriteRenderingParams *This); // 4
+    FLOAT                 (STDMETHODCALLTYPE *GetClearTypeLevel)(IDWriteRenderingParams *This);   // 5
+    DWRITE_PIXEL_GEOMETRY (STDMETHODCALLTYPE *GetPixelGeometry)(IDWriteRenderingParams *This);    // 6
+    UINT32                (STDMETHODCALLTYPE *GetRenderingMode)(IDWriteRenderingParams *This);    // 7
+} IDWriteRenderingParamsVtbl;
+struct IDWriteRenderingParams { const IDWriteRenderingParamsVtbl *lpVtbl; };
+
+// IDWriteGlyphRunAnalysis (GetAlphaTextureBounds=3, CreateAlphaTexture=4, GetAlphaBlendParams=5).
 typedef struct IDWriteGlyphRunAnalysisVtbl {
     DW_IUNKNOWN_VTBL(IDWriteGlyphRunAnalysis);
     HRESULT (STDMETHODCALLTYPE *GetAlphaTextureBounds)(IDWriteGlyphRunAnalysis *This, DWRITE_TEXTURE_TYPE tt, RECT *bounds); // 3
     HRESULT (STDMETHODCALLTYPE *CreateAlphaTexture)(IDWriteGlyphRunAnalysis *This, DWRITE_TEXTURE_TYPE tt, const RECT *bounds, BYTE *buf, UINT32 size); // 4
+    HRESULT (STDMETHODCALLTYPE *GetAlphaBlendParams)(
+        IDWriteGlyphRunAnalysis *This, IDWriteRenderingParams *rendering_params,
+        FLOAT *blend_gamma, FLOAT *blend_enhanced_contrast, FLOAT *blend_cleartype_level
+    ); // 5
 } IDWriteGlyphRunAnalysisVtbl;
 struct IDWriteGlyphRunAnalysis { const IDWriteGlyphRunAnalysisVtbl *lpVtbl; };
 
@@ -419,7 +458,7 @@ typedef struct IDWriteTextAnalyzerVtbl {
     HRESULT (STDMETHODCALLTYPE *GetGlyphs)(
         IDWriteTextAnalyzer *This, const WCHAR *text, UINT32 text_len, IDWriteFontFace *face,
         BOOL is_sideways, BOOL is_rtl, const DWRITE_SCRIPT_ANALYSIS *sa, const WCHAR *locale,
-        void *num_sub, const void **features, const UINT32 *feat_lens, UINT32 feat_ranges,
+        void *num_sub, const DWRITE_TYPOGRAPHIC_FEATURES **features, const UINT32 *feat_lens, UINT32 feat_ranges,
         UINT32 max_glyphs, UINT16 *cluster_map, DWRITE_SHAPING_TEXT_PROPERTIES *text_props,
         UINT16 *glyph_indices, DWRITE_SHAPING_GLYPH_PROPERTIES *glyph_props, UINT32 *actual_glyphs
     );                                                                                                 // 7
@@ -428,7 +467,7 @@ typedef struct IDWriteTextAnalyzerVtbl {
         DWRITE_SHAPING_TEXT_PROPERTIES *text_props, UINT32 text_len, const UINT16 *glyph_indices,
         const DWRITE_SHAPING_GLYPH_PROPERTIES *glyph_props, UINT32 glyph_count, IDWriteFontFace *face,
         FLOAT font_em_size, BOOL is_sideways, BOOL is_rtl, const DWRITE_SCRIPT_ANALYSIS *sa,
-        const WCHAR *locale, const void **features, const UINT32 *feat_lens, UINT32 feat_ranges,
+        const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES **features, const UINT32 *feat_lens, UINT32 feat_ranges,
         FLOAT *glyph_advances, DWRITE_GLYPH_OFFSET *glyph_offsets
     );                                                                                                 // 8
 } IDWriteTextAnalyzerVtbl;
@@ -456,8 +495,8 @@ typedef struct IDWriteFactory3Vtbl {
     HRESULT (STDMETHODCALLTYPE *CreateFontFileReference)(IDWriteFactory3 *This, const WCHAR *path, const FILETIME *last_write, IDWriteFontFile **out); // 7
     void   *slot08_CreateCustomFontFileReference;                                                      // 8
     void   *slot09_CreateFontFace;                                                                     // 9
-    void   *slot10_CreateRenderingParams;                                                              // 10
-    void   *slot11_CreateMonitorRenderingParams;                                                       // 11
+    HRESULT (STDMETHODCALLTYPE *CreateRenderingParams)(IDWriteFactory3 *This, IDWriteRenderingParams **out); // 10
+    HRESULT (STDMETHODCALLTYPE *CreateMonitorRenderingParams)(IDWriteFactory3 *This, HMONITOR monitor, IDWriteRenderingParams **out); // 11
     void   *slot12_CreateCustomRenderingParams;                                                        // 12
     void   *slot13_RegisterFontFileLoader;                                                             // 13
     void   *slot14_UnregisterFontFileLoader;                                                           // 14

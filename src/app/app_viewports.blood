@@ -22,7 +22,7 @@ priv fn app_mode_list_info(st: LauncherState) -> Option<ModeListInfo> {
         ViewMode.Processes => mode_list(root_list_viewport(st.live.proc_indices.len()), st.live.proc_indices.len())
         ViewMode.Clipboard => if st.overlay.paste_deck.open { .None } else { mode_list(clip_list_viewport(st.input.clip_indices.len()), st.input.clip_indices.len()) }
         ViewMode.Schedule => mode_list(sched_viewport(st.live.schedule), st.live.schedule.rows.len())
-        ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { mode_list(emoji_list_viewport_ex(st.catalog.emoji_hits.len(), emoji_draft_active(st)), st.catalog.emoji_hits.len()) }
+        ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { mode_list(emoji_viewport_for(st), st.catalog.emoji_hits.len()) }
         ViewMode.Audio => mode_list(audio_viewport(st.live.audio, st.query), st.live.audio.filtered.len())
         ViewMode.Bluetooth => mode_list(bluetooth_viewport(st.live.bt, st.query), st.live.bt.filtered.len())
         ViewMode.Snippets => mode_list(snip_list_viewport(st.catalog.snippet_indices.len()), st.catalog.snippet_indices.len())
@@ -516,6 +516,8 @@ priv fn app_apply_context_ready(mut st: LauncherState, mut vs: LauncherViewState
     if st.mode is ViewMode.Root {
         app_rebuild_rows(mut st, host)
         app_restore_root_action_target(mut st, host, keep, false)
+    } else if st.mode is ViewMode.Translate {
+        app_tr_on_context(mut st, host, parsed, now_ns)
     }
     st.dirty = true
     if st.live.ai.awaiting is .Some {
@@ -525,19 +527,43 @@ priv fn app_apply_context_ready(mut st: LauncherState, mut vs: LauncherViewState
 
 /// Apply drained OpenCode wire events (delivered via `HttpReady`), keeping an open Root ⌘K menu pinned to the same
 /// target when unchanged and closing it if a session/widget disappeared or changed status/permission.
-priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: Vec<str>, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: Vec<OcEvent>, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if evs.len() == 0 { return () }
+    let status_changed = false
+    for ev in evs {
+        match ev {
+            OcEvent.ServerStatus { status } => {
+                st.chat.server = status.clone()
+                if st.chat.picker.open {
+                    st.chat.picker.items = oc_build_model_choices(st.chat.server, st.chat.picker.query)
+                    if st.chat.picker.sel >= st.chat.picker.items.len() { st.chat.picker.sel = 0 }
+                }
+                app_refresh_ai_model_catalog(mut st)
+                status_changed = true
+            }
+            OcEvent.Graduated { sid, title, dir_base } => {
+                app_chat_finish_graduate(mut st, host, sid, title, dir_base)
+                status_changed = true
+            }
+            OcEvent.GraduateFailed { msg, .. } => {
+                app_set_toast(mut st, "Couldn't open in OpenCode: $msg", now_ns)
+                status_changed = true
+            }
+            _ => ()
+        }
+    }
     if app_ai_owns_wire(st) {
         let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
-        if oc_sessions_apply_wire_batch(mut st.live.oc_sessions, evs) && (st.mode is ViewMode.Root) {
+        if oc_sessions_apply_batch(mut st.live.oc_sessions, evs) && (st.mode is ViewMode.Root) {
             app_restore_root_action_target(mut st, host, keep, false)
         }
         app_ai_apply_wire(mut st, host, evs, now_ns)
+        if status_changed { st.dirty = true }
         return ()
     }
     let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
-    let chat_changed = ChatState.apply_wire_batch(mut st.chat, evs, now_ns)
-    let sess_changed = oc_sessions_apply_wire_batch(mut st.live.oc_sessions, evs)
+    let chat_changed = ChatState.apply_batch(mut st.chat, evs, now_ns)
+    let sess_changed = oc_sessions_apply_batch(mut st.live.oc_sessions, evs)
     if ChatState.is_adopted(st.chat) && !ChatState.is_live(st.chat) {
         if oc_sessions_status_for(st.live.oc_sessions, st.chat.adopted_sid) is .Some(sst) {
             if st.chat.adopted_status != sst {
@@ -547,8 +573,9 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
         }
     }
     if chat_changed {
-        ChatState.follow(mut st.chat, chat_viewport_h(st.chat))
+        ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
     }
+    if status_changed { st.dirty = true }
     if sess_changed && (st.mode is ViewMode.Root) {
         app_rebuild_rows(mut st, host)
         app_restore_root_action_target(mut st, host, keep, false)

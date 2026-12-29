@@ -52,7 +52,7 @@ priv fn view_emit_settings_chevron(mut vs: LauncherViewState, cy: f32, is_sel: b
 priv fn view_emit_settings_drill(mut vs: LauncherViewState, cy: f32, lbl: str, is_sel: bool, clip: ui.Rect) {
     let chev_r = view_emit_settings_chevron(mut vs, cy, is_sel, clip)
     view_ink_text(
-        mut vs, ui.Rect { x: chev_r.x - 8.0 - 280.0, y: cy - 10.0, w: 280.0, h: 20.0 }, clip,
+        mut vs, ui.Rect { x: chev_r.x - 8.0 - 320.0, y: cy - 10.0, w: 320.0, h: 20.0 }, clip,
         lbl, TYPE_LABEL, 0, 2,
         if is_sel { Ink.Title } else { Ink.Quiet },
         if is_sel { State.Selected } else { State.Rest },
@@ -98,6 +98,10 @@ priv fn view_emit_settings_value(mut vs: LauncherViewState, cy: f32, lbl: str, i
 
 /// Where user extension packs live, as the Extensions Folder row shows it.
 priv const EXTENSIONS_FOLDER_LABEL: str = "~/.config/switchblade/extensions"
+
+priv fn extensions_folder_label(platform: Platform) -> str {
+    if platform.is_windows() { "%USERPROFILE%\\.config\\switchblade\\extensions" } else { EXTENSIONS_FOLDER_LABEL }
+}
 
 /// How many apps the ignore list holds, for the Settings row.
 priv fn settings_ignored_label(n: u64) -> str {
@@ -195,13 +199,27 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
         SettingRow.ClipboardHistory => view_emit_widget_switch(mut vs, cy, s.clip_recording, clip)
         SettingRow.ClipRetention => view_emit_settings_value(mut vs, cy, s.clip_retention, is_sel, clip)
         SettingRow.ClipMaxItems => view_emit_settings_value(mut vs, cy, s.clip_max_items, is_sel, clip)
+        SettingRow.ClipMaxBytes => view_emit_settings_value(mut vs, cy, s.clip_max_bytes, is_sel, clip)
         SettingRow.ClipEnterAction => view_emit_settings_value(mut vs, cy, s.clip_enter_action, is_sel, clip)
         SettingRow.ClipIgnoredApps => view_emit_settings_drill(mut vs, cy, settings_ignored_label(s.clip_ignored_n), is_sel, clip)
         SettingRow.ClipIgnoredPatterns => view_emit_settings_drill(mut vs, cy, settings_ignored_patterns_label(s.clip_ignored_patterns_n), is_sel, clip)
+        SettingRow.ClipIgnoreSecrets => view_emit_widget_switch(mut vs, cy, s.ignore_secrets, clip)
         SettingRow.LinkPreviews => view_emit_widget_switch(mut vs, cy, s.link_previews, clip)
         SettingRow.ClipInSearch => view_emit_widget_switch(mut vs, cy, s.clip_in_search, clip)
-        SettingRow.ExtensionsFolder => view_emit_settings_drill(mut vs, cy, EXTENSIONS_FOLDER_LABEL, is_sel, clip)
-        SettingRow.OpenCodeUrl => view_emit_settings_value(mut vs, cy, s.opencode_url_label, is_sel, clip)
+        SettingRow.FilesInSearch => view_emit_widget_switch(mut vs, cy, s.files_in_search, clip)
+        SettingRow.DefaultCurrency => view_emit_settings_drill(mut vs, cy, s.default_currency, is_sel, clip)
+        SettingRow.ExtensionsFolder => view_emit_settings_drill(mut vs, cy, view_fit_text(extensions_folder_label(s.platform), 320.0, TYPE_LABEL, 0), is_sel, clip)
+        SettingRow.OpenCodeUrl => {
+            let st_lbl = oc_conn_label(s.opencode_conn)
+            let url_lbl = view_fit_text(s.opencode_url_label, if st_lbl.len() > 0 { 220.0 } else { 300.0 }, TYPE_LABEL, 0)
+            view_emit_settings_drill(mut vs, cy, url_lbl, is_sel, clip)
+            if st_lbl.len() > 0 {
+                let pw = header_pill_lead_w(st_lbl)
+                let url_w = view_text_w(url_lbl, TYPE_LABEL, 0) + 26.0
+                let pr = ui.Rect { x: right - url_w - pw, y: cy - HEADER_PILL_H * 0.5, w: pw, h: HEADER_PILL_H }
+                view_emit_header_pill(mut vs, pr, HeaderPill { label: st_lbl, lead: PillLead.Dot { signal: oc_conn_signal(s.opencode_conn) }, ink: Ink.Quiet }, clip)
+            }
+        }
         SettingRow.OpenCodePassword => view_emit_settings_drill(mut vs, cy, oc_password_state_label(s.opencode_password_set), is_sel, clip)
         SettingRow.OpenCodeCliHint => view_emit_settings_value(mut vs, cy, "switchblade ctl opencode-url <url>", is_sel, clip)
         SettingRow.AiCommandsModel => view_emit_settings_drill(mut vs, cy, view_fit_text(s.ai_model_label, 280.0, TYPE_LABEL, 0), is_sel, clip)
@@ -233,13 +251,15 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
 @budget(max_heap_allocs: 0)
 priv fn settings_enter_label(row: SettingRow) -> str {
     match row {
-        SettingRow.Appearance | SettingRow.Accent | SettingRow.UiScale | SettingRow.LabsFocusedSearch | SettingRow.Glass | SettingRow.ClipRetention | SettingRow.ClipMaxItems | SettingRow.ClipEnterAction | SettingRow.LabsExpandMotion | SettingRow.WindowGaps => "Next"
+        SettingRow.Appearance | SettingRow.Accent | SettingRow.UiScale | SettingRow.LabsFocusedSearch | SettingRow.Glass | SettingRow.ClipRetention | SettingRow.ClipMaxItems | SettingRow.ClipMaxBytes | SettingRow.ClipEnterAction | SettingRow.LabsExpandMotion | SettingRow.WindowGaps => "Next"
         SettingRow.ClipIgnoredApps | SettingRow.ClipIgnoredPatterns => "Edit"
-        SettingRow.OpenCodeUrl => "Set"
+        SettingRow.OpenCodeUrl => "Edit"
         SettingRow.OpenCodePassword | SettingRow.Hyperkey | SettingRow.Aliases | SettingRow.FallbackCommands => "Edit"
+        SettingRow.DefaultCurrency => "Choose"
         SettingRow.OpenCodeCliHint => "Copy"
         SettingRow.AiCommandsModel => "Edit"
-        SettingRow.SummonHotkey | SettingRow.CmdTabSwitcher | SettingRow.LoginItem | SettingRow.DockIcon | SettingRow.MenuBarIcon | SettingRow.MeetingNotifications | SettingRow.SnippetsAutoExpand | SettingRow.ClipboardHistory | SettingRow.LinkPreviews | SettingRow.ClipInSearch | SettingRow.ScreenShare | SettingRow.GlassKnobs | SettingRow.AutoUpdates | SettingRow.LabsHideRowTypes | SettingRow.LabsInlineGhost | SettingRow.LabsGifMode => "Toggle"
+        SettingRow.SummonHotkey => "Change"
+        SettingRow.CmdTabSwitcher | SettingRow.LoginItem | SettingRow.DockIcon | SettingRow.MenuBarIcon | SettingRow.MeetingNotifications | SettingRow.SnippetsAutoExpand | SettingRow.ClipboardHistory | SettingRow.ClipIgnoreSecrets | SettingRow.LinkPreviews | SettingRow.ClipInSearch | SettingRow.FilesInSearch | SettingRow.ScreenShare | SettingRow.GlassKnobs | SettingRow.AutoUpdates | SettingRow.LabsHideRowTypes | SettingRow.LabsInlineGhost | SettingRow.LabsGifMode => "Toggle"
         SettingRow.CheckUpdates => "Check"
         SettingRow.ExtensionsFolder | SettingRow.AppIcon | SettingRow.ImportLauncher | SettingRow.SendFeedback | SettingRow.Widgets | SettingRow.Accessibility | SettingRow.Camera | SettingRow.Calendar | SettingRow.Contacts => "Open"
     }
@@ -257,13 +277,21 @@ priv fn render_settings_view(
     toast: str,
     full_clip: ui.Rect,
 ) needs { TextMeasure } {
-    view_emit_mode_header(mut vs, query, query_w_pt, "Filter settings…", 0.0, SearchInputOptions { sel_all: options.query_sel_all }, full_clip)
-    view_emit_settings_tabs(mut vs, s, full_clip)
+    let reserved = if s.filtering { SETTINGS_MATCH_W + SPINE_X - HEADER_INSET_X } else { 0.0 }
+    view_emit_mode_header(mut vs, query, query_w_pt, "Filter settings…", reserved, SearchInputOptions { sel_all: options.query_sel_all }, full_clip)
+    view_emit_settings_tabs(mut vs, s)
     let fixed = s.rows.len()
     let ext_end = fixed + s.ext_rows.len()
     let cnt = ext_end + s.hotkey_rows.len()
+    if s.filtering {
+        view_text(mut vs, settings_match_count_rect(), full_clip, if cnt == 1 { "1 match" } else { "$cnt matches" }, size: TYPE_MICRO, align: 2, ink: Ink.Faint)
+    }
     if cnt == 0 {
-        view_emit_empty_state(mut vs, EmptyState { symbol: "gearshape", headline: "No matching settings", message: "Try another word, like Clipboard or Accent" }, full_clip)
+        if !s.filtering && s.tab == SettingsSection.Hotkeys {
+            view_emit_empty_state(mut vs, EmptyState { symbol: "keyboard", headline: "No custom hotkeys", message: "Uses X11 or GlobalShortcuts; otherwise bind switchblade --show.", hint_label: "Add from an item", hint_keys: "⌘K" }, full_clip)
+        } else {
+            view_emit_empty_state(mut vs, EmptyState { symbol: "gearshape", headline: "No matching settings", message: "Try another word, like Clipboard or Accent" }, full_clip)
+        }
     } else {
         let lv = settings_list_viewport(cnt)
         let list_clip = lv.clip(scroll_y, 0.0, PANEL_W)
