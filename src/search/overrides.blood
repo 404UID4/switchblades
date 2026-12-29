@@ -137,6 +137,10 @@ pub struct OverrideStore {
     pub hotkey_toggle_visibility: bool = false
     /// Window Gaps preset (0 / 4 / 8 / 12 / 16 / 24 pt) for window management tiling.
     pub window_gaps_pt: u64 = 0
+    /// Almost Maximize size preset (60 / 70 / 80 / 90 percent of the visible display).
+    pub almost_maximize_pct: u64 = WIN_ALMOST_MAX_DEFAULT_PCT
+    /// What repeating a half-window command does (sizes / displays / none).
+    pub window_cycling: WinHalfCycle = WinHalfCycle.Sizes
     /// Keep the panel out of screen shares and recordings (`NSWindowSharingNone`).
     pub screen_share_private: bool = false
     /// Download and install signed release updates automatically when idle.
@@ -152,6 +156,8 @@ pub struct OverrideStore {
     pub files_in_search: bool = true
     /// The fiat code money converts to when a query names no target (`DC` row once changed from USD).
     pub default_currency: str = DEFAULT_CURRENCY
+    /// Default Fitzpatrick skin tone for emoji that support one (`ET` row once changed from Default).
+    pub emoji_skin_tone: EmojiSkinTone = EmojiSkinTone.Default
     /// Whether selecting a link in Clipboard fetches remote preview metadata (`LP` row; defaults to true).
     pub link_previews: bool = true
     pub link_previews_set: bool = false
@@ -167,6 +173,8 @@ pub struct OverrideStore {
     pub ignored_apps_custom: bool = false
     /// User-defined wildcard/substring patterns skipped while recording text clips (`J\t` rows).
     pub ignored_patterns: Vec<str> = []
+    /// User-defined extra folders indexed alongside home (`FI\t` rows).
+    pub file_include_folders: Vec<str> = []
     /// User-defined glob patterns excluded from file search (`FG\t` rows), separate from clipboard.
     pub file_ignore_patterns: Vec<str> = []
     /// Skip high-confidence API keys, tokens, and private keys while recording (`IS` row only when false).
@@ -189,8 +197,10 @@ pub struct OverrideStore {
     /// Whether the Contacts mode has ever been opened (`CO` flag; zero contact data is persisted).
     pub contacts_opened: bool = false
     pub contacts_opened_set: bool = false
+    /// Last-used Search Screenshots layout (`SG\t1` for grid, omitted for list).
+    pub screenshots_grid: bool = false
     pub ext_off: Vec<str> = []
-    /// Settings › Search › Fallback Commands, in order (`FB` rows once changed from Google, GitHub).
+    /// Settings › Search › Fallback Commands, in order (`FB` rows once changed from the default).
     pub fallbacks: Vec<str> = []
     pub fallbacks_set: bool = false
 }
