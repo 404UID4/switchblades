@@ -40,6 +40,7 @@ priv fn dial_navigate(mut d: DialSession, key: u32, mods: u32, m: DialMetrics) {
     }
     // Key selection takes ownership. A late release must not confirm it.
     g.serial = 0
+    g.left_hold = false
     g.local = false
     g.phase = .Wheel
     if g.slot is .Some(i) {

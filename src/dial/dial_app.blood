@@ -7,6 +7,8 @@ priv fn dial_sync_binding(mut st: LauncherState, host: HostHandle) needs { Input
     let result = Input.dial_bind(host, want)
     st.dial.bound = want
     st.dial.status = if want == 0 { "Off" }
+        else if want == DIAL_BUTTON_LEFT_HOLD && result == 0 && st.platform is Platform.Linux { "Left Hold unavailable · Check desktop support" }
+        else if want == DIAL_BUTTON_LEFT_HOLD && result == 2 { "Connecting to KWin…" }
         else if result == 2 { "Hold and move to test the binding" }
         else if result == 1 { "Ready" }
         else { "Unavailable. Use Open Mouse Dial." }
@@ -18,6 +20,7 @@ priv fn dial_clear(mut st: LauncherState) {
 }
 
 priv fn dial_detach(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    dial_cancel_hold(mut st, host)
     if st.dial.g.phase is DialPhase.Closed { return () }
     if st.is_live() && !st.dial.practice { let _ = Panel.dial_panel(host, false) }
     dial_clear(mut st)
@@ -25,6 +28,7 @@ priv fn dial_detach(mut st: LauncherState, host: HostHandle) needs { Panel } {
 }
 
 priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, gesture: DialGesture, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if gesture.serial == 0 { dial_cancel_hold(mut st, host) }
     // The next press owns the host frame already. Clearing an older session must
     // not call the host's cancel hook on the newly captured button.
     if !(st.dial.g.phase is DialPhase.Closed) { dial_clear(mut st) }
@@ -167,6 +171,7 @@ priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome
 }
 
 priv fn dial_update(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    dial_check_hold(mut st, mut vs, host, now_ns)
     dial_sync_binding(mut st, host)
     if st.dial.g.phase is DialPhase.Closed { return () }
     if !st.visible { return dial_detach(mut st, host) }

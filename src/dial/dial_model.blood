@@ -22,6 +22,7 @@ pub struct DialItem {
 pub struct DialSession {
     pub status: str = ""
     pub bound: u64 = 0
+    pub hold: Option<DialHold> = .None
     pub g: DialGesture = DialGesture {}
     pub motion: DialMotion = DialMotion {}
     pub moving: bool = false

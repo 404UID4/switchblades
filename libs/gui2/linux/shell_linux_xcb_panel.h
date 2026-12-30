@@ -66,9 +66,26 @@ static bool xcb_dial_anchor(LinuxShell *s, SbDialPoint at) {
     return true;
 }
 
+static void xcb_dial_ungrab_button(LinuxShell *s) {
+    if (!s->dial.xcb_button) return;
+    xcb_ungrab_button(s->xcb_conn, s->dial.xcb_button, s->xcb_root, XCB_MOD_MASK_ANY);
+    if (s->dial.xcb_held == s->dial.xcb_button && s->dial.anchored) {
+        sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_CANCEL, (SbDialPoint){0}, sb_sh_mono_ns());
+        s->dial.anchored = false;
+    }
+    s->dial.xcb_button = 0;
+}
+
 bool sb_sh_xcb_dial_bind(LinuxShell *s, uint64_t button) {
     static const uint8_t x_buttons[] = { 0, 2, 8, 9 };
-    if (!s->daemon_mode || !s->xcb_conn || !s->xcb_root || button > 3u) return false;
+    if (!s->daemon_mode || !s->xcb_conn || !s->xcb_root || button > SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) return false;
+    if (button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) {
+        if (s->dial.xcb_hold && s->dial.xcb_hold->events) return true;
+        xcb_dial_ungrab_button(s);
+        xcb_flush(s->xcb_conn);
+        return xcb_dial_hold_load(s) && xcb_dial_hold_select(s, SB_XI_BUTTON_EDGES);
+    }
+    xcb_dial_hold_disable(s);
     uint8_t target = x_buttons[button];
     if (s->dial.xcb_button == target) return true;
     if (target) {
@@ -78,11 +95,7 @@ bool sb_sh_xcb_dial_bind(LinuxShell *s, uint64_t button) {
         xcb_generic_error_t *error = xcb_request_check(s->xcb_conn, cookie);
         if (error) { free(error); return false; }
     }
-    if (s->dial.xcb_button) xcb_ungrab_button(s->xcb_conn, s->dial.xcb_button, s->xcb_root, XCB_MOD_MASK_ANY);
-    if (s->dial.xcb_held && s->dial.anchored) {
-        sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_CANCEL, (SbDialPoint){0}, sb_sh_mono_ns());
-        s->dial.anchored = false;
-    }
+    xcb_dial_ungrab_button(s);
     s->dial.xcb_button = target;
     xcb_flush(s->xcb_conn);
     return true;
@@ -102,7 +115,8 @@ static bool xcb_dial_button(LinuxShell *s, const xcb_button_press_event_t *ev, b
     }
     if (!pressed && s->dial.xcb_held && ev->detail == s->dial.xcb_held) {
         s->dial.xcb_held = 0;
-        if (s->dial.anchored) sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_RELEASE, at, sb_sh_mono_ns());
+        if (s->dial.anchored && s->dial.xcb_button == ev->detail)
+            sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_RELEASE, at, sb_sh_mono_ns());
         return true;
     }
     return false;
@@ -124,8 +138,10 @@ static void xcb_recenter_window(LinuxShell *s) {
 }
 
 bool sb_sh_display_prepare_dial(LinuxShell *s, bool enabled) {
+    if (!enabled) xcb_dial_hold_stop(s, SB_XI_BUTTON_EDGES);
     if (!enabled && !s->dial.panel) return true;
     if (!s->daemon_mode) return false;
+    if (enabled && s->kind == GUI2_LINUX_SURFACE_XCB && !s->dial.panel && !xcb_dial_hold_confirm(s)) return false;
     if (s->kind == GUI2_LINUX_SURFACE_XCB && enabled && !s->dial.anchored) {
         xcb_query_pointer_reply_t *p = xcb_query_pointer_reply(s->xcb_conn,
             xcb_query_pointer(s->xcb_conn, s->xcb_root), NULL);

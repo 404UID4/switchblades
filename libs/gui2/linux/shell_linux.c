@@ -370,6 +370,8 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
     }
 
 drain_inbox:;
+    // Process a primary release before Blood evaluates a hold whose timer also woke up.
+    sb_sh_kde_dial_poll(s);
     uint64_t out = 0;
     pthread_mutex_lock(&s->inbox_mu);
     while (out < ev_cap && s->head != s->tail) {
@@ -388,7 +390,6 @@ drain_inbox:;
             ev_buf[delivered++] = ev;
         }
     }
-    sb_sh_kde_dial_poll(s);
     return delivered;
 }
 

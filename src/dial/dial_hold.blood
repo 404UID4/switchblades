@@ -1,0 +1,56 @@
+/// A primary press is only a candidate. It does not summon, focus, or paint anything.
+namespace switchblade
+
+priv const DIAL_HOLD_SETTLE_NS: u64 = 100_000_000
+priv const DIAL_HOLD_DRAG_PT: f32 = 8.0
+priv const DIAL_HOLD_MAX_EXTRA_MS: u64 = 200
+
+@derive(Copy)
+pub struct DialHold {
+    pub serial: u32
+    pub down_ns: u64
+    pub origin_x: f32
+    pub origin_y: f32
+    pub x: f32
+    pub y: f32
+    pub extra_ms: u64 = 0
+}
+
+/// Displacement rejects a drag, while total travel counts jitter, including a return trip.
+/// Charge a quarter of the usual 20 ms per logical point during the initial click.
+@budget(max_heap_allocs: 0)
+pub fn DialHold.sample(mut h: DialHold, x: f32, y: f32, now_ns: u64) -> bool {
+    if (x - h.origin_x).abs() + (y - h.origin_y).abs() >= DIAL_HOLD_DRAG_PT { return false }
+    let distance = (x - h.x).abs() + (y - h.y).abs()
+    let early = now_ns <= h.down_ns || now_ns - h.down_ns < DIAL_HOLD_SETTLE_NS
+    let cost = distance.to_u64() * (if early { 5 } else { 20 })
+    h.extra_ms = std.num.min(DIAL_HOLD_MAX_EXTRA_MS, h.extra_ms + cost)
+    h.x = x
+    h.y = y
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialHold.remaining_ms(h: DialHold, base_ms: u64, now_ns: u64) -> u64 {
+    let elapsed = (std.num.max(h.down_ns, now_ns) - h.down_ns) / 1_000_000
+    let delay = base_ms + h.extra_ms
+    if elapsed >= delay { 0 } else { delay - elapsed }
+}
+
+priv fn dial_cancel_hold(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.dial.hold is .None { return () }
+    st.dial.hold = .None
+    if st.is_live() { let _ = Panel.dial_panel(host, false) }
+}
+
+priv fn dial_check_hold(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let h = st.dial.hold ?? return ()
+    if st.visible || st.dial_config.button != DIAL_BUTTON_LEFT_HOLD || st.dial.bound != DIAL_BUTTON_LEFT_HOLD {
+        return dial_cancel_hold(mut st, host)
+    }
+    if h.remaining_ms(st.dial_config.hold_ms, now_ns) != 0 { return () }
+    // Rebase at activation. Jitter and edge clamping must not arm a selection.
+    st.dial.hold = .None
+    let g = DialGesture { phase: .Wheel, serial: h.serial, origin_x: h.x, origin_y: h.y, left_hold: true }
+    dial_open(mut st, mut vs, host, g, now_ns)
+}

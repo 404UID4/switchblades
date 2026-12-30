@@ -48,6 +48,7 @@ struct xkb_state;
 struct xkb_compose_state;
 struct SbHotkeyMgr;
 struct SbDialKde;
+struct SbXcbDialHold;
 
 #define INBOX_CAP 256u
 #define SB_MAX_WL_OUTPUTS 16u
@@ -77,6 +78,7 @@ typedef struct SbDialLinux {
     uint64_t xcb_target_until;
     uint32_t normal_height;
     xcb_window_t xcb_target;
+    struct SbXcbDialHold *xcb_hold;
     uint8_t xcb_button;
     uint8_t xcb_held;
     bool anchored;

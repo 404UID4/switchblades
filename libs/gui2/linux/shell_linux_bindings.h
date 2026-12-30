@@ -33,16 +33,21 @@ static SbHotkeyMgr *ensure_hotkey_mgr(LinuxShell *s) {
 
 uint64_t switchblade_mac_dial_bind(uint64_t host, uint64_t button) {
     BORROW_SHELL(s, host);
-    if (!s || s->headless || button > 3u) return 0u;
+    if (!s || s->headless || button > SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) return 0u;
     if (s->kind == GUI2_LINUX_SURFACE_XCB) return sb_sh_xcb_dial_bind(s, button) ? 1u : 0u;
     if (s->kind != GUI2_LINUX_SURFACE_WAYLAND) return button == 0u;
-    if (!button) {
-        sb_sh_kde_dial_close(s);
-        if (s->hk) (void)sb_hk_portal_unregister(s->hk, SB_HK_DIAL_ID);
-        return 1u;
+    uint64_t old = sb_sh_kde_dial_button(s);
+    if (old == button && button) return sb_sh_kde_dial_ready(s) ? 1u : 2u;
+    bool left = button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD;
+    if (old && button && !left && old != SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) {
+        return sb_sh_kde_dial_rebind(s, button);
     }
-    if (sb_sh_kde_dial_button(s) == button) return sb_sh_kde_dial_ready(s) ? 1u : 2u;
-    if (sb_sh_kde_dial_button(s)) return sb_sh_kde_dial_rebind(s, button);
+    if (old) {
+        sb_sh_kde_dial_close(s);
+        if (old != SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD && s->hk) (void)sb_hk_portal_unregister(s->hk, SB_HK_DIAL_ID);
+    }
+    if (!button) return 1u;
+    if (left) return sb_sh_kde_dial_open(s, button) ? 2u : 0u;
     SbHotkeyMgr *mgr = ensure_hotkey_mgr(s);
     if (!mgr || !sb_sh_kde_dial_open(s, button)) return 0u;
     if (!sb_hk_portal_register_ex(mgr, NULL, on_portal_hotkey, s, on_portal_hotkey_status, s,

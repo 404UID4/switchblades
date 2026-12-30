@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#include "shell_linux_xcb_hold.h"
 
 static void wl_kbd_keymap(void *data, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t size) {
     (void)k; LinuxShell *s = (LinuxShell *)data;
@@ -323,6 +324,7 @@ static void xcb_cleanup(LinuxShell *s) {
     sb_sh_xcb_hk_reset(&s->xcb_hk_rep, &s->xcb_hk_grab_kc);
     if (s->xcb_cmap && s->xcb_conn) { xcb_free_colormap(s->xcb_conn, s->xcb_cmap); s->xcb_cmap = 0; }
     if (s->xcb_conn) { xcb_disconnect(s->xcb_conn); s->xcb_conn = NULL; }
+    xcb_dial_hold_destroy(s);
     s->xcb_win = 0;
     s->xcb_xkb_event_base = 0u;
     s->xcb_xkb_group = 0u;
@@ -535,7 +537,9 @@ static void pump_xcb_events(LinuxShell *s) {
     xcb_generic_event_t *ev = NULL;
     while ((ev = xcb_poll_for_event(s->xcb_conn)) != NULL) {
         uint8_t rt = ev->response_type & ~0x80u;
-        if (rt == XCB_CLIENT_MESSAGE) {
+        if (rt == XCB_GE_GENERIC) {
+            xcb_dial_hold_event(s, ev);
+        } else if (rt == XCB_CLIENT_MESSAGE) {
             xcb_client_message_event_t *cm = (xcb_client_message_event_t *)ev;
             if (cm->data.data32[0] == s->xcb_wm_delete) {
                 if (s->daemon_mode) sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_BLUR, .t_ns = sb_sh_mono_ns() });
@@ -601,7 +605,7 @@ static void pump_xcb_events(LinuxShell *s) {
         } else if (rt == XCB_MOTION_NOTIFY) {
             xcb_motion_notify_event_t *mn = (xcb_motion_notify_event_t *)ev;
             if (mn->event == s->xcb_root && s->dial.xcb_held) {
-                if (s->dial.anchored) sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_MOVE,
+                if (s->dial.anchored && s->dial.xcb_button == s->dial.xcb_held) sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_MOVE,
                     (SbDialPoint){ mn->root_x, mn->root_y }, sb_sh_mono_ns());
             } else {
                 sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = (int32_t)((float)mn->event_x / s->scale * 16.0f),

@@ -27,16 +27,31 @@ pub struct DialPicker {
 
 pub struct DialSettingsState {
     pub slot: u64 = 0
-    pub control: u64 = 6
+    pub control: u64 = DIAL_CONTROL_SLOTS
     pub picker: Option<DialPicker> = .None
 }
 
-priv const DIAL_CONTROL_SLOTS: u64 = 6
+priv const DIAL_CONTROL_SKIN: u64 = 5
+priv const DIAL_CONTROL_DELAY: u64 = DIAL_CONTROL_SKIN + 2
+priv const DIAL_CONTROL_SLOTS: u64 = DIAL_CONTROL_DELAY + 2
 priv const DIAL_CONTROL_FIELDS: u64 = DIAL_CONTROL_SLOTS + DIAL_SLOT_COUNT
 priv const DIAL_CONTROL_MOVE: u64 = DIAL_CONTROL_FIELDS + 1 + DIAL_ACTION_COUNT
 priv const DIAL_CONTROL_RESET: u64 = DIAL_CONTROL_MOVE + 2
 priv const DIAL_CONTROL_TRY: u64 = DIAL_CONTROL_RESET + 1
 priv const DIAL_CONTROL_COUNT: u64 = DIAL_CONTROL_TRY + 1
+priv const DIAL_HOLD_STEP_MS: u64 = 25
+
+/// The displayed order puts Left Hold first and keeps the saved button numbers stable.
+@budget(max_heap_allocs: 0)
+priv fn dial_editor_button(control: u64) -> u64 {
+    match control { 0 => DIAL_BUTTON_LEFT_HOLD, 4 => 0, _ => control }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_editor_control_disabled(hold_ms: u64, control: u64) -> bool {
+    (control == DIAL_CONTROL_DELAY && hold_ms <= DIAL_HOLD_MIN_MS)
+        || (control == DIAL_CONTROL_DELAY + 1 && hold_ms >= DIAL_HOLD_MAX_MS)
+}
 
 priv fn dial_picker_scope(i: u64) -> DialPickerScope {
     match i { 1 => .Apps, 2 => .Files, 3 => .Commands, _ => .All }
@@ -178,7 +193,8 @@ priv fn app_dial_settings_key(mut st: LauncherState, host: HostHandle, editor: D
     } else if key == KEY_TAB || key == KEY_LEFT || key == KEY_RIGHT {
         let dir = if mods.shift || key == KEY_LEFT { DIAL_CONTROL_COUNT - 1 } else { 1 }
         let ed = editor.clone()
-        ed.control = (ed.control + dir) % DIAL_CONTROL_COUNT
+        let next = (ed.control + dir) % DIAL_CONTROL_COUNT
+        ed.control = if dial_editor_control_disabled(st.dial_config.hold_ms, next) { (next + dir) % DIAL_CONTROL_COUNT } else { next }
         app_dial_editor_put(mut st, ed)
     }
 }
@@ -252,12 +268,20 @@ priv fn app_dial_picker_select(mut st: LauncherState, editor: DialSettingsState,
 
 priv fn app_dial_editor_activate(mut st: LauncherState, editor: DialSettingsState, control: u64, now_ns: u64) needs { Store, std.sys.Fs } {
     if control == DIAL_CONTROL_TRY { return dial_start_practice(mut st) }
+    if dial_editor_control_disabled(st.dial_config.hold_ms, control) { return () }
     let ed = editor.clone()
     ed.control = control
     let cfg = st.dial_config.clone()
     if control < DIAL_CONTROL_SLOTS {
-        if control < 4 { cfg.button = control }
-        else { cfg.skin = if control == 5 { DialSkinKind.Outline } else { DialSkinKind.Glow } }
+        if control < DIAL_CONTROL_SKIN {
+            cfg.button = dial_editor_button(control)
+        } else if control < DIAL_CONTROL_DELAY {
+            cfg.skin = if control == DIAL_CONTROL_SKIN { DialSkinKind.Glow } else { DialSkinKind.Outline }
+        } else if control == DIAL_CONTROL_DELAY {
+            cfg.hold_ms = std.num.max(DIAL_HOLD_MIN_MS, cfg.hold_ms - DIAL_HOLD_STEP_MS)
+        } else {
+            cfg.hold_ms = std.num.min(DIAL_HOLD_MAX_MS, cfg.hold_ms + DIAL_HOLD_STEP_MS)
+        }
         let _ = dial_save(mut st, cfg, now_ns)
     } else if control < DIAL_CONTROL_FIELDS {
         ed.slot = control - DIAL_CONTROL_SLOTS
@@ -267,7 +291,7 @@ priv fn app_dial_editor_activate(mut st: LauncherState, editor: DialSettingsStat
     } else if control < DIAL_CONTROL_RESET {
         let to = dial_move_slot(mut cfg, ed.slot, control == DIAL_CONTROL_MOVE + 1)
         if dial_save(mut st, cfg, now_ns) { ed.slot = to }
-    } else if dial_save(mut st, DialConfig { button: cfg.button, skin: cfg.skin }, now_ns) {
+    } else if dial_save(mut st, DialConfig { button: cfg.button, hold_ms: cfg.hold_ms, skin: cfg.skin }, now_ns) {
         ed.slot = 0
         app_set_toast(mut st, "Mouse Dial layout reset", now_ns)
     }

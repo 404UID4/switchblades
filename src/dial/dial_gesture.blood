@@ -1,7 +1,7 @@
 /// Host-independent transitions. One owner per press. A release never reopens a dial.
 namespace switchblade
 
-priv const DIAL_HOLD_NS: u64 = 160_000_000
+priv const DIAL_DEDICATED_TAP_NS: u64 = 160_000_000
 priv const DIAL_DRAG_PT: f32 = 6.0
 priv const DIAL_RETREAT_PT: f32 = 12.0
 
@@ -19,6 +19,7 @@ pub struct DialGesture {
     pub origin_x: f32 = 0.0
     pub origin_y: f32 = 0.0
     pub moved: bool = false
+    pub left_hold: bool = false
     pub local: bool = false
     pub slot: Option<u64> = .None
     pub fan: bool = false
@@ -35,7 +36,7 @@ pub fn DialGesture.clear_pick(mut g: DialGesture) {
 
 @budget(max_heap_allocs: 0)
 pub fn DialGesture.open_if_held(mut g: DialGesture, now: u64) {
-    if g.phase is DialPhase.Pending && now >= g.down_ns && now - g.down_ns >= DIAL_HOLD_NS {
+    if g.phase is DialPhase.Pending && now >= g.down_ns && now - g.down_ns >= DIAL_DEDICATED_TAP_NS {
         g.phase = .Wheel
     }
 }
@@ -89,6 +90,11 @@ pub fn DialGesture.release(mut g: DialGesture, serial: u32, now: u64) -> DialOut
         // A short tap leaves the wheel open for a separate click or key selection.
         g.phase = .Wheel
         return .Keep
+    }
+    // A stationary primary release leaves the wheel open for a separate click.
+    if g.left_hold {
+        g.left_hold = false
+        if !g.moved { return .Keep }
     }
     if g.slot is .None || (g.fan && g.action is .None) { .Cancel } else { .Commit }
 }

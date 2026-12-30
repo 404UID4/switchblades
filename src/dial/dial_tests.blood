@@ -65,8 +65,8 @@ test "Mouse Dial quick tap, clamped press and unmatched releases cannot select a
     g.point(DialMotion {}, m, 89.0, 0.0)
     assert g.release(0, 1100) == DialOutcome.Commit
     g = DialGesture { phase: .Pending, down_ns: 5, serial: 1 }
-    assert g.release(1, 5 + DIAL_HOLD_NS) == DialOutcome.Cancel
-    assert g.release(1, 6 + DIAL_HOLD_NS) == DialOutcome.Keep
+    assert g.release(1, 5 + DIAL_DEDICATED_TAP_NS) == DialOutcome.Cancel
+    assert g.release(1, 6 + DIAL_DEDICATED_TAP_NS) == DialOutcome.Keep
     g = DialGesture { phase: .Pending, down_ns: 5, serial: 3 }
     g.point(DialMotion {}, m, 220.0, 0.0)
     assert g.release(3, 9) == DialOutcome.Cancel
@@ -159,7 +159,7 @@ test "Mouse Dial keyboard navigation, typing, blur and a second press each retai
         assert st.dial.g.serial == 2
         st.panel.reduced_motion = true
         st.dirty = false
-        dial_update(mut st, mut vs, host, 3 + DIAL_HOLD_NS)
+        dial_update(mut st, mut vs, host, 3 + DIAL_DEDICATED_TAP_NS)
         assert st.dirty && st.dial.g.phase == DialPhase.Wheel && st.dial.motion.opening.x == 1.0
         dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 200000001)
         dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 200000002)

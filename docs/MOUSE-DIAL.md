@@ -1,27 +1,35 @@
 # Mouse Dial
 
-Run **Open Mouse Dial** in Switchblade or use `switchblade ctl dial` with the launcher running. The wheel opens directly. You can assign **Open Mouse Dial** a shortcut in **Settings → Hotkeys** even with the mouse binding off. Press the same shortcut again to dismiss it. The standard summon shortcut still opens the usual launcher.
+**Hold the left mouse button still for 300 ms** while the resident launcher is hidden. When the wheel opens, release in place to leave it open and click a tool. You can also keep holding, aim, and release on a tool. The wheel is the first surface you see.
 
-Use **Settings → General → Mouse Dial → Try Dial** to rehearse a click, drag or keyboard selection with your chosen layout and appearance. The footer shows what would run. Escape returns to the same editor. Practice ignores search input and never dispatches the selected command. See the [interaction specification and design references](MOUSE-DIAL-SPEC.md).
+Change the delay in **Settings → General → Mouse Dial → Left Hold Delay**. Use the minus and plus controls for 25 ms steps from 150 to 1,500 ms. New layouts use **Left Hold**. Saved trigger choices, including **Off**, are preserved.
 
-## Use a dedicated mouse button
+- Each logical point of pointer travel adds 5 ms during the first 100 ms and 20 ms thereafter. The extra wait is capped at 200 ms. A one-point nudge on each axis at 60 ms makes a 300 ms hold take 310 ms.
+- Moving eight points from the press cancels the candidate until the next press. Travel and displacement both use the sum of absolute horizontal and vertical distances. Quick releases never bring up the launcher.
+- The primary button remains with the application underneath. Its own long-press or drag behavior can still occur. Choose a dedicated button if this conflicts with the apps you use.
 
-Choose **Settings → General → Mouse Dial** and select **Middle**, **Back** or **Forward**. The default is **Off**. Enabling a button reserves it across applications, including its normal use for middle-click paste, browser tabs or navigation. Set it back to **Off** to release it.
+You can also run **Open Mouse Dial**, assign it a shortcut in **Settings → Hotkeys**, or run `switchblade ctl dial`. These paths work with mouse activation off. Press the same shortcut again to dismiss the wheel.
+
+Use **Settings → General → Mouse Dial → Try Dial** to rehearse selection with your layout and appearance. Practice starts immediately, ignores search input and reports the choice in the editor without executing it. Escape returns to the editor. See the [interaction specification and design references](MOUSE-DIAL-SPEC.md).
+
+## Desktop support
 
 | Desktop | Activation |
 | --- | --- |
-| Fedora KDE Plasma on Wayland | Use the resident launcher. Approve the proposed Ctrl+Shift+F9 shortcut, then hold, move and release the mouse button within the 30-second trial. The first gesture verifies input. See [KDE setup and recovery](DIAL-KDE.md). |
-| X11 | The native host requests a passive grab for the selected button. A conflicting grab can prevent activation. |
+| Fedora KDE Plasma on Wayland | Left Hold requires the [matching KWin effect](DIAL-KDE.md). Middle, Back and Forward use a separately approved Plasma shortcut. |
+| X11 | Left Hold uses the XInput extension. The dedicated buttons use a passive grab that can conflict with another binding. |
 | Other Wayland sessions | Use **Open Mouse Dial** or bind the control command in the desktop. The compositor controls placement when pointer coordinates are unavailable. |
-| macOS | Allow Switchblade in Privacy & Security → Accessibility. Select Off and reselect the button after a permission change. |
-| Windows | The resident launcher installs a mouse hook while the binding is enabled. |
+| macOS | Left Hold uses AppKit mouse monitors. Dedicated buttons need Privacy & Security → Accessibility permission. |
+| Windows | Left Hold uses a passive Raw Input listener. Dedicated buttons use a mouse hook. |
+
+Selecting **Middle**, **Back** or **Forward** reserves that button across applications, including its normal use for middle-click paste, browser tabs or navigation. Select **Off** or **Left Hold** to release it.
 
 ### Choose an action
 
-- Tap to leave the wheel open. Click a tool or press and drag from the center.
-- Hold and move toward a wedge. The highlighted wedge expands, and the center describes what will run. Release on the wedge for its primary action.
+- Tap a dedicated button to leave the wheel open. Click a tool or press and drag from the center.
+- With a dedicated button, start moving right away. With Left Hold, wait for the wheel to appear. Aim toward a wedge. The highlighted wedge expands, and the center describes what will run. Release on the wedge for its primary action.
 - Pull farther outward to reveal up to three additional actions. Sweep across them and release, or move back toward the center to return to the primary action.
-- Release in the center or beyond the outer ring to cancel. Escape and focus loss also cancel. Hover alone never runs anything.
+- After aiming, release in the center or beyond the outer ring to cancel. Escape and focus loss also cancel. Hover alone never runs anything.
 - Type to replace the wedges with the first eight ranked launcher results. Typing disarms a held mouse release. Clear the query to restore your layout. Press Return to choose the first result or the current selection.
 - Use Left and Right or Tab and Shift+Tab to cycle through available choices. Down selects the first available outer action and Up returns to the inner ring. A keyboard selection disarms a held pointer release. Press Return to confirm.
 
@@ -40,9 +48,9 @@ Click a wedge in the Settings preview. Choose **Primary** or one of its three ou
 | WNW | Timer | Start a 25-minute timer | 5 min, Timers, 45 min |
 | NNW | Search | Open the full launcher | Dictionary, Calc History, Quicklinks |
 
-Scratchpad and Emoji are the two starting positions for personal favorites. All eight wedges are editable. **Move Left** and **Move Right** carry the primary and its actions together. **Reset Layout** keeps the selected button and skin.
+Scratchpad and Emoji are the two starting positions for personal favorites. All eight wedges are editable. **Move Left** and **Move Right** carry the primary and its actions together. **Reset Layout** keeps the selected trigger, hold delay and skin.
 
-The launcher saves exact catalog identifiers under `mouse-launcher.tsv` in the Switchblade configuration directory. Files and commands can be machine-specific. A missing item retains its position until it returns or you choose a replacement. The loader rejects malformed layouts and future schema versions. Saving checks for an intervening edit. Demo and headless sessions keep edits in memory.
+The launcher saves exact catalog identifiers under `mouse-launcher.tsv` in the Switchblade configuration directory. Files and commands can be machine-specific. A missing item retains its position until it returns or you choose a replacement. The v2 file adds the activation delay. The first successful edit of a v1 file saves it as v2. The loader rejects malformed layouts and future schema versions. Saving checks for an intervening edit. Demo and headless sessions keep edits in memory.
 
 ## Appearance and extension points
 
@@ -53,7 +61,7 @@ The implementation lives in [src/dial](../src/dial). Keep new skins on the prese
 | Module | Responsibility |
 | --- | --- |
 | `dial_skin` | Resolve a `DialSkinKind` and the active palette into `DialSkin`. Validate the metrics and choose readable foregrounds. |
-| `dial_geometry`, `dial_gesture` | Project moving boundaries and action arcs in logical points, hit-test the same sectors, and track ownership of the press. |
+| `dial_geometry`, `dial_gesture`, `dial_hold` | Project moving boundaries and action arcs in logical points, hit-test the same sectors, and track ownership of the press. |
 | `dial_paint`, `view_dial` | Encode arcs, glows, ticks, text and icons for the panel and the Settings preview. The native icon atlases cache rotated label masks. |
 | `dial_config`, `dial_catalog`, `dial_model` | Store overrides, resolve stable targets and snapshot labels and available actions when opening or searching. |
 | `dial_input`, `dial_navigation`, `dial_app` | Translate host events, check the selected target again and hand it to Switchblade's existing action and confirmation handlers. |

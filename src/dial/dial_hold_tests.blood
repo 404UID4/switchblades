@@ -1,0 +1,109 @@
+namespace switchblade
+
+priv fn dial_hold_fixture() -> LauncherState {
+    let st = dial_fixture()
+    st.visible = false
+    st.dial_config = DialConfig {}
+    st.dial.bound = st.dial_config.button
+    st
+}
+
+test "Left Hold charges travel once per point, forgives the first 100 ms and bounds jitter" {
+    let h = DialHold { serial: 42, down_ns: 1, origin_x: -2.0, origin_y: 1.0, x: -2.0, y: 1.0 }
+    assert h.remaining_ms(300, 0) == 300
+    assert h.sample(-1.0, 0.0, 100_000_000)
+    assert h.extra_ms == 10
+    assert h.sample(-1.0, 0.0, 100_000_001)
+    assert h.extra_ms == 10
+    assert h.sample(-2.0, 1.0, 100_000_001)
+    assert h.extra_ms == 50
+    assert h.remaining_ms(300, 350_000_000) == 1
+    assert h.remaining_ms(300, 350_000_001) == 0
+    for _ in 0..50 {
+        assert h.sample(0.0, 1.0, 400_000_001)
+        assert h.sample(-2.0, 1.0, 410_000_001)
+    }
+    assert h.extra_ms == 200 && h.remaining_ms(300, 500_000_001) == 0
+    assert !h.sample(-6.0, 5.0, 510_000_001)
+}
+
+test "Left Hold opens at the stationary deadline and the initiating release leaves the dial open" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_hold_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        assert st.dial.bound == DIAL_BUTTON_LEFT_HOLD && st.dial_config.hold_ms == 300
+        // Work-area clamping puts the original press over a wedge.
+        let at = -40 * 65536 + 65446
+        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, at, 11, 10)
+        dial_update(mut st, mut vs, host, 300_000_009)
+        assert !st.visible && st.dial.g.phase == DialPhase.Closed && st.dial.items.len() == 0
+        dial_update(mut st, mut vs, host, 300_000_010)
+        assert st.visible && st.dial.g.phase == DialPhase.Wheel && st.dial.hold is .None
+        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, at, 11, 310_000_010)
+        assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None && st.dial.g.serial == 0
+        assert st.live.timers.items.len() == 0
+        dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 400_000_010)
+        dial_test_event(mut st, mut vs, 5, 6640, 2240, 0, 410_000_010)
+        dial_update(mut st, mut vs, host, 600_000_010)
+        assert st.mode == ViewMode.Clipboard
+    }
+}
+
+test "Left Hold short clicks, drags, lost ownership and disabling never summon a panel" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for reason: u64 in 0..5 {
+            let st = dial_hold_fixture()
+            let vs = LauncherViewState.new()
+            st.query = "keep"
+            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 40, 10)
+            if reason == 0 { dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 40, 299_000_010) }
+            else if reason == 1 {
+                dial_test_event(mut st, mut vs, 9, DIAL_MOVE, 8, 40, 20_000_010)
+                dial_test_event(mut st, mut vs, 9, DIAL_MOVE, 0, 40, 30_000_010)
+            } else if reason == 2 { dial_test_event(mut st, mut vs, 9, DIAL_CANCEL, 0, 40, 120_000_010) }
+            else if reason == 3 { st.dial_config.button = 0 }
+            else { dial_test_event(mut st, mut vs, 12, 0, 0, 0, 200_000_010) }
+            dial_update(mut st, mut vs, host, 900_000_010)
+            assert !st.visible && st.dial.hold is .None && st.dial.g.phase == DialPhase.Closed
+            assert st.query == "keep" && st.live.timers.items.len() == 0
+        }
+    }
+}
+
+test "Left Hold rebases after jitter, ignores stale edges and allows a deliberate sweep" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = dial_hold_fixture()
+        let vs = LauncherViewState.new()
+        st.dial_config.hold_ms = 450
+        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 51, 100)
+        dial_test_event(mut st, mut vs, 9, DIAL_MOVE, 2, 51, 60_000_100)
+        dial_test_event(mut st, mut vs, 9, DIAL_MOVE, 3, 51, 125_000_100)
+        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 50, 160_000_100)
+        dial_update(mut st, mut vs, host, 480_000_099)
+        assert !st.visible && st.dial.hold is .Some
+        dial_update(mut st, mut vs, host, 480_000_100)
+        assert st.visible && st.dial.g.origin_x == 3.0
+        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 51, 600_000_100)
+        dial_update(mut st, mut vs, host, 900_000_100)
+        assert st.live.timers.items.len() == 1
+    }
+}
+
+test "Left Hold keyboard takeover and a delayed native release leave the next click usable" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_hold_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 32, 1)
+        dial_update(mut st, mut vs, host, 300_000_001)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 310_000_001)
+        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 32, 315_000_001)
+        assert st.dial.g.slot == .Some(0) && st.dial.g.phase == DialPhase.Wheel
+        dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 350_000_001)
+        dial_test_event(mut st, mut vs, 5, 6640, 2240, 0, 360_000_001)
+        assert st.dial.g.phase == DialPhase.Closing && st.live.timers.items.len() == 0
+    }
+}

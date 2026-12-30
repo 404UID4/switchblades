@@ -6,13 +6,26 @@ priv const DIAL_EDITOR_W: f32 = PANEL_W - SPINE_X - DIAL_EDITOR_R
 priv const DIAL_EDITOR_CX: f32 = 190.0
 priv const DIAL_EDITOR_CY: f32 = 247.0
 priv const DIAL_EDITOR_SCALE: f32 = 0.65
+priv const DIAL_EDITOR_OPTIONS_Y: f32 = 75.0
+priv const DIAL_EDITOR_DELAY_W: f32 = 166.0
+priv const DIAL_EDITOR_DELAY_BUTTON_W: f32 = 32.0
 priv const DIAL_DIRECTIONS: [str; 8] = ["NNE", "ENE", "ESE", "SSE", "SSW", "WSW", "WNW", "NNW"]
 priv const DIAL_FIELD_LABELS: [str; 4] = ["Primary", "Outer Left", "Outer Center", "Outer Right"]
 
 @budget(max_heap_allocs: 0)
+priv fn dial_editor_delay_rect() -> ui.Rect {
+    ui.Rect.new(PANEL_W - SPINE_X - DIAL_EDITOR_DELAY_W, DIAL_EDITOR_OPTIONS_Y, DIAL_EDITOR_DELAY_W, HEADER_PILL_H)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn dial_editor_control_rect(i: u64) -> ui.Rect {
-    if i < 4 { ui.Rect.new(SPINE_X + i.to_f32() * 79.0, 75.0, 73.0, 28.0) }
-    else if i < DIAL_CONTROL_SLOTS { ui.Rect.new(DIAL_EDITOR_R + (i - 4).to_f32() * 83.0, 75.0, 77.0, 28.0) }
+    if i < DIAL_CONTROL_SKIN { ui.Rect.new(SPINE_X + i.to_f32() * 71.0, DIAL_EDITOR_OPTIONS_Y, 65.0, HEADER_PILL_H) }
+    else if i < DIAL_CONTROL_DELAY { ui.Rect.new(DIAL_EDITOR_R + (i - DIAL_CONTROL_SKIN).to_f32() * 83.0, DIAL_EDITOR_OPTIONS_Y, 77.0, HEADER_PILL_H) }
+    else if i < DIAL_CONTROL_SLOTS {
+        let r = dial_editor_delay_rect()
+        let dx = if i == DIAL_CONTROL_DELAY { 0.0 } else { r.w - DIAL_EDITOR_DELAY_BUTTON_W }
+        r.offset(dx, 0.0).with_w(DIAL_EDITOR_DELAY_BUTTON_W)
+    }
     else if i < DIAL_CONTROL_FIELDS { ui.Rect.new(SPINE_X + (i - DIAL_CONTROL_SLOTS).to_f32() * 43.0, 378.0, 38.0, 27.0) }
     else if i < DIAL_CONTROL_MOVE { ui.Rect.new(DIAL_EDITOR_R, 156.0 + (i - DIAL_CONTROL_FIELDS).to_f32() * 51.0, DIAL_EDITOR_W, 44.0) }
     else if i < DIAL_CONTROL_RESET { ui.Rect.new(DIAL_EDITOR_R + (i - DIAL_CONTROL_MOVE).to_f32() * 148.0, 378.0, 142.0, 27.0) }
@@ -42,8 +55,10 @@ priv fn dial_pick_rect(lv: ListViewport, scroll: f32, i: u64) -> ui.Rect {
 }
 
 priv fn dial_editor_control_title(i: u64) -> str {
-    if i < 4 { dial_button_title(i) }
-    else if i < DIAL_CONTROL_SLOTS { if i == 4 { "Glow" } else { "Outline" } }
+    if i < DIAL_CONTROL_SKIN { dial_button_title(dial_editor_button(i)) }
+    else if i < DIAL_CONTROL_DELAY { if i == DIAL_CONTROL_SKIN { "Glow" } else { "Outline" } }
+    else if i == DIAL_CONTROL_DELAY { "Decrease Left Hold Delay" }
+    else if i == DIAL_CONTROL_DELAY + 1 { "Increase Left Hold Delay" }
     else if i < DIAL_CONTROL_FIELDS { DIAL_DIRECTIONS[i - DIAL_CONTROL_SLOTS].clone() }
     else if i < DIAL_CONTROL_MOVE { DIAL_FIELD_LABELS[i - DIAL_CONTROL_FIELDS].clone() }
     else if i == DIAL_CONTROL_MOVE { "Move Left" }
@@ -53,8 +68,8 @@ priv fn dial_editor_control_title(i: u64) -> str {
 }
 
 priv fn dial_editor_control_selected(st: LauncherState, ed: DialSettingsState, i: u64) -> bool {
-    if i < 4 { i == st.dial_config.button }
-    else if i < DIAL_CONTROL_SLOTS { i == (if st.dial_config.skin is DialSkinKind.Outline { 5 } else { 4 }) }
+    if i < DIAL_CONTROL_SKIN { dial_editor_button(i) == st.dial_config.button }
+    else if i < DIAL_CONTROL_DELAY { i == (if st.dial_config.skin is DialSkinKind.Outline { DIAL_CONTROL_SKIN + 1 } else { DIAL_CONTROL_SKIN }) }
     else { i >= DIAL_CONTROL_SLOTS && i < DIAL_CONTROL_FIELDS && i - DIAL_CONTROL_SLOTS == ed.slot }
 }
 
@@ -126,15 +141,18 @@ priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, edito
     if editor.picker is .Some(p) { return view_dial_settings_picker(mut vs, st, editor, p, clip) }
     let status = if st.dial_config.read_failed { "Settings unavailable" } else { st.dial.status.clone() }
     view_emit_settings_page_header(mut vs, SettingRow.MouseLauncher.title(), status, clip)
-    view_text(mut vs, ui.Rect.new(SPINE_X, 52.0, 230.0, 19.0), clip, "Mouse Button", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
-    view_text(mut vs, ui.Rect.new(DIAL_EDITOR_R, 52.0, DIAL_EDITOR_W, 19.0), clip, "Appearance", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+    view_text(mut vs, ui.Rect.new(SPINE_X, 52.0, 230.0, 19.0), clip, "Mouse Trigger", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+    view_text(mut vs, ui.Rect.new(DIAL_EDITOR_R, 52.0, 160.0, 19.0), clip, "Appearance", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+    let delay = dial_editor_delay_rect()
+    view_text(mut vs, delay.offset(0.0, -23.0).with_h(19.0), clip, "Left Hold Delay", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+    view_text(mut vs, delay.inset_xy(DIAL_EDITOR_DELAY_BUTTON_W, 0.0), clip, "${st.dial_config.hold_ms} ms", size: TYPE_LABEL, align: 1, weight: 1, ink: Ink.Title)
     view_fill(mut vs, ui.Rect.new(SPINE_X, 117.0, PANEL_W - SPINE_X * 2.0, RULE_W), clip, 0.0, view_glass_themed(vs.th, GlassTone.ControlRim))
     dial_preview(mut vs, st, DIAL_EDITOR_CX, DIAL_EDITOR_CY, DIAL_EDITOR_SCALE, editor.slot)
     let item = dial_item(st, editor.slot, false, 0)
     view_text(mut vs, ui.Rect.new(DIAL_EDITOR_R, 127.0, DIAL_EDITOR_W, 23.0), clip, item.primary.title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title)
     for i: u64 in 0..DIAL_CONTROL_COUNT {
         let r = dial_editor_control_rect(i)
-        let label = dial_editor_control_title(i)
+        let label = if i == DIAL_CONTROL_DELAY { "−" } else if i == DIAL_CONTROL_DELAY + 1 { "+" } else { dial_editor_control_title(i) }
         let focused = editor.control == i
         let selected = dial_editor_control_selected(st, editor, i)
         if i >= DIAL_CONTROL_FIELDS && i < DIAL_CONTROL_MOVE {
@@ -154,6 +172,10 @@ priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, edito
                 fill: if hover { GlassTone.AccentActive } else { GlassTone.AccentFill },
                 rim: if focused || hover { GlassTone.AccentStrong } else { GlassTone.AccentRim },
                 ink: if hover { Ink.OnAccent } else { Ink.AccentSoft } }, clip)
+        } else if dial_editor_control_disabled(st.dial_config.hold_ms, i) {
+            view_box(mut vs, r, clip, RADIUS_HEADER, RULE_W, view_glass_themed(vs.th, GlassTone.Control),
+                view_glass_themed(vs.th, if focused { GlassTone.AccentRim } else { GlassTone.ControlRim }))
+            view_text(mut vs, r, clip, label, size: TYPE_CHIP, weight: 1, align: 1, ink: Ink.Faint)
         } else {
             view_emit_header_pill(mut vs, r, HeaderPill { label,
                 fill: if selected { GlassTone.AccentSubtle } else { GlassTone.Control },
@@ -161,9 +183,10 @@ priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, edito
                 ink: if selected || focused { Ink.Title } else { Ink.Quiet } }, clip)
         }
     }
-    let mouse = if st.dial_config.button == 0 { "Choosing a button reserves it across apps" }
-        else if status == "" || status == "Ready" { "Tap or hold ${dial_button_title(st.dial_config.button)} to open" }
-        else { "" }
+    let mouse = if st.dial_config.button == 0 { "Choosing Middle, Back, or Forward reserves it" }
+        else if status != "" && status != "Ready" { "" }
+        else if st.dial_config.button == DIAL_BUTTON_LEFT_HOLD { "Hold left still · Click and drag as usual" }
+        else { "Tap or hold ${dial_button_title(st.dial_config.button)} to open" }
     let hotkey = if OverrideStore.get_hotkey(st.overrides, cmd_slug(SystemAction.OpenMouseDial)) is .Some(hk) {
         "Shortcut ${shortcut_text(st.platform, app_hotkey_label(st, hk.label))}"
     } else { "Find “Open Mouse Dial” in Hotkeys" }
@@ -201,9 +224,15 @@ priv fn ui_emit_dial_settings(st: LauncherState, vs: LauncherViewState, ed: Dial
             let field = i - DIAL_CONTROL_FIELDS
             let custom = if field == 0 { conf.key.len() > 0 } else { conf.key.len() > 0 || conf.actions[field - 1].len() > 0 }
             value = if redact && custom { REDACTED_CLIP } else { dial_editor_field_value(item, field) }
+        } else if i >= DIAL_CONTROL_DELAY && i < DIAL_CONTROL_SLOTS {
+            value = "${st.dial_config.hold_ms} ms"
         }
-        let ref_id = if i == DIAL_CONTROL_TRY { "settings:mouse:try" } else { "settings:mouse:control:$i" }
+        let ref_id = if i == DIAL_CONTROL_TRY { "settings:mouse:try" }
+            else if i == DIAL_CONTROL_DELAY { "settings:mouse:delay:decrease" }
+            else if i == DIAL_CONTROL_DELAY + 1 { "settings:mouse:delay:increase" }
+            else { "settings:mouse:control:$i" }
         els.push(UiElement { ref_id, role: UiRole.Button, label: dial_editor_control_title(i),
-            value, rect: r, selected: dial_editor_control_selected(st, ed, i), hovered: view_hovered(vs, r) })
+            value, rect: r, selected: dial_editor_control_selected(st, ed, i), hovered: view_hovered(vs, r),
+            disabled: dial_editor_control_disabled(st.dial_config.hold_ms, i) })
     }
 }

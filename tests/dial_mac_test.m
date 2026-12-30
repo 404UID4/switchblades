@@ -17,5 +17,17 @@ int main(void) {
     CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, kCGMouseButtonCenter + 3);
     assert(dial_mouse_button(e) == 0);
     CFRelease(e);
+
+    assert(!dial_left_modified(NSEventModifierFlagCapsLock));
+    assert(dial_left_modified(NSEventModifierFlagCommand));
+    assert(dial_left_modified(NSEventModifierFlagControl | NSEventModifierFlagShift));
+
+    sb_dial_press(&dial.gesture, SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD, (SbDialFrame){0});
+    dial_finish_capture();
+    assert(!dial.gesture.pending && !dial.gesture.tracking && !dial.gesture.held_button);
+    sb_dial_press(&dial.gesture, SWITCHBLADE_DIAL_BUTTON_FORWARD, (SbDialFrame){0});
+    dial_finish_capture();
+    assert(!dial.gesture.pending && !dial.gesture.tracking);
+    assert(dial.gesture.held_button == SWITCHBLADE_DIAL_BUTTON_FORWARD);
     return 0;
 }

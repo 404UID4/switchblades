@@ -23,6 +23,79 @@ static const char press_sample[] =
     "press\t7\t-1910\t50\tDP-1\t-1920\t0\t1920\t1080\t-1920\t32\t1920\t1048"
     "\t5021\t0\t-1710\t90\t800\t700\t-1920\t32\t1920\t1048";
 
+// Exercise KWin's directed button edges with a synthetic cursor helper, without a bus or grab.
+static const char *last_signal;
+
+static SbDBusMsg *mock_signal(const char *path, const char *iface, const char *name) {
+    assert(strcmp(path, DIAL_PATH) == 0 && strcmp(iface, DIAL_IFACE) == 0);
+    last_signal = name;
+    return (SbDBusMsg *)&last_signal;
+}
+
+static SbDBusBool mock_peer(SbDBusMsg *msg, const char *peer) {
+    assert(msg && strcmp(peer, ":1.99") == 0);
+    return 1;
+}
+
+static void mock_begin(SbDBusMsg *msg, SbDBusMessageIter *iter) { (void)msg; (void)iter; }
+static SbDBusBool mock_append(SbDBusMessageIter *iter, int type, const void *value) {
+    (void)iter;
+    return value && type == SB_DBUS_TYPE_STRING;
+}
+static SbDBusBool mock_send(SbDBusConn *conn, SbDBusMsg *msg, uint32_t *serial) {
+    (void)conn; (void)serial;
+    return msg != NULL;
+}
+static void mock_flush(SbDBusConn *conn) { (void)conn; }
+static void mock_unref(SbDBusMsg *msg) { (void)msg; }
+
+static void test_left_hold(void) {
+    SbDialKde k = {
+        .owner = ":1.99", .button = SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD, .request = 6,
+        .loaded = true, .watching_left = true, .new_signal = mock_signal, .set_destination = mock_peer,
+        .bus = { .iter_init_append = mock_begin, .iter_append_basic = mock_append, .conn_send = mock_send,
+                 .conn_flush = mock_flush, .msg_unref = mock_unref },
+    };
+    LinuxShell s = { .ui_scale = 1.0, .dial.kde = &k };
+    s.wl_outputs[0] = (SbWlOutput){ .name = 8, .proxy = (struct wl_output *)(uintptr_t)1, .connector = "DP-1" };
+    assert(!button_key(k.button)); // KConfig must never be asked to remap the primary button.
+    report_sample(&s, "left-down");
+    assert(!k.pressed);
+    report_sample(&s, "ready");
+    assert(!k.mapped && !k.shortcut_bound && k.calibrated && s.inbox[0].a == SWITCHBLADE_MENU_DIAL_CALIBRATED);
+    sb_sh_kde_dial_edge(&s, true, 100); // Stale portal event.
+    sb_sh_kde_dial_bound(&s, false);
+    s.visible = true;
+    report_sample(&s, "left-down");
+    assert(!k.pressed && s.tail == 1);
+    s.visible = false;
+    report_sample(&s, "left-down");
+    assert(k.pressed && k.request == 7 && strcmp(last_signal, "Start") == 0);
+    report_sample(&s, press_sample);
+    assert(s.inbox[1].a == SWITCHBLADE_MENU_DIAL_PRESS);
+    report_sample(&s, "left-up");
+    assert(!k.pressed && !k.finishing && s.inbox[2].a == SWITCHBLADE_MENU_DIAL_CANCEL);
+    assert(strcmp(last_signal, "Cancel") == 0);
+    report_sample(&s, "move\t7\t-1800\t73");
+    assert(s.tail == 3);
+
+    k.request = 6;
+    report_sample(&s, "left-down");
+    report_sample(&s, press_sample);
+    s.dial.panel = true;
+    s.visible = true;
+    report_sample(&s, "left-up");
+    assert(k.finishing && strcmp(last_signal, "Finish") == 0);
+    report_sample(&s, "release\t7\t-1910\t50");
+    assert(!k.finishing && s.inbox[4].a == SWITCHBLADE_MENU_DIAL_RELEASE);
+    report_sample(&s, "left-up");
+    assert(s.tail == 5);
+    s.visible = s.dial.panel = false;
+    report_sample(&s, "left-down");
+    report_sample(&s, "left-cancel");
+    assert(!k.pressed && !k.finishing && s.tail == 5);
+}
+
 static void test_samples(void) {
     SbDialKde k = { .request = 7, .pressed = true, .mapped = true, .press_ns = 4000 };
     LinuxShell s = { .ui_scale = 1.0, .dial.kde = &k };
@@ -197,6 +270,7 @@ static void test_trial_chord(void) {
 int main(void) {
     test_trial_chord();
     test_samples();
+    test_left_hold();
     test_restoration();
     puts("dial_linux_test: PASS");
     return 0;

@@ -7,8 +7,11 @@
 static struct {
     CFMachPortRef tap;
     CFRunLoopSourceRef source;
+    id global_monitor, local_monitor;
+    uint32_t monitor_generation;
     uint64_t host;
     uint32_t button;
+    bool left_cancelled;
     CGFloat desktop_top;
     pid_t foreground;
     SbDialGesture gesture;
@@ -30,13 +33,35 @@ static pid_t dial_foreground(void) {
     }
 }
 
-void desktop_dial_cancel_input(uint64_t host) {
-    if (dial.host != host || !dial.gesture.pending) return;
+static void dial_finish_capture(void) {
+    if (dial.gesture.held_button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) dial.gesture.held_button = 0;
+    dial.left_cancelled = false;
     sb_dial_finish(&dial.gesture);
+}
+
+void desktop_dial_cancel_input(uint64_t host) {
+    if (dial.host != host || !dial.gesture.pending || dial.left_cancelled) return;
+    if (dial.button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) {
+        // Keep the frame reserved until the UI acknowledges this cancellation.
+        dial.left_cancelled = true;
+        dial.gesture.held_button = 0;
+        dial.gesture.tracking = false;
+    } else {
+        dial_finish_capture();
+    }
     (void)dial_post(SWITCHBLADE_MENU_DIAL_CANCEL, 0);
 }
 
 static void dial_stop(void) {
+    ++dial.monitor_generation;
+    if (dial.global_monitor) {
+        [NSEvent removeMonitor:dial.global_monitor];
+        dial.global_monitor = nil;
+    }
+    if (dial.local_monitor) {
+        [NSEvent removeMonitor:dial.local_monitor];
+        dial.local_monitor = nil;
+    }
     if (dial.source) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), dial.source, kCFRunLoopCommonModes);
         CFRelease(dial.source);
@@ -50,7 +75,7 @@ static void dial_stop(void) {
     dial.host = 0;
     dial.button = 0;
     dial.gesture.held_button = 0;
-    sb_dial_finish(&dial.gesture);
+    dial_finish_capture();
 }
 
 static bool dial_frame_at(uint64_t host, const CGPoint *global_point, SbDialFrame *frame,
@@ -78,12 +103,81 @@ static bool dial_frame_at(uint64_t host, const CGPoint *global_point, SbDialFram
 static bool dial_begin(SwitchbladeDesktop *d, CGPoint point, uint32_t button) {
     SbDialFrame frame;
     if (!dial_frame_at(d->host, &point, &frame, &dial.desktop_top)) return false;
-    dial.foreground = dial_foreground();
+    dial.foreground = button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD ? 0 : dial_foreground();
     sb_dial_press(&dial.gesture, button, frame);
     if (dial_post(SWITCHBLADE_MENU_DIAL_PRESS, sb_dial_offset(frame, point.x, point.y))) return true;
     dial.gesture.held_button = 0;
     sb_dial_finish(&dial.gesture);
     return false;
+}
+
+static void dial_release(SwitchbladeDesktop *d, CGPoint point) {
+    SbDialGesture *g = &dial.gesture;
+    bool left = g->held_button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD;
+    g->held_button = 0;
+    if (!g->tracking) return;
+    g->tracking = false;
+    pid_t foreground = (!left || dial.foreground > 0) ? dial_foreground() : 0;
+    if ((foreground != dial.foreground && (!left || foreground != getpid())) ||
+        !dial_post(SWITCHBLADE_MENU_DIAL_RELEASE, sb_dial_offset(g->frame, point.x, point.y))) {
+        desktop_dial_cancel_input(d->host);
+    }
+}
+
+static bool dial_left_modified(NSEventModifierFlags flags) {
+    return (flags & (NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption |
+                     NSEventModifierFlagCommand | NSEventModifierFlagFunction)) != 0;
+}
+
+static CGPoint dial_left_point(NSEvent *event) {
+    CGEventRef quartz = event.CGEvent;
+    if (quartz) return CGEventGetLocation(quartz);
+    NSPoint point = NSEvent.mouseLocation;
+    return CGPointMake(point.x, NSMaxY(NSScreen.screens.firstObject.frame) - point.y);
+}
+
+static void dial_left_event(NSEvent *event) {
+    SwitchbladeDesktop *d = desktop_for(dial.host);
+    if (!d || dial.button != SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) return;
+
+    SbDialGesture *g = &dial.gesture;
+    NSEventType type = event.type;
+    bool modified = dial_left_modified(event.modifierFlags);
+    if (type == NSEventTypeLeftMouseDown) {
+        if (!g->held_button && !g->pending && !atomic_load(&d->visible) && !d->dial_panel &&
+            !modified && (NSEvent.pressedMouseButtons & ~(NSUInteger)1) == 0) {
+            (void)dial_begin(d, dial_left_point(event), SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD);
+        }
+        return;
+    }
+    if (g->held_button != SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) return;
+    if (modified || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) {
+        desktop_dial_cancel_input(d->host);
+        return;
+    }
+    if (type == NSEventTypeLeftMouseUp) {
+        dial_release(d, dial_left_point(event));
+    } else if (type == NSEventTypeLeftMouseDragged && sb_dial_move_due(g, desktop_now_ns(d))) {
+        CGPoint point = dial_left_point(event);
+        (void)dial_post(SWITCHBLADE_MENU_DIAL_MOVE, sb_dial_offset(g->frame, point.x, point.y));
+    }
+}
+
+static bool dial_start_left(void) {
+    // AppKit delivers copies of global mouse events without an event-tap permission request.
+    // The local monitor covers a release delivered to the launcher after the dial opens.
+    NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged |
+                       NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    uint32_t generation = dial.monitor_generation;
+    dial.global_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
+        if (dial.monitor_generation == generation) dial_left_event(event);
+    }];
+    dial.local_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask | NSEventMaskFlagsChanged
+                                                              handler:^NSEvent *(NSEvent *event) {
+        if (dial.monitor_generation == generation) dial_left_event(event);
+        return event;
+    }];
+    return dial.global_monitor && dial.local_monitor;
 }
 
 static CGEventRef dial_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *ctx) {
@@ -118,15 +212,7 @@ static CGEventRef dial_event(CGEventTapProxy proxy, CGEventType type, CGEventRef
         }
     }
     if (type == kCGEventOtherMouseUp && button != 0 && button == g->held_button) {
-        g->held_button = 0;
-        if (g->tracking) {
-            g->tracking = false;
-            CGPoint point = CGEventGetLocation(event);
-            if (dial_foreground() != dial.foreground ||
-                !dial_post(SWITCHBLADE_MENU_DIAL_RELEASE, sb_dial_offset(g->frame, point.x, point.y))) {
-                desktop_dial_cancel_input(d->host);
-            }
-        }
+        dial_release(d, CGEventGetLocation(event));
         return NULL;
     }
     if (type == kCGEventMouseMoved || type == kCGEventOtherMouseDragged) {
@@ -142,18 +228,25 @@ static CGEventRef dial_event(CGEventTapProxy proxy, CGEventType type, CGEventRef
 
 uint64_t switchblade_mac_dial_bind(uint64_t host, uint64_t button) {
     SwitchbladeDesktop *d = host ? desktop_for(host) : NULL;
-    if (!d || d->headless || !NSThread.isMainThread || button > SWITCHBLADE_DIAL_BUTTON_FORWARD) return 0;
-    if (button == SWITCHBLADE_DIAL_BUTTON_OFF) {
-        desktop_dial_cancel_input(host);
+    if (!d || d->headless || !NSThread.isMainThread || button > SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) return 0;
+    if (button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD) {
+        if (dial.host == host && dial.global_monitor && dial.local_monitor) return 1;
+        desktop_dial_cancel_input(dial.host);
         dial_stop();
-        return 1;
+        dial.host = host;
+        dial.button = (uint32_t)button;
+        if (dial_start_left()) return 1;
+        dial_stop();
+        return 0;
     }
-    if (dial.tap && CGEventTapIsEnabled(dial.tap)) {
+    if (button != SWITCHBLADE_DIAL_BUTTON_OFF && dial.host == host && dial.tap && CGEventTapIsEnabled(dial.tap)) {
         if (dial.button != button) desktop_dial_cancel_input(host);
         dial.button = (uint32_t)button;
         return 1;
     }
+    desktop_dial_cancel_input(dial.host);
     dial_stop();
+    if (button == SWITCHBLADE_DIAL_BUTTON_OFF) return 1;
     if (!CGPreflightPostEventAccess()) return 0;
     CGEventMask mask = CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventOtherMouseUp) |
                        CGEventMaskBit(kCGEventOtherMouseDragged) | CGEventMaskBit(kCGEventMouseMoved);
@@ -180,7 +273,7 @@ uint64_t switchblade_mac_dial_panel(uint64_t host, uint64_t enabled) {
     NSWindow *win = desktop_window(d);
     if (!win) return 0;
     if (enabled == 0) {
-        if (dial.host == host) sb_dial_finish(&dial.gesture);
+        if (dial.host == host) dial_finish_capture();
         if (d->dial_panel) {
             d->dial_panel = false;
             float scale = blood_ui_ui_scale(host);
@@ -199,11 +292,22 @@ uint64_t switchblade_mac_dial_panel(uint64_t host, uint64_t enabled) {
     SbDialFrame frame;
     CGFloat desktop_top;
     if (host == dial.host && dial.gesture.pending) {
+        if (dial.left_cancelled) return 0;
         frame = dial.gesture.frame;
         desktop_top = dial.desktop_top;
-        if (dial_foreground() != dial.foreground || fabs(frame.scale - blood_ui_ui_scale(host)) > 0.001) {
+        bool left = dial.button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD;
+        pid_t foreground = dial_foreground();
+        if ((!left && foreground != dial.foreground) || fabs(frame.scale - blood_ui_ui_scale(host)) > 0.001) {
             desktop_dial_cancel_input(host);
             return 0;
+        }
+        if (left) {
+            if (!dial.gesture.tracking || NSEvent.pressedMouseButtons != 1u || dial_left_modified(NSEvent.modifierFlags)) {
+                desktop_dial_cancel_input(host);
+                return 0;
+            }
+            // The original click can focus the app under the pointer before the hold completes.
+            dial.foreground = foreground;
         }
     } else if (!dial_frame_at(host, NULL, &frame, &desktop_top)) {
         return 0;

@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Id": "switchbladelefthold",
+        "Name": "Switchblade Left Hold",
+        "Description": "Enables primary-button holds for Switchblade Mouse Dial",
+        "Category": "Tools",
+        "EnabledByDefault": false,
+        "License": "MIT"
+    }
+}

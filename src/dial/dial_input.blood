@@ -1,4 +1,4 @@
-/// Dedicated-button edges are separate from local pointer events. Native backends send
+/// Global button edges are separate from local pointer events. Native backends send
 /// signed point offsets in Menu.b, with the press generation in Menu.mods.
 namespace switchblade
 
@@ -25,6 +25,7 @@ priv fn dial_global(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     if st.dial.bound == 0 { return () }
     if ev.a == DIAL_CALIBRATED || ev.a == DIAL_BIND_FAILED {
         st.dial.status = if ev.a == DIAL_CALIBRATED { "Ready" } else { "Binding unavailable" }
+        if ev.a == DIAL_BIND_FAILED { dial_cancel_hold(mut st, host) }
         if ev.a == DIAL_BIND_FAILED && st.dial.g.serial != 0 { app_hide(mut st, host) }
         st.dirty = true
         return ()
@@ -34,14 +35,28 @@ priv fn dial_global(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     let edge_ns = if ev.t_ns > 0 { ev.t_ns } else { now_ns }
     if ev.a == DIAL_PRESS && ev.mods != 0 {
         if st.dial.g.serial == ev.mods { return () }
-        if st.dial.practice || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || st.mode is ViewMode.Onboarding
+        let left = st.dial.bound == DIAL_BUTTON_LEFT_HOLD
+        if left && (!(st.dial.g.phase is DialPhase.Closed) || st.dial.hold is .Some) { return () }
+        if (left && st.visible) || st.dial.practice || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || st.mode is ViewMode.Onboarding
             || snip_editor_open(st) || template_form_open(st) || st.overlay.ql_editor.editing || alias_editor_open(st)
             || win_layout_editor_open(st) || emoji_combo_editor_open(st) || st.input.active_arg is .Some {
             let _ = Panel.dial_panel(host, false)
             return ()
         }
+        if left {
+            // Measure the delay on the same clock as the frame deadline on every platform.
+            st.dial.hold = .Some(DialHold { serial: ev.mods, down_ns: now_ns, origin_x: x, origin_y: y, x, y })
+            return ()
+        }
         let g = DialGesture { phase: .Pending, serial: ev.mods, down_ns: edge_ns, origin_x: x, origin_y: y }
         dial_open(mut st, mut vs, host, g, now_ns)
+        return ()
+    }
+    if st.dial.hold is .Some(candidate) {
+        if candidate.serial != ev.mods { return () }
+        let h = candidate
+        if ev.a == DIAL_MOVE && h.sample(x, y, now_ns) { st.dial.hold = .Some(h) }
+        else { dial_cancel_hold(mut st, host) }
         return ()
     }
     if ev.mods == 0 || st.dial.g.serial != ev.mods { return () }
@@ -94,6 +109,9 @@ priv fn dial_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     if kind is HostEventKind.Menu && ev.a >= DIAL_PRESS && ev.a <= DIAL_BIND_FAILED {
         dial_global(mut st, mut vs, host, ev, now_ns)
         return true
+    }
+    if st.dial.hold is .Some && (kind is HostEventKind.Blur | HostEventKind.Hotkey | HostEventKind.Key | HostEventKind.Scroll) {
+        dial_cancel_hold(mut st, host)
     }
     if st.dial.g.phase is DialPhase.Closed { return false }
     if kind is HostEventKind.Blur | HostEventKind.Hotkey {

@@ -3,8 +3,13 @@ namespace switchblade
 
 priv const DIAL_SLOT_COUNT: u64 = 8
 priv const DIAL_ACTION_COUNT: u64 = 3
+priv const DIAL_BUTTON_LEFT_HOLD: u64 = 4
+priv const DIAL_HOLD_DEFAULT_MS: u64 = 300
+priv const DIAL_HOLD_MIN_MS: u64 = 150
+priv const DIAL_HOLD_MAX_MS: u64 = 1500
 priv const DIAL_CONFIG_FILE: str = "mouse-launcher.tsv"
-priv const DIAL_CONFIG_HEADER: str = "# switchblade-mouse-launcher v1"
+priv const DIAL_CONFIG_HEADER_V1: str = "# switchblade-mouse-launcher v1"
+priv const DIAL_CONFIG_HEADER: str = "# switchblade-mouse-launcher v2"
 
 pub struct DialSlotConfig {
     pub builtin: u64 = 0
@@ -14,7 +19,8 @@ pub struct DialSlotConfig {
 }
 
 pub struct DialConfig {
-    pub button: u64 = 0
+    pub button: u64 = DIAL_BUTTON_LEFT_HOLD
+    pub hold_ms: u64 = DIAL_HOLD_DEFAULT_MS
     pub skin: DialSkinKind = .Glow
     /// Populated on the first edit or when a saved layout is loaded.
     pub slots: Vec<DialSlotConfig> = []
@@ -51,12 +57,13 @@ priv fn dial_move_slot(mut cfg: DialConfig, slot: u64, forward: bool) -> u64 {
 }
 
 priv fn dial_button_title(button: u64) -> str {
-    match button { 1 => "Middle", 2 => "Back", 3 => "Forward", _ => "Off" }
+    if button == DIAL_BUTTON_LEFT_HOLD { "Left Hold" }
+    else { match button { 1 => "Middle", 2 => "Back", 3 => "Forward", _ => "Off" } }
 }
 
 priv fn dial_encode(cfg: DialConfig) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("$DIAL_CONFIG_HEADER\nbutton\t${cfg.button}\n")
+    out.push_str("$DIAL_CONFIG_HEADER\nbutton\t${cfg.button}\nhold_ms\t${cfg.hold_ms}\n")
     out.push_str(if cfg.skin is DialSkinKind.Outline { "skin\toutline\n" } else { "skin\tglow\n" })
     for i: u64 in 0..DIAL_SLOT_COUNT {
         let slot = cfg.slot(i)
@@ -71,46 +78,61 @@ priv fn dial_encode(cfg: DialConfig) -> str {
     bytes_into_str(out)
 }
 
+priv fn dial_invalid_config() -> DialConfig {
+    // An unreadable binding must not start capturing input with the defaults.
+    DialConfig { button: 0, read_failed: true }
+}
+
 priv fn dial_decode(raw: str) -> DialConfig {
     if raw.len() == 0 { return DialConfig { source: .Some(raw.clone()) } }
-    let cfg = DialConfig { source: .Some(raw.clone()) }
-    let header = false
-    let seen: [bool; 8] = [false, false, false, false, false, false, false, false]
-    for raw_line in std.text.split(raw, "\n") {
-        let line = strip_cr(raw_line)
-        if !header {
-            if std.text.trim(line) != DIAL_CONFIG_HEADER { return DialConfig { read_failed: true } }
-            header = true
-            continue
-        }
+    let lines = std.text.split(raw, "\n")
+    let header = std.text.trim(lines[0])
+    let legacy = header == DIAL_CONFIG_HEADER_V1
+    if !legacy && header != DIAL_CONFIG_HEADER { return dial_invalid_config() }
+    let cfg = DialConfig { button: if legacy { 0 } else { DIAL_BUTTON_LEFT_HOLD }, source: .Some(raw.clone()) }
+    let seen_button = false
+    let seen_hold = false
+    let seen_skin = false
+    let seen_slots: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for i: u64 in 1..lines.len() {
+        let line = strip_cr(lines[i])
         if std.text.trim(line).len() == 0 || line.starts_with("#") { continue }
         let cols = std.text.split(line, "\t")
-        if cols.len() >= 2 && cols[0] == "button" {
-            let button = std.num.parse_u64(cols[1]) ?? 4
-            if button > 3 { return DialConfig { read_failed: true } }
+        if cols.len() == 2 && cols[0] == "button" {
+            let button = std.num.parse_u64(cols[1]) ?? return dial_invalid_config()
+            if seen_button || button > DIAL_BUTTON_LEFT_HOLD || (legacy && button == DIAL_BUTTON_LEFT_HOLD) { return dial_invalid_config() }
+            seen_button = true
             cfg.button = button
-        } else if cols.len() >= 2 && cols[0] == "skin" {
+        } else if cols.len() == 2 && cols[0] == "hold_ms" {
+            let delay = std.num.parse_u64(cols[1]) ?? return dial_invalid_config()
+            if legacy || seen_hold || delay < DIAL_HOLD_MIN_MS || delay > DIAL_HOLD_MAX_MS { return dial_invalid_config() }
+            seen_hold = true
+            cfg.hold_ms = delay
+        } else if cols.len() == 2 && cols[0] == "skin" {
+            if seen_skin { return dial_invalid_config() }
+            seen_skin = true
             if cols[1] == "outline" { cfg.skin = DialSkinKind.Outline }
-            else if cols[1] != "glow" { return DialConfig { read_failed: true } }
+            else if cols[1] != "glow" { return dial_invalid_config() }
         } else if cols.len() == 7 && cols[0] == "slot" {
             let ix = std.num.parse_u64(cols[1]) ?? DIAL_SLOT_COUNT
             let builtin = std.num.parse_u64(cols[2]) ?? DIAL_SLOT_COUNT
-            if ix >= DIAL_SLOT_COUNT || builtin >= DIAL_SLOT_COUNT || seen[ix] { return DialConfig { read_failed: true } }
-            seen[ix] = true
+            if ix >= DIAL_SLOT_COUNT || builtin >= DIAL_SLOT_COUNT || seen_slots[ix] { return dial_invalid_config() }
+            seen_slots[ix] = true
             dial_fill_slots(mut cfg)
             cfg.slots[ix] = DialSlotConfig {
                 builtin, key: tsv_unescape(cols[3]),
                 actions: [tsv_unescape(cols[4]), tsv_unescape(cols[5]), tsv_unescape(cols[6])],
             }
-        } else { return DialConfig { read_failed: true } }
+        } else { return dial_invalid_config() }
     }
+    if !legacy && !(seen_button && seen_hold && seen_skin) { return dial_invalid_config() }
     cfg
 }
 
 priv fn dial_load(home: str) -> DialConfig needs { std.sys.Fs } {
     match host_read_config(home, DIAL_CONFIG_FILE) {
         ConfigRead.Missing => DialConfig {},
-        ConfigRead.Failed => DialConfig { read_failed: true },
+        ConfigRead.Failed => dial_invalid_config(),
         ConfigRead.Text { text } => dial_decode(text),
     }
 }

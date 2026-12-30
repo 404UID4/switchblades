@@ -1,5 +1,5 @@
-// Plasma's ButtonRebinds turns the opt-in mouse button into a portal shortcut. KWin retains
-// physical pointer focus during the hold, so a transient declarative script supplies samples.
+// A passive KWin effect reports primary-button edges. Dedicated buttons use Plasma
+// ButtonRebinds and the shortcut portal. A temporary QML script supplies position for both.
 #define _GNU_SOURCE
 #include "shell_linux_internal.h"
 #include "shell_linux_hotkeys_portal.h"
@@ -14,6 +14,9 @@
 #define DIAL_KWIN "org.kde.KWin"
 #define DIAL_KWIN_SCRIPTING "org.kde.kwin.Scripting"
 #define DIAL_KWIN_PATH "/Scripting"
+#define DIAL_LEFT_EFFECT "switchbladelefthold"
+#define DIAL_LEFT_PATH "/org/anomalyco/Switchblade/LeftHold"
+#define DIAL_LEFT_IFACE "org.anomalyco.Switchblade.LeftHold"
 #define DIAL_PATH "/org/anomalyco/Switchblade/Dial"
 #define DIAL_IFACE "org.anomalyco.Switchblade.Dial"
 #define DIAL_UNASSIGNED "SwitchbladeUnassignedButton"
@@ -30,6 +33,8 @@ typedef struct SbDialKde {
     const char *(*sender)(SbDBusMsg *);
     SbDBusMsg *(*new_signal)(const char *, const char *, const char *);
     SbDBusMsg *(*new_reply)(SbDBusMsg *);
+    SbDBusBool (*set_destination)(SbDBusMsg *, const char *);
+    SbDBusBool (*no_reply)(SbDBusMsg *);
     SbDBusBool (*is_method)(SbDBusMsg *, const char *, const char *);
     int fd;
     int lease_fd;
@@ -38,6 +43,8 @@ typedef struct SbDialKde {
     bool helper_ready;
     bool shortcut_bound;
     bool mapped;
+    bool watching_left;
+    bool loaded_effect;
     bool calibrated;
     bool pressed;
     bool finishing;
@@ -186,12 +193,46 @@ static SbDBusMsg *call(SbDialKde *k, const char *bus, const char *path, const ch
     return r;
 }
 
+static bool bool_reply(SbDialKde *k, SbDBusMsg *reply) {
+    if (!reply) return false;
+    SbDBusMessageIter iter;
+    SbDBusBool value = 0;
+    if (k->bus.iter_init(reply, &iter) && k->bus.iter_get_arg_type(&iter) == 'b') {
+        k->bus.iter_get_basic(&iter, &value);
+    }
+    k->bus.msg_unref(reply);
+    return value != 0;
+}
+
+// Only load the installed, version-matched effect. Left Hold never writes KConfig.
+static bool watch_left(SbDialKde *k) {
+    if (!bool_reply(k, call(k, k->owner, "/Effects", "org.kde.kwin.Effects", "isEffectLoaded", DIAL_LEFT_EFFECT, NULL))) {
+        k->loaded_effect = bool_reply(k, call(k, k->owner, "/Effects", "org.kde.kwin.Effects", "loadEffect", DIAL_LEFT_EFFECT, NULL));
+        if (!k->loaded_effect) return false;
+    }
+    k->watching_left = bool_reply(k, call(k, k->owner, DIAL_LEFT_PATH, DIAL_LEFT_IFACE, "Watch", NULL, NULL));
+    return k->watching_left;
+}
+
+static void stop_watching_left(SbDialKde *k) {
+    if (k->watching_left) {
+        SbDBusMsg *r = call(k, k->owner, DIAL_LEFT_PATH, DIAL_LEFT_IFACE, "Unwatch", NULL, NULL);
+        if (r) k->bus.msg_unref(r);
+    }
+    if (k->loaded_effect) {
+        SbDBusMsg *r = call(k, k->owner, "/Effects", "org.kde.kwin.Effects", "unloadEffect", DIAL_LEFT_EFFECT, NULL);
+        if (r) k->bus.msg_unref(r);
+    }
+}
+
 static bool signal_helper(SbDialKde *k, const char *name, const char *value) {
     SbDBusMsg *msg = k->new_signal(DIAL_PATH, DIAL_IFACE, name);
     if (!msg) return false;
     SbDBusMessageIter iter;
     k->bus.iter_init_append(msg, &iter);
-    bool ok = (!value || k->bus.iter_append_basic(&iter, SB_DBUS_TYPE_STRING, &value)) &&
+    // Keep gesture edges private to the compositor that loaded our cursor script.
+    bool ok = k->set_destination(msg, k->owner) &&
+              (!value || k->bus.iter_append_basic(&iter, SB_DBUS_TYPE_STRING, &value)) &&
               k->bus.conn_send(k->conn, msg, NULL);
     k->bus.msg_unref(msg);
     // The main loop polls the bus connection for replies and flushes its output queue.
@@ -219,6 +260,8 @@ static bool open_bus(SbDialKde *k) {
     bool has = SB_DIAL_LOAD(unique_name, "dbus_bus_get_unique_name") &&
         SB_DIAL_LOAD(sender, "dbus_message_get_sender") && SB_DIAL_LOAD(new_signal, "dbus_message_new_signal") &&
         SB_DIAL_LOAD(new_reply, "dbus_message_new_method_return") &&
+        SB_DIAL_LOAD(set_destination, "dbus_message_set_destination") &&
+        SB_DIAL_LOAD(no_reply, "dbus_message_get_no_reply") &&
         SB_DIAL_LOAD(is_method, "dbus_message_is_method_call");
 #undef SB_DIAL_LOAD
     dlclose(dl); // The shared portal loader keeps the library mapped.
@@ -303,7 +346,9 @@ bool sb_sh_kde_dial_deadline(const LinuxShell *s) {
 
 bool sb_sh_kde_dial_open(LinuxShell *s, uint64_t button) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (!runtime || runtime[0] != '/' || !s->daemon_mode || !s->wl_layer_shell || !button_key(button)) return false;
+    if (!runtime || runtime[0] != '/' || !s->daemon_mode || !s->wl_layer_shell) return false;
+    bool left = button == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD;
+    if (!left && !button_key(button)) return false;
     const char *mode = getenv("SWITCHBLADE_WAYLAND_LAYER_SHELL");
     if (!sb_sh_wayland_use_layer_shell(true, s->daemon_mode, mode)) return false;
     SbDialKde *k = calloc(1, sizeof(*k));
@@ -313,14 +358,19 @@ bool sb_sh_kde_dial_open(LinuxShell *s, uint64_t button) {
     s->dial.kde = k;
     const char *reason = "could not open the current KWin D-Bus session";
     if (!open_bus(k)) goto failed;
-    reason = "could not acquire the session mouse-binding lease";
-    k->lease_fd = open_lease();
-    if (k->lease_fd < 0 || !drop_mapping(k)) goto failed;
-    char current[128];
-    reason = "the selected button already has a Plasma mapping, or kreadconfig6 is unavailable";
-    if (!read_mapping(button, current, sizeof(current)) || strcmp(current, DIAL_UNASSIGNED) != 0) goto failed;
-    reason = "could not start the mouse-button restoration guard";
-    if (!start_guard(k)) goto failed;
+    if (left) {
+        reason = "Left Hold requires the matching Switchblade KWin effect; see docs/DIAL-KDE.md";
+        if (!watch_left(k)) goto failed;
+    } else {
+        reason = "could not acquire the session mouse-binding lease";
+        k->lease_fd = open_lease();
+        if (k->lease_fd < 0 || !drop_mapping(k)) goto failed;
+        char current[128];
+        reason = "the selected button already has a Plasma mapping, or kreadconfig6 is unavailable";
+        if (!read_mapping(button, current, sizeof(current)) || strcmp(current, DIAL_UNASSIGNED) != 0) goto failed;
+        reason = "could not start the mouse-button restoration guard";
+        if (!start_guard(k)) goto failed;
+    }
     reason = "could not load the bundled KWin cursor helper";
     if (!load_helper(k, runtime)) goto failed;
     k->begin_deadline = sb_sh_mono_ns() + 2500000000uLL;
@@ -341,8 +391,8 @@ void sb_sh_kde_dial_cancel(LinuxShell *s) {
     }
     k->pressed = k->finishing = k->presented_press = false;
     if (k->window_deadline <= sb_sh_mono_ns()) k->window_token = 0;
-    if (k->mapped) k->deadline = 0;
-    (void)signal_helper(k, "Cancel", NULL);
+    if (k->mapped || k->watching_left) k->deadline = 0;
+    if (k->loaded) (void)signal_helper(k, "Cancel", NULL);
 }
 
 void sb_sh_kde_dial_panel_closed(LinuxShell *s) {
@@ -359,6 +409,7 @@ void sb_sh_kde_dial_close(LinuxShell *s) {
     if (!k) return;
     sb_sh_kde_dial_cancel(s);
     s->dial.kde = NULL;
+    stop_watching_left(k);
     if (k->lease_fd >= 0) {
         if (!drop_mapping(k)) diagnose("could not restore the button mapping; see docs/DIAL-KDE.md");
         close(k->lease_fd);
@@ -380,14 +431,15 @@ void sb_sh_kde_dial_close(LinuxShell *s) {
 
 static void fail_calibration(LinuxShell *s, const char *reason) {
     diagnose(reason);
+    bool left = sb_sh_kde_dial_button(s) == SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD;
     sb_sh_kde_dial_close(s);
-    if (s->hk) (void)sb_hk_portal_unregister(s->hk, SB_HK_DIAL_ID);
+    if (!left && s->hk) (void)sb_hk_portal_unregister(s->hk, SB_HK_DIAL_ID);
     sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_CALIBRATION_FAILED, (SbDialPoint){0}, sb_sh_mono_ns());
 }
 
 uint64_t sb_sh_kde_dial_rebind(LinuxShell *s, uint64_t button) {
     SbDialKde *k = s->dial.kde;
-    if (!k || !button_key(button)) return 0u;
+    if (!k || k->watching_left || !button_key(button)) return 0u;
     sb_sh_kde_dial_cancel(s);
     if (!drop_mapping(k)) {
         fail_calibration(s, "could not remove the old mouse-button mapping");
@@ -405,9 +457,9 @@ uint64_t sb_sh_kde_dial_rebind(LinuxShell *s, uint64_t button) {
     return 2u;
 }
 
-void sb_sh_kde_dial_edge(LinuxShell *s, bool pressed, uint64_t time_ns) {
+static void button_edge(LinuxShell *s, bool pressed, uint64_t time_ns) {
     SbDialKde *k = s->dial.kde;
-    if (!k || !k->mapped || s->hk_recording) return;
+    if (pressed && s->hk_recording) return;
     if (pressed) {
         if (k->pressed || k->finishing) return;
         if (++k->request == 0) ++k->request;
@@ -426,8 +478,12 @@ void sb_sh_kde_dial_edge(LinuxShell *s, bool pressed, uint64_t time_ns) {
     }
 }
 
+void sb_sh_kde_dial_edge(LinuxShell *s, bool pressed, uint64_t time_ns) {
+    if (s->dial.kde && s->dial.kde->mapped) button_edge(s, pressed, time_ns);
+}
+
 void sb_sh_kde_dial_bound(LinuxShell *s, bool bound) {
-    if (!s->dial.kde) return;
+    if (!s->dial.kde || s->dial.kde->watching_left) return;
     if (!bound) {
         fail_calibration(s, "Plasma denied the dial shortcut or its assignment changed");
         return;
@@ -449,7 +505,28 @@ static uint32_t find_output(const LinuxShell *s, const char *connector) {
 
 static void report_sample(LinuxShell *s, const char *payload) {
     SbDialKde *k = s->dial.kde;
-    if (strcmp(payload, "ready") == 0) { k->helper_ready = true; return; }
+    if (strcmp(payload, "ready") == 0) {
+        k->helper_ready = true;
+        if (k->watching_left && !k->calibrated) {
+            k->calibrated = true;
+            k->deadline = 0;
+            sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_CALIBRATED, (SbDialPoint){0}, sb_sh_mono_ns());
+        }
+        return;
+    }
+    if (k->watching_left && k->helper_ready) {
+        if (strcmp(payload, "left-down") == 0) {
+            if (!s->visible && !s->dial.panel) button_edge(s, true, sb_sh_mono_ns());
+            return;
+        }
+        if (strcmp(payload, "left-up") == 0) {
+            // Don't let a slow final cursor sample turn an ordinary click into a hold.
+            if (!s->dial.panel) sb_sh_kde_dial_cancel(s);
+            else button_edge(s, false, sb_sh_mono_ns());
+            return;
+        }
+        if (strcmp(payload, "left-cancel") == 0) { sb_sh_kde_dial_cancel(s); return; }
+    }
     char phase[12];
     unsigned token;
     int cursor_x, cursor_y;
@@ -533,7 +610,7 @@ static bool drain_bus(LinuxShell *s, int wait_ms) {
                 k->bus.iter_get_basic(&iter, &payload);
             }
             if (payload && strlen(payload) < 512u) report_sample(s, payload);
-            SbDBusMsg *r = k->new_reply(m);
+            SbDBusMsg *r = k->no_reply(m) ? NULL : k->new_reply(m);
             if (r) { (void)k->bus.conn_send(k->conn, r, NULL); k->bus.msg_unref(r); }
         }
         k->bus.msg_unref(m);
@@ -550,6 +627,11 @@ void sb_sh_kde_dial_poll(LinuxShell *s) {
     }
     if (k->calibrated && k->presented_press && !s->dial.anchored) sb_sh_kde_dial_cancel(s);
     uint64_t now = sb_sh_mono_ns();
+    if (k->watching_left) {
+        if (!k->helper_ready && now >= k->begin_deadline) fail_calibration(s, "KWin cursor helper did not answer");
+        else if (k->deadline && now >= k->deadline) sb_sh_kde_dial_cancel(s);
+        return;
+    }
     if (!k->mapped && k->helper_ready && k->shortcut_bound) {
         if (!put_mapping(k)) {
             fail_calibration(s, "could not assign the mouse button with kwriteconfig6");

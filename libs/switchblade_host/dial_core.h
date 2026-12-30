@@ -12,6 +12,8 @@
 #define SWITCHBLADE_DIAL_BUTTON_MIDDLE 1u
 #define SWITCHBLADE_DIAL_BUTTON_BACK 2u
 #define SWITCHBLADE_DIAL_BUTTON_FORWARD 3u
+// Left Hold observes the primary button. Never map or grab button 1 for this mode.
+#define SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD 4u
 
 typedef struct {
     double x, y, w, h;

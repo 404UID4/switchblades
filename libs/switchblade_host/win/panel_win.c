@@ -601,7 +601,9 @@ uint64_t switchblade_mac_dial_panel(uint64_t host, uint64_t enabled) {
     UINT dpi = GetDpiForWindow(hwnd);
     float current_dpi = dpi >= 48u ? (float)dpi / 96.0f : 1.0f;
     float ui_scale = blood_ui_ui_scale(host);
-    if (switchblade_win_dial_press_frame(host, &frame, &dpi_scale, &foreground)) {
+    SbWinDialPressStatus press = switchblade_win_dial_press_frame(host, &frame, &dpi_scale, &foreground);
+    if (press == SB_WIN_DIAL_PRESS_CANCELLED) return 0u;
+    if (press == SB_WIN_DIAL_PRESS_READY) {
         if (GetForegroundWindow() != foreground || fabs(frame.scale - (double)dpi_scale * ui_scale) > 0.001) {
             switchblade_win_dial_cancel(host);
             return 0u;

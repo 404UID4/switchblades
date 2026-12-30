@@ -12,26 +12,52 @@ priv fn dial_settings_fixture(platform: Platform) -> LauncherState {
 }
 
 test "Mouse Dial settings round-trip reordered groups and escaped catalog keys" {
-    let cfg = DialConfig { button: 3, skin: DialSkinKind.Outline }
+    let cfg = DialConfig { button: 3, hold_ms: 425, skin: DialSkinKind.Outline }
     let file = "file:C:\\Sample\\QA\tNotes.txt"
     dial_assign(mut cfg, 0, 0, file)
     dial_assign(mut cfg, 0, 2, "cmd:clipboard")
     assert dial_move_slot(mut cfg, 0, false) == 7
     let raw = dial_encode(cfg)
     let saved = dial_decode(raw)
-    assert !saved.read_failed && saved.button == 3 && saved.skin is DialSkinKind.Outline
+    assert !saved.read_failed && saved.button == 3 && saved.hold_ms == 425 && saved.skin is DialSkinKind.Outline
     assert saved.slot(7).builtin == 0 && saved.slot(7).key == file
     assert saved.slot(7).actions[0] == "" && saved.slot(7).actions[1] == "cmd:clipboard"
     assert saved.slot(0).builtin == 7 && dial_encode(saved) == raw
-    assert dial_decode("# switchblade-mouse-launcher v2\nbutton\t3\n").read_failed
-    assert dial_decode("# switchblade-mouse-launcher v1\nbutton\t5\n").read_failed
-    assert dial_decode("# switchblade-mouse-launcher v1\nslot\t0\t8\t\t\t\t\n").read_failed
+}
+
+test "Mouse Dial migrates v1 button choices and keeps Off explicit" {
+    for button: u64 in 0..DIAL_BUTTON_LEFT_HOLD {
+        let raw = "$DIAL_CONFIG_HEADER_V1\nbutton\t$button\nskin\toutline\nslot\t2\t2\tcmd:clipboard\t\t\t\n"
+        let legacy = dial_decode(raw)
+        assert !legacy.read_failed && legacy.button == button && legacy.hold_ms == DIAL_HOLD_DEFAULT_MS
+        assert legacy.source is .Some(source) && source == raw
+        let migrated = dial_decode(dial_encode(legacy))
+        assert !migrated.read_failed && migrated.button == button && migrated.skin is DialSkinKind.Outline
+        assert migrated.slot(2).key == "cmd:clipboard" && migrated.hold_ms == DIAL_HOLD_DEFAULT_MS
+    }
+    assert dial_decode("$DIAL_CONFIG_HEADER_V1\nskin\tglow\n").button == 0
+    assert dial_decode("").button == DIAL_BUTTON_LEFT_HOLD
+}
+
+test "Mouse Dial rejects invalid versions, controls, and hold delays" {
+    assert dial_decode("# switchblade-mouse-launcher v3\nbutton\t3\n").read_failed
+    assert dial_decode("$DIAL_CONFIG_HEADER_V1\nbutton\t4\n").read_failed
+    assert dial_decode("$DIAL_CONFIG_HEADER_V1\nslot\t0\t8\t\t\t\t\n").read_failed
+    assert dial_decode("$DIAL_CONFIG_HEADER\nbutton\t4\nskin\tglow\n").read_failed
+    for hold in ["149", "1501", "-300", "fast"] {
+        let cfg = dial_decode("$DIAL_CONFIG_HEADER\nbutton\t4\nhold_ms\t$hold\nskin\tglow\n")
+        assert cfg.read_failed && cfg.button == 0
+    }
+    for hold_ms in [DIAL_HOLD_MIN_MS, DIAL_HOLD_MAX_MS] {
+        let cfg = dial_decode(dial_encode(DialConfig { hold_ms }))
+        assert !cfg.read_failed && cfg.button == DIAL_BUTTON_LEFT_HOLD && cfg.hold_ms == hold_ms
+    }
 }
 
 test "Mouse Dial defaults resolve across platforms and timer choices can run through Root" {
     for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
         let st = dial_settings_fixture(platform)
-        assert st.dial_config.button == 0 && st.dial_config.skin is DialSkinKind.Glow
+        assert st.dial_config.button == DIAL_BUTTON_LEFT_HOLD && st.dial_config.hold_ms == 300 && st.dial_config.skin is DialSkinKind.Glow
         for slot: u64 in 0..DIAL_SLOT_COUNT {
             assert dial_slot_title(st, slot).len() > 0 && dial_slot_symbol(st, slot).len() > 0
             if slot < 7 { assert dial_slot_row(st, slot, 1000) is .Some }
@@ -95,22 +121,52 @@ test "Mouse Dial Settings can assign a file with files excluded from Root, move 
         app_settings_activate(mut st, mut vs, host, 100)
         assert st.panel.settings.page is SettingsPage.MouseLauncher { .. }
         app_dial_editor_activate(mut st, DialSettingsState {}, 1, 101)
-        app_dial_editor_activate(mut st, DialSettingsState {}, 5, 102)
-        app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_FIELDS, 103)
+        app_dial_editor_activate(mut st, DialSettingsState {}, DIAL_CONTROL_SKIN + 1, 102)
+        app_dial_editor_activate(mut st, DialSettingsState {}, DIAL_CONTROL_DELAY + 1, 103)
+        app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_FIELDS, 104)
         app_dial_picker_insert(mut st, "Meeting Notes")
         if st.panel.settings.page is SettingsPage.MouseLauncher { editor } && editor.picker is .Some(pick) {
             let i = for ii: u64 in 0..pick.items.len() {
                 if pick.items[ii].key == "file:/sample/Meeting Notes.txt" { break ii }
             } else { pick.items.len() }
             assert i < pick.items.len()
-            app_dial_picker_select(mut st, editor.clone(), pick.clone(), i, 104)
+            app_dial_picker_select(mut st, editor.clone(), pick.clone(), i, 105)
         } else { assert false }
         assert dial_slot_title(st, 3) == "Meeting Notes.txt" && st.query == "mouse launcher"
-        app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_MOVE + 1, 105)
+        app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_MOVE + 1, 106)
         assert dial_slot_title(st, 4) == "Meeting Notes.txt" && dial_slot_title(st, 3) == "Files"
-        app_dial_editor_activate(mut st, DialSettingsState { slot: 4 }, DIAL_CONTROL_RESET, 106)
+        app_dial_editor_activate(mut st, DialSettingsState { slot: 4 }, DIAL_CONTROL_RESET, 107)
         assert dial_slot_title(st, 4) == "Files" && dial_slot_title(st, 3) == "Scratchpad"
-        assert st.dial_config.button == 1 && st.dial_config.skin is DialSkinKind.Outline
+        assert st.dial_config.button == 1 && st.dial_config.hold_ms == 325 && st.dial_config.skin is DialSkinKind.Outline
+    }
+}
+
+test "Mouse Dial Settings adjust the left hold delay by keyboard or pointer within its limits" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_settings_fixture(Platform.Linux)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.mode = ViewMode.Settings
+        app_open_dial_settings(mut st)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, MOD_SHIFT, 100)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 101)
+        assert st.dial_config.hold_ms == 325
+
+        let r = dial_editor_control_rect(DIAL_CONTROL_DELAY)
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        app_handle_mouse_down(mut st, mut vs, host, x, y, 0, 102)
+        assert st.dial_config.hold_ms == 300
+        st.dial_config.hold_ms = DIAL_HOLD_MIN_MS + 1
+        app_handle_mouse_down(mut st, mut vs, host, x, y, 0, 103)
+        app_handle_mouse_down(mut st, mut vs, host, x, y, 0, 104)
+        assert st.dial_config.hold_ms == DIAL_HOLD_MIN_MS
+
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 105)
+        st.dial_config.hold_ms = DIAL_HOLD_MAX_MS - 1
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 106)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 107)
+        assert st.dial_config.hold_ms == DIAL_HOLD_MAX_MS && st.dial_config.button == DIAL_BUTTON_LEFT_HOLD
     }
 }
 
@@ -123,6 +179,7 @@ test "Try Dial opens practice by keyboard or click and preserves the layout and 
             st.mode = ViewMode.Settings
             st.query = "mouse dial"
             st.panel.settings.page = SettingsPage.MouseLauncher { editor: DialSettingsState { slot: 3, control: DIAL_CONTROL_RESET } }
+            st.dial_config.button = 0
             st.dial_config.skin = DialSkinKind.Outline
             dial_assign(mut st.dial_config, 3, 0, "file:/sample/Meeting Notes.txt")
             let saved = dial_encode(st.dial_config)
