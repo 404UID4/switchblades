@@ -39,7 +39,7 @@ All paths below are under `~/.config/switchblade`.
 | `widgets.tsv` | `SWITCHBLADE_WIDGETS_V1` then `PRICE\t<symbol>` and `SLOT\t<slug>\t0\|1` | Root widget strip order, enabled flags and chosen ticker | At boot |
 | `glass.tsv` | Glass preset parameters | Chosen Liquid Glass preset | At boot |
 | `glass-custom-1.tsv` … `glass-custom-6.tsv` | Glass preset parameters | The six saved custom slots | At boot |
-| `mouse-launcher.tsv` | Versioned TSV | [Mouse Dial](MOUSE-DIAL.md) button, skin, slot order and exact target keys. Keep local when button mappings or file paths differ. | At startup |
+| `mouse-launcher.tsv` | Versioned TSV | [Mouse Dial](MOUSE-DIAL.md) trigger, hold delay, skin, slot order and exact target keys. Keep local when button mappings or file paths differ. | At startup |
 | `theme.toml` | Flat TOML (also accepts `[colors]` and `[theme]` tables) | Optional runtime color overrides (and `follow_omarchy` on Linux) | On summon |
 | `window-layouts.tsv` | `SWITCHBLADE_WIN_LAYOUTS_V1` header then `L` and `S` rows (app identifiers and relative frames, no titles or PIDs) | Saved named Switch Window layouts (macOS) | Lazily on first use |
 | `scripts/` | Flat folder of executable files | Script Commands | At boot, or `switchblade ctl run cmd:reload_scripts` |
