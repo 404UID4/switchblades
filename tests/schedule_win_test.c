@@ -1,5 +1,5 @@
 // clang -std=c23 -Wall -Wextra -Werror tests/schedule_win_test.c -lole32 -loleaut32 -luuid -lshell32 -o .build/schedule_win_test.exe
-// Exercise the COM activation and Create Event recurrence boundaries without opening Outlook.
+// Exercise COM activation, Outlook fetch filtering, and Create Event recurrence without Outlook.
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -16,7 +16,16 @@
 
 static int lookups;
 static int launches;
+static IUnknown *mock_active_app;
 static IDispatch *mock_app_ptr;
+
+static HRESULT mock_get_active_object(IUnknown **out) {
+    ++lookups;
+    if (!mock_active_app) return MK_E_UNAVAILABLE;
+    (void)mock_active_app->lpVtbl->AddRef(mock_active_app);
+    *out = mock_active_app;
+    return S_OK;
+}
 
 static HRESULT mock_create_instance(REFCLSID id, LPUNKNOWN outer, DWORD context, REFIID iid,
                                     LPVOID *out) {
@@ -29,11 +38,13 @@ static HRESULT mock_create_instance(REFCLSID id, LPUNKNOWN outer, DWORD context,
 }
 
 #define CLSIDFromProgID(name, out) (*(out) = CLSID_NULL, S_OK)
-#define GetActiveObject(id, reserved, out) (++lookups, MK_E_UNAVAILABLE)
+#define GetActiveObject(id, reserved, out) mock_get_active_object(out)
 #define CoCreateInstance(id, outer, context, iid, out) \
     mock_create_instance((id), (outer), (context), (iid), (out))
 #include "../libs/switchblade_host/win/schedule_win.c"
 
+static_assert(OL_MEETING_CANCELED == 5, "olMeetingCanceled");
+static_assert(OL_MEETING_RECEIVED_AND_CANCELED == 7, "olMeetingReceivedAndCanceled");
 static_assert(OL_RECUR_DAILY == 0, "olRecursDaily");
 static_assert(OL_RECUR_WEEKLY == 1, "olRecursWeekly");
 static_assert(OL_RECUR_MONTHLY == 2, "olRecursMonthly");
@@ -49,6 +60,9 @@ enum {
     MOCK_APP = 1,
     MOCK_SESSION,
     MOCK_FOLDER,
+    MOCK_ITEMS,
+    MOCK_RANGE,
+    MOCK_APPT,
     MOCK_ITEM,
     MOCK_RECUR,
 };
@@ -56,8 +70,19 @@ enum {
 enum {
     DID_SESSION = 100,
     DID_GET_DEFAULT_FOLDER,
+    DID_NAME,
+    DID_ITEMS,
+    DID_SORT,
+    DID_INCLUDE_RECURRENCES,
+    DID_RESTRICT,
+    DID_GET_FIRST,
+    DID_GET_NEXT,
+    DID_CLASS,
+    DID_MEETING_STATUS,
     DID_CREATE_ITEM,
     DID_SUBJECT,
+    DID_LOCATION,
+    DID_BODY,
     DID_START,
     DID_END,
     DID_ALL_DAY,
@@ -73,9 +98,18 @@ enum {
 };
 
 typedef struct {
+    const wchar_t *subject;
+    long meeting_status;
+    double start_date;
+    double end_date;
+    bool all_day;
+} MockApptSpec;
+
+typedef struct {
     IDispatch disp;
     int kind;
     ULONG refs;
+    const MockApptSpec *appt;
 } MockDisp;
 
 typedef struct {
@@ -97,12 +131,32 @@ typedef struct {
     int saves;
 } MockRec;
 
-static MockDisp g_app, g_session, g_folder, g_item, g_recur;
+#define MOCK_MAX_APPTS 16
+
+static MockDisp g_app, g_session, g_folder, g_items, g_range, g_item, g_recur;
+static MockDisp g_appts[MOCK_MAX_APPTS];
+static size_t g_appt_count;
+static MockDisp *g_filtered[MOCK_MAX_APPTS];
+static size_t g_filtered_count;
+static size_t g_range_cursor;
+static double g_window_from;
+static double g_window_to;
+static int g_op_seq;
+static int g_sort_seq;
+static int g_recur_seq;
+static int g_restrict_seq;
+static wchar_t g_filter[320];
 static MockRec g_rec;
 
 static HRESULT STDMETHODCALLTYPE mock_qi(IDispatch *self, REFIID riid, void **out) {
-    (void)self; (void)riid;
-    if (out) *out = NULL;
+    if (!out) return E_POINTER;
+    if (memcmp(riid, &IID_IDispatch, sizeof(IID)) == 0 ||
+        memcmp(riid, &IID_IUnknown, sizeof(IID)) == 0) {
+        *out = self;
+        (void)self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
     return E_NOINTERFACE;
 }
 
@@ -140,8 +194,19 @@ static HRESULT STDMETHODCALLTYPE mock_get_ids(IDispatch *self, REFIID riid, LPOL
     } table[] = {
         { L"Session", DID_SESSION },
         { L"GetDefaultFolder", DID_GET_DEFAULT_FOLDER },
+        { L"Name", DID_NAME },
+        { L"Items", DID_ITEMS },
+        { L"Sort", DID_SORT },
+        { L"IncludeRecurrences", DID_INCLUDE_RECURRENCES },
+        { L"Restrict", DID_RESTRICT },
+        { L"GetFirst", DID_GET_FIRST },
+        { L"GetNext", DID_GET_NEXT },
+        { L"Class", DID_CLASS },
+        { L"MeetingStatus", DID_MEETING_STATUS },
         { L"CreateItem", DID_CREATE_ITEM },
         { L"Subject", DID_SUBJECT },
+        { L"Location", DID_LOCATION },
+        { L"Body", DID_BODY },
         { L"Start", DID_START },
         { L"End", DID_END },
         { L"AllDayEvent", DID_ALL_DAY },
@@ -185,6 +250,98 @@ static HRESULT STDMETHODCALLTYPE mock_invoke(IDispatch *self, DISPID id, REFIID 
         assert(dp->rgvarg[0].lVal == OL_FOLDER_CALENDAR);
         mock_ret_disp(out, &g_folder);
         return S_OK;
+    }
+    if (m->kind == MOCK_FOLDER && id == DID_NAME && (flags & DISPATCH_PROPERTYGET) && out) {
+        V_VT(out) = VT_BSTR;
+        V_BSTR(out) = SysAllocString(L"Calendar");
+        return S_OK;
+    }
+    if (m->kind == MOCK_FOLDER && id == DID_ITEMS && (flags & DISPATCH_PROPERTYGET)) {
+        mock_ret_disp(out, &g_items);
+        return S_OK;
+    }
+    if ((m->kind == MOCK_ITEMS || m->kind == MOCK_RANGE) && id == DID_SORT &&
+        (flags & DISPATCH_METHOD)) {
+        assert(dp && dp->cArgs == 1u && V_VT(&dp->rgvarg[0]) == VT_BSTR);
+        assert(wcscmp(V_BSTR(&dp->rgvarg[0]), L"[Start]") == 0);
+        if (m->kind == MOCK_ITEMS) g_sort_seq = ++g_op_seq;
+        return S_OK;
+    }
+    if ((m->kind == MOCK_ITEMS || m->kind == MOCK_RANGE) && id == DID_INCLUDE_RECURRENCES &&
+        (flags & DISPATCH_PROPERTYPUT)) {
+        assert(dp && dp->cArgs == 1u && V_VT(&dp->rgvarg[0]) == VT_BOOL);
+        assert(V_BOOL(&dp->rgvarg[0]) == VARIANT_TRUE);
+        if (m->kind == MOCK_ITEMS) g_recur_seq = ++g_op_seq;
+        return S_OK;
+    }
+    if (m->kind == MOCK_ITEMS && id == DID_RESTRICT && (flags & DISPATCH_METHOD) && out &&
+        dp && dp->cArgs == 1u && V_VT(&dp->rgvarg[0]) == VT_BSTR && V_BSTR(&dp->rgvarg[0])) {
+        const wchar_t *f = V_BSTR(&dp->rgvarg[0]);
+        size_t flen = wcslen(f);
+        assert(flen < sizeof(g_filter) / sizeof(g_filter[0]));
+        memcpy(g_filter, f, (flen + 1u) * sizeof(wchar_t));
+        g_restrict_seq = ++g_op_seq;
+        bool overlap = wcsncmp(f, L"[Start] <= '", 12u) == 0 &&
+                       wcsstr(f, L"' AND [End] >= '") != NULL;
+        bool start_only = !overlap && wcsncmp(f, L"[Start] >= '", 12u) == 0;
+        if (!overlap && !start_only) return E_FAIL;
+        g_filtered_count = 0u;
+        for (size_t i = 0u; i < g_appt_count; i++) {
+            const MockApptSpec *a = g_appts[i].appt;
+            bool match = overlap
+                ? (a->start_date <= g_window_to && a->end_date >= g_window_from)
+                : (a->start_date >= g_window_from);
+            if (match) g_filtered[g_filtered_count++] = &g_appts[i];
+        }
+        g_range_cursor = 0u;
+        mock_ret_disp(out, &g_range);
+        return S_OK;
+    }
+    if (m->kind == MOCK_RANGE && (id == DID_GET_FIRST || id == DID_GET_NEXT) &&
+        (flags & DISPATCH_METHOD) && out) {
+        if (id == DID_GET_FIRST) g_range_cursor = 0u;
+        if (g_range_cursor >= g_filtered_count) {
+            V_VT(out) = VT_EMPTY;
+            return S_OK;
+        }
+        mock_ret_disp(out, g_filtered[g_range_cursor++]);
+        return S_OK;
+    }
+    if (m->kind == MOCK_APPT && m->appt && (flags & DISPATCH_PROPERTYGET) && out) {
+        const MockApptSpec *a = m->appt;
+        switch (id) {
+        case DID_CLASS:
+            V_VT(out) = VT_I4;
+            V_I4(out) = OL_APPOINTMENT_CLASS;
+            return S_OK;
+        case DID_MEETING_STATUS:
+            V_VT(out) = VT_I4;
+            V_I4(out) = a->meeting_status;
+            return S_OK;
+        case DID_START:
+            V_VT(out) = VT_DATE;
+            V_DATE(out) = a->start_date;
+            return S_OK;
+        case DID_END:
+            V_VT(out) = VT_DATE;
+            V_DATE(out) = a->end_date;
+            return S_OK;
+        case DID_ALL_DAY:
+            V_VT(out) = VT_BOOL;
+            V_BOOL(out) = a->all_day ? VARIANT_TRUE : VARIANT_FALSE;
+            return S_OK;
+        case DID_SUBJECT:
+            V_VT(out) = VT_BSTR;
+            V_BSTR(out) = SysAllocString(a->subject);
+            return S_OK;
+        case DID_LOCATION:
+        case DID_BODY:
+            V_VT(out) = VT_BSTR;
+            V_BSTR(out) = SysAllocString(L"");
+            return S_OK;
+        default:
+            break;
+        }
     }
     if (m->kind == MOCK_APP && id == DID_CREATE_ITEM && (flags & DISPATCH_METHOD)) {
         assert(dp && dp->cArgs == 1u && dp->rgvarg[0].vt == VT_I4);
@@ -266,13 +423,130 @@ static IDispatchVtbl g_mock_vtbl = {
     .Invoke = mock_invoke,
 };
 
+static void test_make_restrict_bounds(void) {
+    static const uint64_t k_day_ticks = 864000000000ull;
+    SYSTEMTIME before;
+    GetLocalTime(&before);
+    before.wHour = 0;
+    before.wMinute = 0;
+    before.wSecond = 0;
+    before.wMilliseconds = 0;
+
+    wchar_t filter[320];
+    assert(sched_make_restrict(30u, filter, 320u));
+    assert(wcsncmp(filter, L"[Start] <= '", 12u) == 0);
+    assert(wcsstr(filter, L"' AND [End] >= '") != NULL);
+    assert(wcsstr(filter, L"[Start] >=") == NULL);
+
+    SYSTEMTIME after;
+    GetLocalTime(&after);
+    if (before.wYear == after.wYear && before.wMonth == after.wMonth &&
+        before.wDay == after.wDay) {
+        FILETIME ft;
+        assert(SystemTimeToFileTime(&before, &ft));
+        ULARGE_INTEGER u;
+        u.LowPart = ft.dwLowDateTime;
+        u.HighPart = ft.dwHighDateTime;
+        wchar_t fd[80], fc[40], td[80], tc[40], expected[320];
+        assert(sched_format_local_bound(u.QuadPart - k_day_ticks, fd, 80, fc, 40));
+        assert(sched_format_local_bound(u.QuadPart + 32u * k_day_ticks, td, 80, tc, 40));
+        int n = swprintf(expected, 320u, L"[Start] <= '%ls %ls' AND [End] >= '%ls %ls'",
+                         td, tc, fd, fc);
+        assert(n > 0 && wcscmp(filter, expected) == 0);
+
+        wchar_t capped[320], over[320];
+        assert(sched_make_restrict(SCHED_MAX_DAYS, capped, 320u));
+        assert(sched_make_restrict(SCHED_MAX_DAYS + 500u, over, 320u));
+        assert(wcscmp(capped, over) == 0);
+    }
+
+    wchar_t tiny[8];
+    assert(!sched_make_restrict(30u, tiny, 8u));
+}
+
+static void test_fetch_skips_canceled_and_keeps_ongoing(void) {
+    SYSTEMTIME today;
+    GetLocalTime(&today);
+    today.wHour = 0;
+    today.wMinute = 0;
+    today.wSecond = 0;
+    today.wMilliseconds = 0;
+    double midnight = 0.0;
+    assert(SystemTimeToVariantTime(&today, &midnight));
+
+    const uint64_t days = 30u;
+    g_window_from = midnight - 1.0;
+    g_window_to = midnight + (double)(days + 2u);
+
+    const MockApptSpec specs[] = {
+        // #662: multi-day ongoing event started 2 days ago, control, past, and beyond horizon.
+        { L"EndedEarly", 0, midnight - 3.5, midnight - 1.5, false },
+        { L"Workshop", 0, midnight - 1.5, midnight + 2.5, false },
+        { L"Control", 0, midnight - 0.5, midnight + 1.5, false },
+        // #659: every OlMeetingStatus value (0, 1, 3 kept; 5 and 7 skipped).
+        { L"Solo", 0, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
+        { L"Organized", 1, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
+        { L"ActiveInvite", 3, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
+        { L"CanceledByOrg", 5, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
+        { L"CanceledInvite", 7, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
+        { L"BeyondHorizon", 0, midnight + 40.5, midnight + 40.5 + 1.0 / 24.0, false },
+    };
+
+    g_app = (MockDisp){ { &g_mock_vtbl }, MOCK_APP, 1u, NULL };
+    g_session = (MockDisp){ { &g_mock_vtbl }, MOCK_SESSION, 1u, NULL };
+    g_folder = (MockDisp){ { &g_mock_vtbl }, MOCK_FOLDER, 1u, NULL };
+    g_items = (MockDisp){ { &g_mock_vtbl }, MOCK_ITEMS, 1u, NULL };
+    g_range = (MockDisp){ { &g_mock_vtbl }, MOCK_RANGE, 1u, NULL };
+    g_appt_count = sizeof(specs) / sizeof(specs[0]);
+    for (size_t i = 0u; i < g_appt_count; i++) {
+        g_appts[i] = (MockDisp){ { &g_mock_vtbl }, MOCK_APPT, 1u, &specs[i] };
+    }
+    g_op_seq = 0;
+    g_sort_seq = 0;
+    g_recur_seq = 0;
+    g_restrict_seq = 0;
+    g_filter[0] = 0;
+
+    mock_active_app = (IUnknown *)&g_app.disp;
+    size_t len = 0u;
+    char *tsv = sched_fetch_outlook(days, false, &len);
+    mock_active_app = NULL;
+
+    assert(tsv && len == strlen(tsv));
+    assert(strncmp(tsv, "STATUS\tok\n", 10u) == 0);
+    // Outlook requires Sort("[Start]") -> IncludeRecurrences = true -> Restrict(filter).
+    assert(g_sort_seq > 0 && g_sort_seq < g_recur_seq && g_recur_seq < g_restrict_seq);
+    assert(wcsncmp(g_filter, L"[Start] <= '", 12u) == 0);
+    assert(wcsstr(g_filter, L"' AND [End] >= '") != NULL);
+
+    assert(strstr(tsv, "\tWorkshop\t") != NULL);
+    assert(strstr(tsv, "\tControl\t") != NULL);
+    assert(strstr(tsv, "\tEndedEarly\t") == NULL);
+    assert(strstr(tsv, "\tBeyondHorizon\t") == NULL);
+
+    assert(strstr(tsv, "\tSolo\t") != NULL);
+    assert(strstr(tsv, "\tOrganized\t") != NULL);
+    assert(strstr(tsv, "\tActiveInvite\t") != NULL);
+    assert(strstr(tsv, "\tCanceledByOrg\t") == NULL);
+    assert(strstr(tsv, "\tCanceledInvite\t") == NULL);
+
+    free(tsv);
+
+    assert(g_app.refs == 1u && g_session.refs == 1u && g_folder.refs == 1u &&
+           g_items.refs == 1u && g_range.refs == 1u);
+    for (size_t i = 0u; i < g_appt_count; i++) {
+        assert(g_appts[i].refs == 1u);
+        g_appts[i].appt = NULL;
+    }
+}
+
 static void run_create(int64_t year, uint64_t month, uint64_t day, uint64_t duration_min,
                        uint64_t recur_packed) {
-    g_app = (MockDisp){ { &g_mock_vtbl }, MOCK_APP, 1u };
-    g_session = (MockDisp){ { &g_mock_vtbl }, MOCK_SESSION, 1u };
-    g_folder = (MockDisp){ { &g_mock_vtbl }, MOCK_FOLDER, 1u };
-    g_item = (MockDisp){ { &g_mock_vtbl }, MOCK_ITEM, 1u };
-    g_recur = (MockDisp){ { &g_mock_vtbl }, MOCK_RECUR, 1u };
+    g_app = (MockDisp){ { &g_mock_vtbl }, MOCK_APP, 1u, NULL };
+    g_session = (MockDisp){ { &g_mock_vtbl }, MOCK_SESSION, 1u, NULL };
+    g_folder = (MockDisp){ { &g_mock_vtbl }, MOCK_FOLDER, 1u, NULL };
+    g_item = (MockDisp){ { &g_mock_vtbl }, MOCK_ITEM, 1u, NULL };
+    g_recur = (MockDisp){ { &g_mock_vtbl }, MOCK_RECUR, 1u, NULL };
     memset(&g_rec, 0, sizeof(g_rec));
     mock_app_ptr = &g_app.disp;
 
@@ -344,6 +618,8 @@ int main(void) {
     assert(len == strlen(result) && launches == 1);
     free(result);
 
+    test_make_restrict_bounds();
+    test_fetch_skips_canceled_and_keeps_ongoing();
     test_create_recurrence();
     return 0;
 }
