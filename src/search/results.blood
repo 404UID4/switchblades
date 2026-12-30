@@ -318,8 +318,8 @@ priv fn res_collect_inline_answers(
     }
     match eval_calc(query) {
         .Some(ans) => {
-            let copy_fmt = ans.formatted.clone()
-            pinned_inline.push(row_inline(DisplayRowKind.Calc, ans.formatted, "Calculator", copy_fmt, answer_from: ans.expr, sf_symbol: "equal"))
+            let title = calc_display_in(ans.formatted, ctx.locale)
+            pinned_inline.push(row_inline(DisplayRowKind.Calc, title, "Calculator", ans.formatted, answer_from: ans.expr, sf_symbol: "equal"))
         }
         .None => ()
     }
