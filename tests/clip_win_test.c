@@ -814,16 +814,24 @@ static void test_image_size_cap_matches_write_limit(void) {
         memcpy(bi_png, &bih, hdr);
         memcpy(bi_png + hdr, kTinyPng, sizeof(kTinyPng));
         size_t png_len = 0u;
-        uint8_t *exact = clip_png_from_dib_bytes(bi_png, hdr + cap, &png_len);
+        uint8_t *exact = clip_png_from_dib_bytes(bi_png, hdr + cap, &png_len, NULL);
         CHECK(exact != NULL && png_len == cap);
         free(exact);
-        CHECK(clip_png_from_dib_bytes(bi_png, hdr + cap + 1u, &png_len) == NULL);
+        bool too_large = false;
+        CHECK(clip_png_from_dib_bytes(bi_png, hdr + cap + 1u, &png_len, &too_large) == NULL && too_large);
 
         reset_all();
         fake_put_bytes(png_fmt, bi_png + hdr, cap + 1u);
         fake_put_bytes(CF_DIB, bi_png, hdr + cap + 1u);
         CHECK(switchblade_mac_clipboard_poll_image(42u, (const uint8_t *)dir, strlen(dir), out, sizeof(out)) == 0u);
         CHECK(g_fake_private_writes == 0 && clip_seen_seq() == 10u);
+        CHECK(switchblade_mac_read_clipboard_image(42u, (const uint8_t *)dir, strlen(dir), out, sizeof(out)) == 10u);
+        CHECK(memcmp(out, "!too_large", 10u) == 0);
+        CHECK(switchblade_mac_read_clipboard_image(42u, (const uint8_t *)dir, strlen(dir), out, 10u) == 0u);
+        reset_all();
+        fake_put_bytes(CF_DIB, bi_png, hdr + cap + 1u);
+        CHECK(switchblade_mac_read_clipboard_image(42u, (const uint8_t *)dir, strlen(dir), out, sizeof(out)) == 10u);
+        CHECK(memcmp(out, "!too_large", 10u) == 0);
         free(bi_png);
     }
 
@@ -832,7 +840,7 @@ static void test_image_size_cap_matches_write_limit(void) {
     uint8_t *small_dib = make_rgb32_dib(16u, 16u, false, &small_len);
     CHECK(small_dib != NULL);
     if (small_dib) {
-        uint8_t *png = clip_png_from_dib_bytes(small_dib, small_len, &png_len);
+        uint8_t *png = clip_png_from_dib_bytes(small_dib, small_len, &png_len, NULL);
         CHECK(png != NULL && png_len > 0u && png_len <= cap);
         free(png);
         free(small_dib);
@@ -845,7 +853,30 @@ static void test_image_size_cap_matches_write_limit(void) {
         fake_put_bytes(CF_DIB, big_dib, big_len);
         CHECK(switchblade_mac_clipboard_poll_image(42u, (const uint8_t *)dir, strlen(dir), out, sizeof(out)) == 0u);
         CHECK(g_fake_private_writes == 0 && clip_seen_seq() == 10u);
+        CHECK(switchblade_mac_read_clipboard_image(42u, (const uint8_t *)dir, strlen(dir), out, sizeof(out)) == 10u);
+        CHECK(memcmp(out, "!too_large", 10u) == 0);
         free(big_dib);
+    }
+
+    // Invalid or oversized CF_DIB dimensions are rejected before WIC (including LONG_MIN height).
+    const LONG bad_dims[][2] = {
+        { 0, 16 }, { -1, 16 }, { 16385, 16 },
+        { 16, 0 }, { 16, 16385 }, { 16, -16385 },
+        { 16, (LONG)(-2147483647 - 1) }, { 8192, 8192 },
+    };
+    for (size_t i = 0u; i < sizeof(bad_dims) / sizeof(bad_dims[0]); i++) {
+        uint8_t raw[128] = { 0 };
+        BITMAPINFOHEADER bih = { 0 };
+        bih.biSize = (DWORD)hdr;
+        bih.biWidth = bad_dims[i][0];
+        bih.biHeight = bad_dims[i][1];
+        bih.biPlanes = 1u;
+        bih.biBitCount = 32u;
+        bih.biCompression = BI_RGB;
+        memcpy(raw, &bih, hdr);
+        size_t bmp_len = 0u;
+        CHECK(clip_bmp_from_dib(raw, sizeof(raw), &bmp_len) == NULL);
+        CHECK(clip_png_from_dib_bytes(raw, sizeof(raw), &png_len, NULL) == NULL);
     }
 }
 
