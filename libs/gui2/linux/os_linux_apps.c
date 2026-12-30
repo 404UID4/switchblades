@@ -1,6 +1,7 @@
 // Linux .desktop application catalog scanner, launcher, doctor diagnostics, and /proc lifecycle.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_desktop.h"
 
 // ============================================================================
 // URL / App launching & .desktop scanning + /proc processes
@@ -368,6 +369,7 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
     char app_name[256] = { 0 };
     char app_icon[256] = { 0 };
     bool in_terminal = false;
+    bool dbus_activatable = false;
     size_t plen = strlen(p);
     if (plen > 8 && strcmp(p + plen - 8, ".desktop") == 0) {
         FILE *f = fopen(p, "r");
@@ -379,18 +381,22 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
             while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
             if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
             if (!in_entry) continue;
-            if (strncmp(line, "Exec=", 5) == 0 && !exec_line[0]) {
-                snprintf(exec_line, sizeof(exec_line), "%s", line + 5);
-            } else if (strncmp(line, "TryExec=", 8) == 0 && !try_exec[0]) {
-                snprintf(try_exec, sizeof(try_exec), "%s", line + 8);
-            } else if (strncmp(line, "Path=", 5) == 0 && !work_dir[0]) {
-                snprintf(work_dir, sizeof(work_dir), "%s", line + 5);
-            } else if (strncmp(line, "Name=", 5) == 0 && !app_name[0]) {
-                (void)os_lin_unescape_desktop_string(line + 5, app_name, sizeof(app_name));
-            } else if (strncmp(line, "Icon=", 5) == 0 && !app_icon[0]) {
-                (void)os_lin_unescape_desktop_string(line + 5, app_icon, sizeof(app_icon));
-            } else if (strcmp(line, "Terminal=true") == 0) {
+            const char *key = NULL, *val = NULL;
+            if (!gui2_linux_desktop_split_kv(line, &key, &val)) continue;
+            if (strcmp(key, "Exec") == 0 && !exec_line[0]) {
+                snprintf(exec_line, sizeof(exec_line), "%s", val);
+            } else if (strcmp(key, "TryExec") == 0 && !try_exec[0]) {
+                snprintf(try_exec, sizeof(try_exec), "%s", val);
+            } else if (strcmp(key, "Path") == 0 && !work_dir[0]) {
+                snprintf(work_dir, sizeof(work_dir), "%s", val);
+            } else if (strcmp(key, "Name") == 0 && !app_name[0]) {
+                (void)os_lin_unescape_desktop_string(val, app_name, sizeof(app_name));
+            } else if (strcmp(key, "Icon") == 0 && !app_icon[0]) {
+                (void)os_lin_unescape_desktop_string(val, app_icon, sizeof(app_icon));
+            } else if (strcmp(key, "Terminal") == 0 && strcmp(val, "true") == 0) {
                 in_terminal = true;
+            } else if (strcmp(key, "DBusActivatable") == 0 && strcmp(val, "true") == 0) {
+                dbus_activatable = true;
             }
         }
         fclose(f);
@@ -410,9 +416,17 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
             if (in_terminal && !os_lin_has_terminal()) return 0u;
             return os_lin_spawn_detached_exec(NULL, argv, work_dir, in_terminal, argc) ? 1u : 0u;
         }
-        if (!os_lin_has_cmd("gio")) return 0u;
-        char *gio_argv[] = { (char *)"gio", (char *)"launch", p, NULL };
-        return linux_spawn_detached_watched(gio_argv, work_dir, 350) ? 1u : 0u;
+        if (p[0] != '-' && os_lin_has_cmd("gio")) {
+            char *gio_argv[] = { (char *)"gio", (char *)"launch", p, NULL };
+            return linux_spawn_detached_watched(gio_argv, work_dir, 350) ? 1u : 0u;
+        }
+        char dbus_id[256];
+        if (dbus_activatable && os_lin_has_cmd("gtk-launch") &&
+            os_lin_desktop_path_dbus_id(p, dbus_id, sizeof(dbus_id))) {
+            char *gtk_argv[] = { (char *)"gtk-launch", dbus_id, NULL };
+            return linux_spawn_detached_watched(gtk_argv, work_dir, 350) ? 1u : 0u;
+        }
+        return 0u;
     }
 
     if (os_lin_debug_on()) {
@@ -532,21 +546,6 @@ static size_t linux_apps_append(
     return off;
 }
 
-// True when ';'-separated OnlyShowIn/NotShowIn matches any ':'-separated XDG_CURRENT_DESKTOP entry.
-static bool desktop_list_matches(const char *list, const char *cur) {
-    if (!list || !list[0] || !cur || !cur[0]) return false;
-    for (const char *p = list; *p; ) {
-        size_t pl = strcspn(p, ";");
-        for (const char *c = cur; pl > 0 && *c; ) {
-            size_t cl = strcspn(c, ":");
-            if (cl == pl && memcmp(p, c, pl) == 0) return true;
-            c += cl + (c[cl] == ':' ? 1u : 0u);
-        }
-        p += pl + (p[pl] == ';' ? 1u : 0u);
-    }
-    return false;
-}
-
 typedef struct {
     dev_t dev;
     ino_t ino;
@@ -639,33 +638,34 @@ static bool scan_app_visit(const char *full, const char *file_id, size_t file_id
     char line[1024];
     char name[256] = { 0 }, generic[256] = { 0 }, keywords[1024] = { 0 }, icon[256] = { 0 }, try_exec[256] = { 0 };
     char only_in[256] = { 0 }, not_in[256] = { 0 }, exec_line[512] = { 0 }, wm_class[128] = { 0 };
-    bool nodisp = false, has_exec = false, bad_type = false, in_entry = false;
+    bool nodisp = false, has_exec = false, dbus_act = false, has_only_in = false, bad_type = false, in_entry = false;
     while (fgets(line, sizeof(line), f)) {
         size_t ll = strlen(line);
         while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
         if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
         if (!in_entry) continue;
-        if (strncmp(line, "Name=", 5) == 0 && !name[0]) snprintf(name, sizeof(name), "%s", line + 5);
-        else if (strncmp(line, "GenericName=", 12) == 0 && !generic[0]) snprintf(generic, sizeof(generic), "%s", line + 12);
-        else if (strncmp(line, "Keywords=", 9) == 0 && !keywords[0]) snprintf(keywords, sizeof(keywords), "%s", line + 9);
-        else if (strncmp(line, "Icon=", 5) == 0 && !icon[0]) snprintf(icon, sizeof(icon), "%s", line + 5);
-        else if (strncmp(line, "Exec=", 5) == 0 && line[5]) {
+        const char *key = NULL, *val = NULL;
+        if (!gui2_linux_desktop_split_kv(line, &key, &val)) continue;
+        if (strcmp(key, "Name") == 0 && !name[0]) snprintf(name, sizeof(name), "%s", val);
+        else if (strcmp(key, "GenericName") == 0 && !generic[0]) snprintf(generic, sizeof(generic), "%s", val);
+        else if (strcmp(key, "Keywords") == 0 && !keywords[0]) snprintf(keywords, sizeof(keywords), "%s", val);
+        else if (strcmp(key, "Icon") == 0 && !icon[0]) snprintf(icon, sizeof(icon), "%s", val);
+        else if (strcmp(key, "Exec") == 0 && val[0]) {
             has_exec = true;
-            if (!exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", line + 5);
+            if (!exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", val);
         }
-        else if (strncmp(line, "StartupWMClass=", 15) == 0 && !wm_class[0]) snprintf(wm_class, sizeof(wm_class), "%s", line + 15);
-        else if (strncmp(line, "TryExec=", 8) == 0 && !try_exec[0]) snprintf(try_exec, sizeof(try_exec), "%s", line + 8);
-        else if (strncmp(line, "OnlyShowIn=", 11) == 0 && !only_in[0]) snprintf(only_in, sizeof(only_in), "%s", line + 11);
-        else if (strncmp(line, "NotShowIn=", 10) == 0 && !not_in[0]) snprintf(not_in, sizeof(not_in), "%s", line + 10);
-        else if (strncmp(line, "Type=", 5) == 0 && strcmp(line + 5, "Application") != 0) bad_type = true;
-        else if (strcmp(line, "NoDisplay=true") == 0 || strcmp(line, "Hidden=true") == 0) nodisp = true;
+        else if (strcmp(key, "StartupWMClass") == 0 && !wm_class[0]) snprintf(wm_class, sizeof(wm_class), "%s", val);
+        else if (strcmp(key, "TryExec") == 0 && !try_exec[0]) snprintf(try_exec, sizeof(try_exec), "%s", val);
+        else if (strcmp(key, "DBusActivatable") == 0 && strcmp(val, "true") == 0) dbus_act = true;
+        else if (strcmp(key, "OnlyShowIn") == 0 && !has_only_in) { has_only_in = true; snprintf(only_in, sizeof(only_in), "%s", val); }
+        else if (strcmp(key, "NotShowIn") == 0 && !not_in[0]) snprintf(not_in, sizeof(not_in), "%s", val);
+        else if (strcmp(key, "Type") == 0 && strcmp(val, "Application") != 0) bad_type = true;
+        else if ((strcmp(key, "NoDisplay") == 0 || strcmp(key, "Hidden") == 0) && strcmp(val, "true") == 0) nodisp = true;
     }
     fclose(f);
-    if (nodisp || bad_type || !name[0] || !has_exec) return true;
-    if (c->cur_desktop && c->cur_desktop[0]) {
-        if (only_in[0] && !desktop_list_matches(only_in, c->cur_desktop)) return true;
-        if (not_in[0] && desktop_list_matches(not_in, c->cur_desktop)) return true;
-    }
+    bool dbus_ok = dbus_act && file_id_len > 8u && os_lin_is_valid_dbus_name(file_id, file_id_len - 8u);
+    if (nodisp || bad_type || !name[0] || (!has_exec && !dbus_ok)) return true;
+    if (!os_lin_desktop_should_show(has_only_in, only_in, not_in, c->cur_desktop)) return true;
     if (try_exec[0] && !(try_exec[0] == '/' ? access(try_exec, X_OK) == 0 : os_lin_has_cmd(try_exec))) return true;
 
     char desktop_id[256];

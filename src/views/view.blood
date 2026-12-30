@@ -571,6 +571,7 @@ priv fn render_launcher(
     if !(options.mode is ViewMode.Weather) && vs.weather_rolls.active { vs.weather_rolls = WeatherRolls {} }
     if !(options.mode is ViewMode.Timers) && (vs.timer_roll.id != 0 || (vs.timer_roll.wheel is .Some)) { vs.timer_roll = TimerRoll {} }
     if !(options.mode is ViewMode.Audio) { view_reset_audio_volume(mut vs) }
+    if !(options.mode is ViewMode.Plugin) && !(vs.plugin_pane.key is .Empty) { vs.plugin_pane = PluginPane {} }
     if !(options.mode is ViewMode.Storage) && vs.storage.time != 0.0 { vs.storage = StorageMotion {} }
     let sy = snap_half_pt(view_step_pin_drag(mut vs, st, t_ns))
     vs.fade = mode_a
@@ -688,7 +689,7 @@ priv fn render_launcher(
             render_chat_view(mut vs, st.chat, st.query, st.input.query_w, options, st.overlay.actions, st.overlay.toast, ChatClock { t_ns, motion: !options.headless && !options.reduced_motion }, full_clip)
         }
         ViewMode.Widgets => {
-            render_widgets_view(mut vs, st, now_s, full_clip)
+            render_widgets_view(mut vs, st, sy, now_s, full_clip)
             false
         }
         ViewMode.Snippets => {

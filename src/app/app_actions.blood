@@ -228,7 +228,7 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.Snippets => st.catalog.snippet_indices = SnippetStore.filter(st.catalog.snippets, st.query)
         ViewMode.Quicklinks => st.catalog.quicklink_indices = quicklinks_filter(st.catalog.quicklinks, st.query)
         ViewMode.Dictionary => app_dict_lookup(mut st, host, st.query, search: false)
-        ViewMode.Gif => app_gif_rebuild(mut st)
+        ViewMode.Gif => app_gif_on_query(mut st, host)
         ViewMode.Tabs => {
             st.live.tabs.filtered = tabs_filter(st.live.tabs.items, st.query)
             st.live.tabs.selected = 0
@@ -266,7 +266,6 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
 }
 
 priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_mode: ViewMode) needs { AppServices, std.sys.Clock } {
-    if app_gif_lab_blocks(mut st, next_mode) { return () }
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     if st.mode is ViewMode.Plugin && !(next_mode is ViewMode.Plugin) {
         app_plugin_suspend(mut st, host, std.sys.Clock.now())
@@ -278,6 +277,9 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     }
     if st.mode is ViewMode.Storage && !(next_mode is ViewMode.Storage) {
         app_storage_leave(mut st, host)
+    }
+    if st.mode is ViewMode.Gif && !(next_mode is ViewMode.Gif) {
+        app_gif_leave(mut st, host)
     }
     app_back_on_enter(mut st, next_mode)
     let from_root = st.mode is ViewMode.Root
@@ -352,9 +354,12 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ViewMode.Schedule => if !(st.live.schedule.status is ScheduleStatus.Ready && now_epoch_s() < st.live.schedule.fetched_s + 120) {
             app_request_schedule(mut st, host, ScheduleRequestOptions { allow_launch: true })
         }
-        ViewMode.Widgets => if st.demo {
-            if !st.weather.has_forecast { st.weather = WeatherState.demo_in(st.weather.units) }
-            if !(st.live.schedule.status is ScheduleStatus.Ready) { st.live.schedule = app_demo_schedule(st, now_epoch_s()) }
+        ViewMode.Widgets => {
+            app_plugin_sync_widgets(mut st, host)
+            if st.demo {
+                if !st.weather.has_forecast { st.weather = WeatherState.demo_in(st.weather.units) }
+                if !(st.live.schedule.status is ScheduleStatus.Ready) { st.live.schedule = app_demo_schedule(st, now_epoch_s()) }
+            }
         }
         ViewMode.Audio => app_audio_reload(mut st)
         ViewMode.Bluetooth => app_bluetooth_refresh(mut st, host, false)
@@ -409,6 +414,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
         app_plugin_suspend(mut st, host, std.sys.Clock.now())
     }
     app_plugin_root_on_hide(mut st, host)
+    app_gif_leave(mut st, host)
     // A completed map can resume when the user returns from Finder.
     if st.mode is ViewMode.Storage && st.storage.request != 0 && !st.storage.cleanup.moving {
         app_storage_leave(mut st, host)
