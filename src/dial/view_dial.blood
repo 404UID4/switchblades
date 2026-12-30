@@ -1,47 +1,6 @@
 /// Both the editor and the live launcher render a projection of the same eight items.
 namespace switchblade
 
-priv fn dial_pill(mut vs: LauncherViewState, d: DialSession, c: DialCanvas, phase: f32, pulse: f32) {
-    let s = c.skin
-    let alpha = 1.0 - clamp_unit(d.motion.opening.x * 1.7)
-    if alpha <= 0.002 { return () }
-    let w = s.m.pill_width * (0.86 + 0.14 * alpha)
-    let h = s.m.pill_height
-    let edge = c.x - w * 0.5
-    let x = edge + h * 0.5
-    let y = c.y
-    if pulse > 0.0 {
-        let grow = 28.0 * pulse
-        view_box(mut vs, dial_rect(c.x, y, w + grow * 2.0, h + grow * 2.0), DIAL_CLIP, h * 0.5 + grow, 1.0,
-            color_clear(), s.cool.to_ui_alpha((1.0 - pulse) * 0.48))
-    }
-    view_box(mut vs, dial_rect(c.x, y, w + 6.0, h + 6.0), DIAL_CLIP, h * 0.5 + 3.0, 0.8,
-        s.hub.to_ui_alpha(0.82 * alpha), s.quiet.to_ui_alpha(0.32 * alpha))
-    view_fill(mut vs, dial_rect(c.x, y, w, h), DIAL_CLIP, h * 0.5, s.selected.to_ui_alpha(alpha))
-    if s.m.glow > 0.0 {
-        for i: u64 in 0..4 {
-            let ink = if i % 2 == 0 { s.warm } else { s.cool }
-            for j: u64 in 0..7 {
-                let u = (j.to_f32() - 3.0) / 3.0
-                let (dx, dy) = dial_point(phase * 0.035 + i.to_f32() * 0.25 + u * 0.085, 16.5)
-                let power = alpha * s.m.glow * (1.0 - 0.94 * u * u)
-                dial_light(mut vs, x + dx, y + dy, s.m.glow_radius, ink, power * 0.27)
-                dial_light(mut vs, x + dx, y + dy, 4.5, ink, power)
-            }
-        }
-    }
-    view_box(mut vs, dial_rect(x, y, 34.0, 34.0), DIAL_CLIP, 17.0, 0.7,
-        s.selected.to_ui_alpha(alpha), s.inverse.to_ui_alpha(alpha * 0.32))
-    dial_icon(mut vs, d.last_symbol, "", x, y, 16.0, s.m.icon_weight, s.inverse, alpha)
-    let (off, len) = view_push_text(mut vs.text, d.last_title)
-    encode_text_run(mut vs.buffers, ui.Rect { x: edge + h + 1.0, y: y - 12.0, w: w - h - 69.0, h: 24.0 },
-        DIAL_CLIP, off, len, s.m.pill_label, s.m.weight, 0, s.inverse.r, s.inverse.g, s.inverse.b, view_fade_a8(255, alpha))
-    let cap = c.x + w * 0.5 - 36.0
-    view_box(mut vs, dial_rect(cap, y, 50.0, 21.0), DIAL_CLIP, 10.5, 0.7,
-        theme_mix_rgba(s.selected, s.inverse, 0.085).to_ui_alpha(alpha), s.inverse.to_ui_alpha(0.12 * alpha))
-    dial_text(mut vs, "Space", cap, y, 48.0, 10.0, ui.FACE_MONO, s.inverse, alpha)
-}
-
 /// Rasterize short slanted labels as a monochrome symbol in the native icon atlas.
 /// The key contains an angle in 2-degree steps and a relative type size, both printable bytes.
 /// Cache by final geometry so a spring never rasterizes a new glyph mask on every frame.
@@ -140,31 +99,30 @@ priv fn dial_ring(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: D
     }
 }
 
-priv fn dial_prompt(mut vs: LauncherViewState, c: DialCanvas, msg: str) needs { TextMeasure } {
+priv fn dial_prompt(mut vs: LauncherViewState, c: DialCanvas, msg: str, y: f32) needs { TextMeasure } {
     let pt = c.skin.m.prompt
     let width = std.num.min(346.0, view_text_w(msg, pt, 1) + 4.0)
-    let y = PANEL_H - 22.0
     view_fill(mut vs, dial_rect(c.x, y, width + 24.0, 27.0), DIAL_CLIP, 13.5, c.skin.hub.to_ui_alpha(0.95))
     dial_text(mut vs, msg, c.x, y, width, pt, 1, c.skin.quiet, 1.0)
 }
 
 priv fn dial_hint(mut vs: LauncherViewState, c: DialCanvas, d: DialSession) needs { TextMeasure } {
-    if d.g.phase is DialPhase.Pill {
-        dial_prompt(mut vs, c, "Click the button to open the dial.")
-    } else if d.g.phase is DialPhase.Closing {
-        dial_prompt(mut vs, c, d.last_title)
-    } else if d.g.phase is DialPhase.Wheel {
-        if d.g.slot is .Some(i) && i < d.items.len() {
-            if d.g.action is .Some(j) && j < d.items[i].children.len() {
-                dial_prompt(mut vs, c, d.items[i].children[j].hint)
-            } else {
-                dial_prompt(mut vs, c, d.items[i].primary.hint)
-            }
-        } else if d.query.is_empty() {
-            dial_prompt(mut vs, c, "Drag to a tool. Keep going to see its actions.")
+    if d.practice { dial_prompt(mut vs, c, "Practice · Actions are disabled", 22.0) }
+    if d.g.phase is DialPhase.Closing { return () }
+    let y = PANEL_H - 22.0
+    if d.g.slot is .Some(i) && i < d.items.len() {
+        if d.g.action is .Some(j) && j < d.items[i].children.len() {
+            dial_prompt(mut vs, c, d.items[i].children[j].hint, y)
         } else {
-            dial_prompt(mut vs, c, d.search_hint)
+            dial_prompt(mut vs, c, d.items[i].primary.hint, y)
         }
+    } else if d.query.is_empty() {
+        let hint = if d.practice { "Click or drag to try a tool. Esc returns to Settings." }
+            else if d.g.serial != 0 { "Drag to a tool. Keep going to see its actions." }
+            else { "Click a tool, pull outward for actions, or type to search." }
+        dial_prompt(mut vs, c, hint, y)
+    } else {
+        dial_prompt(mut vs, c, d.search_hint, y)
     }
 }
 
@@ -178,7 +136,7 @@ priv fn render_dial(mut vs: LauncherViewState, st: LauncherState, t_ns: u64) nee
     let p = st.dial.motion
     let phase = if st.panel.reduced_motion || st.headless { 0.0 } else { (t_ns % 12000000000).to_f32() * 0.0000000005236 }
     vs.any_active = st.dial.moving || (g.phase is DialPhase.Pending) || (g.phase is DialPhase.Closing)
-    if st.headless { view_fill(mut vs, DIAL_CLIP, DIAL_CLIP, 0.0, c.skin.hub.to_ui()) }
+    if st.headless || st.dial.practice { view_fill(mut vs, DIAL_CLIP, DIAL_CLIP, 0.0, c.skin.hub.to_ui()) }
     if p.opening.x > 0.005 {
         let open = clamp_unit(p.opening.x)
         let canvas = DialCanvas { scale: 0.62 + 0.38 * open, alpha: open, ..c.clone() }
@@ -188,10 +146,6 @@ priv fn render_dial(mut vs: LauncherViewState, st: LauncherState, t_ns: u64) nee
             dial_ring(mut vs, canvas, g, p, st.dial.items, st.dial.query, phase)
         }
     }
-    let pulse = if g.phase is DialPhase.Closing && t_ns >= st.dial.close_ns {
-        clamp_unit((t_ns - st.dial.close_ns).to_f32() / (c.skin.m.close_s * 1000000000.0))
-    } else { 0.0 }
-    dial_pill(mut vs, st.dial, c, phase, pulse)
     dial_hint(mut vs, c, st.dial)
 }
 
@@ -209,13 +163,18 @@ priv fn dial_proof(mut st: LauncherState, scene: str) {
     if scene.ends_with("-outline") { st.dial_config.skin = .Outline }
     let slot: Option<u64> = if scene.starts_with("dial-tool") { .Some(7) }
         else if scene.starts_with("dial-actions") { .Some(1) }
-        else if scene.starts_with("dial-focus") { .Some(6) }
+        else if scene.starts_with("dial-practice") { .Some(0) }
+        else if scene.starts_with("dial-timer") { .Some(6) }
         else if scene.starts_with("dial-search") { .Some(0) } else { .None }
-    let g = DialGesture { phase: if scene.starts_with("dial-pill") { .Pill } else { .Wheel }, slot,
-        fan: scene.starts_with("dial-actions"), action: if scene.starts_with("dial-actions") { .Some(1) } else { .None },
+    let practice = scene.starts_with("dial-practice")
+    let fan = practice || scene.starts_with("dial-actions")
+    let g = DialGesture { phase: .Wheel, slot, fan, action: if fan { .Some(1) } else { .None },
         turn: ((slot ?? 0).to_f32() + 0.5) / 8.0 }
-    st.dial.items = dial_items(st, st.query.len() > 0, 1700000000)
-    st.dial.query = st.query.clone()
+    if practice { dial_start_practice(mut st) }
+    else {
+        st.dial.items = dial_items(st, st.query.len() > 0, 1700000000)
+        st.dial.query = st.query.clone()
+    }
     st.dial.g = g
     let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
     let _ = st.dial.motion.step(g, m, 0, true)

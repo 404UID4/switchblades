@@ -5,9 +5,6 @@ namespace switchblade
 pub enum DialSkinKind { Glow, Outline }
 
 pub struct DialMetrics {
-    pub pill_width: f32 = 192.0
-    pub pill_height: f32 = 50.0
-    pub pill_label: f32 = 14.0
     pub hub: f32 = 62.0
     pub inner: f32 = 70.0
     pub edge: f32 = 114.0
@@ -36,9 +33,7 @@ pub struct DialMetrics {
 
 @budget(max_heap_allocs: 0)
 priv fn dial_valid(m: DialMetrics) -> bool {
-    m.pill_width >= 182.0 && m.pill_width <= 260.0 && m.pill_height >= 46.0 && m.pill_height <= 58.0
-        && m.pill_label >= 11.0 && m.pill_label <= 17.0
-        && m.hub >= 46.0 && m.hub + 3.0 <= m.inner && m.inner + 30.0 <= m.edge
+    m.hub >= 46.0 && m.hub + 3.0 <= m.inner && m.inner + 30.0 <= m.edge
         && m.edge <= m.raised && m.raised + 3.0 <= m.fan_inner
         && m.fan_inner + 26.0 <= m.fan_edge && m.fan_edge <= 176.0
         && m.span >= 66.0 && m.span <= 90.0 && m.gap >= 1.0 && m.gap <= 4.0
@@ -94,7 +89,6 @@ priv fn dial_skin(kind: DialSkinKind, th: Palette) -> DialSkin {
         .Glow => ()
         .Outline => {
             skin.m = DialMetrics {
-                pill_width: 208.0, pill_height: 46.0, pill_label: 13.0,
                 hub: 60.0, inner: 67.0, raised: 129.0, fan_inner: 136.0, fan_edge: 169.0,
                 corner: 5.0, gap: 3.0, span: 75.0, glow: 0.0, rim: 1.1, tick_count: 48, tick_major: 3, prompt: 12.0,
                 weight: 1, icon_weight: 0, value: 27.0, open_s: 0.14, select_s: 0.09, close_s: 0.1,

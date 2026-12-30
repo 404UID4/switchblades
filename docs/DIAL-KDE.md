@@ -4,7 +4,7 @@ On Fedora KDE Plasma Wayland, start the resident launcher with `switchblade --ba
 
 Approve the **Switchblade Dial (dedicated mouse button)** global shortcut in the Plasma dialog and keep its proposed **Ctrl+Shift+F9** assignment. When Switchblade asks you to test the binding, hold the selected button, move the pointer visibly, then release. The trial ends after 30 seconds. Switchblade restores the button if the trial fails and reports a reason on standard error. A new resident process or a change of button starts a new trial.
 
-After the binding is ready, tap for the pill or hold and move to choose a wedge. Pull outward for the second ring and release to choose an action. Type to search from the pill and press Escape to dismiss the dial. The ring fits within the current monitor's work area and maintains its pointer offset when positioned near an edge. The center, left, right and maximize actions target the foreground window captured when the gesture began.
+After the binding is ready, tap to open the wheel for a click, or hold and move to choose a wedge. Pull outward for the second ring and release to choose an action. Type to search from the wheel and press Escape to dismiss the dial. The ring fits within the current monitor's work area and maintains its pointer offset when positioned near an edge. The center, left, right and maximize actions target the foreground window captured when the gesture began.
 
 ## Requirements and diagnostics
 

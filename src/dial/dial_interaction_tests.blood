@@ -1,0 +1,114 @@
+/// Exercise the production panel event path, including deferred releases.
+namespace switchblade
+
+test "Mouse Dial shortcut opens the wheel with the mouse off and toggles closed" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        st.visible = false
+        st.dial.bound = 0
+        st.dial_config.button = 0
+        st.overrides.hotkeys = [UserHotkey { key: cmd_slug(SystemAction.OpenMouseDial), mac_keycode: 2, mods: MOD_ALT, label: "⌥D" }]
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
+        assert st.visible && st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
+        dial_test_event(mut st, mut vs, 7, KEY_LEFT.to_i32(), 0, 0, 110)
+        assert st.dial.g.slot == .Some(7)
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 120)
+        assert !st.visible && st.dial.g.phase == DialPhase.Closed
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 130)
+        dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 140)
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 150)
+        dial_update(mut st, mut vs, HostHandle { raw: 0 }, 300_000_000)
+        assert st.dial.g.phase == DialPhase.Closed && st.mode is ViewMode.Clipboard
+    }
+}
+
+test "Mouse Dial traversal skips unavailable targets in both rings and stops on an empty ring" {
+    let real = DialChoice { title: "Search", search: true }
+    let missing = DialChoice {}
+    let d = DialSession { items: [
+        DialItem {}, DialItem { primary: real.clone(), children: [missing.clone(), real.clone(), missing.clone()] },
+        DialItem {}, DialItem { primary: real, children: [missing.clone(), missing] },
+    ] }
+    let m = DialMetrics {}
+    dial_navigate(mut d, KEY_TAB, 0, m)
+    assert d.g.slot == .Some(1)
+    dial_navigate(mut d, KEY_DOWN, 0, m)
+    assert d.g.fan && d.g.action == .Some(1)
+    dial_navigate(mut d, KEY_LEFT, 0, m)
+    assert d.g.action == .Some(1)
+    dial_navigate(mut d, KEY_UP, 0, m)
+    dial_navigate(mut d, KEY_TAB, MOD_SHIFT, m)
+    assert d.g.slot == .Some(3) && !d.g.fan
+    dial_navigate(mut d, KEY_DOWN, 0, m)
+    assert !d.g.fan && d.g.action is .None
+    dial_navigate(mut d, KEY_RIGHT, 0, m)
+    assert d.g.slot == .Some(1)
+    d.items = [DialItem {}, DialItem {}]
+    dial_navigate(mut d, KEY_LEFT, 0, m)
+    assert d.g.slot is .None
+    assert dial_next([], .None, .None, true) is .None
+}
+
+test "Mouse Dial navigation takes ownership from a held press" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 25, 100)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 105)
+        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 25, 110)
+        assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot == .Some(0)
+        assert st.dial.g.serial == 0 && st.live.timers.items.len() == 0
+        dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 115)
+        assert !st.visible
+    }
+}
+
+test "Practice rehearses a primary, an outer action and cancellation without commands or editor changes" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        st.mode = .Settings
+        st.query = "mouse"
+        st.panel.settings.page = SettingsPage.MouseLauncher { editor: DialSettingsState { slot: 4 } }
+        let saved = dial_encode(st.dial_config)
+        for run: u64 in 0..4 {
+            app_begin_event_batch(mut st)
+            dial_start_practice(mut st)
+            assert app_footer_announcement(mut st).contains("Practice")
+            // The release of Try Dial itself, launcher edits and a global trigger are inert.
+            dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 110)
+            dial_test_event(mut st, mut vs, 8, 0, 'x', 0, 111)
+            dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, 0, 112)
+            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 75, 113)
+            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 75, 114)
+            assert st.dial.practice && st.dial.g.slot is .None
+            if run == 0 {
+                dial_test_event(mut st, mut vs, 4, 6000, 3680, 0, 120)
+                dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 130)
+                assert st.overlay.toast == "Would start a 25m timer"
+            } else if run == 1 {
+                dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 120)
+                dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 122)
+                dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 124)
+                dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 130)
+                assert st.overlay.toast == "Would run Clipboard · Paste Deck"
+            } else if run == 2 {
+                dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 130)
+                assert st.overlay.toast == "Practice canceled"
+            } else {
+                dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 120)
+                dial_test_event(mut st, mut vs, 5, 6000, 3680, 0, 130)
+                assert st.overlay.toast == "Practice canceled"
+            }
+            let announcement = app_footer_announcement(mut st)
+            assert announcement == st.overlay.toast
+            dial_update(mut st, mut vs, HostHandle { raw: 0 }, 400_000_000)
+            assert !st.dial.practice && st.dial.g.phase == DialPhase.Closed
+            assert st.visible && st.mode is ViewMode.Settings && st.query == "mouse"
+            assert st.panel.settings.page is SettingsPage.MouseLauncher { editor } && editor.slot == 4
+            assert !st.overlay.paste_deck.open && st.live.timers.items.len() == 0
+            assert dial_encode(st.dial_config) == saved
+        }
+    }
+}

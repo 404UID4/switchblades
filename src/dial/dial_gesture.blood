@@ -6,7 +6,7 @@ priv const DIAL_DRAG_PT: f32 = 6.0
 priv const DIAL_RETREAT_PT: f32 = 12.0
 
 @derive(Eq, Copy)
-pub enum DialPhase { Closed, Pending, Pill, Wheel, Closing }
+pub enum DialPhase { Closed, Pending, Wheel, Closing }
 
 @derive(Eq, Copy)
 pub enum DialOutcome { Keep, Commit, Cancel }
@@ -20,7 +20,6 @@ pub struct DialGesture {
     pub origin_y: f32 = 0.0
     pub moved: bool = false
     pub local: bool = false
-    pub from_pill: bool = false
     pub slot: Option<u64> = .None
     pub fan: bool = false
     pub action: Option<u64> = .None
@@ -42,32 +41,23 @@ pub fn DialGesture.open_if_held(mut g: DialGesture, now: u64) {
 }
 
 @budget(max_heap_allocs: 0)
-pub fn DialGesture.local_down(mut g: DialGesture, m: DialMetrics, x: f32, y: f32) -> DialOutcome {
-    if g.serial != 0 || g.phase is DialPhase.Closing { return .Keep }
-    g.from_pill = g.phase is DialPhase.Pill
-    if g.from_pill {
-        let end = std.num.max(0.0, x.abs() - (m.pill_width - m.pill_height) * 0.5)
-        if end * end + y * y > m.pill_height * m.pill_height * 0.25 { return .Cancel }
-    }
-    g.phase = .Wheel
-    g.local = true
-    g.moved = false
-    g.origin_x = x
-    g.origin_y = y
-    .Keep
+pub fn DialGesture.local_down(mut g: DialGesture) {
+    if g.phase is DialPhase.Wheel && g.serial == 0 { g.local = true }
 }
 
 /// Slight radial hysteresis lets a user sweep between child actions without losing the parent.
 /// The gap between tiles is a forgiving angular target, but the hub and outside ring cancel.
 @budget(max_heap_allocs: 0)
 pub fn DialGesture.point(mut g: DialGesture, p: DialMotion, m: DialMetrics, x: f32, y: f32) {
-    let dx = x - g.origin_x
-    let dy = y - g.origin_y
-    if dx * dx + dy * dy >= DIAL_DRAG_PT * DIAL_DRAG_PT { g.moved = true }
-    if g.phase is DialPhase.Pending && g.moved { g.phase = .Wheel }
+    // A clamped edge can put the press over a wedge. Arm it only after deliberate travel.
+    if g.serial != 0 && !g.moved {
+        let dx = x - g.origin_x
+        let dy = y - g.origin_y
+        if dx * dx + dy * dy < DIAL_DRAG_PT * DIAL_DRAG_PT { return () }
+        g.moved = true
+        g.phase = .Wheel
+    }
     if !(g.phase is DialPhase.Wheel) { return () }
-    // A clamped display edge can put the original press outside the center.
-    if !g.moved && (g.serial != 0 || g.from_pill) { return () }
     let r = std.f32.sqrt(x * x + y * y)
     if !(r >= m.inner - 4.0 && r <= m.fan_edge + 12.0) {
         g.clear_pick()
@@ -78,10 +68,10 @@ pub fn DialGesture.point(mut g: DialGesture, p: DialMotion, m: DialMetrics, x: f
     g.action = .None
     if r < m.fan_inner - (if g.fan { DIAL_RETREAT_PT } else { 2.0 }) {
         g.fan = false
-        g.slot = .Some(dial_direction(p, m, t))
+        g.slot = .Some(dial_direction(p, t))
         return ()
     }
-    let slot = g.slot ?? dial_direction(p, m, t)
+    let slot = g.slot ?? dial_direction(p, t)
     g.slot = .Some(slot)
     g.fan = true
     let fan = dial_fan(m, slot, 0)
@@ -96,11 +86,8 @@ pub fn DialGesture.release(mut g: DialGesture, serial: u32, now: u64) -> DialOut
     g.serial = 0
     g.local = false
     if g.phase is DialPhase.Pending {
-        g.phase = .Pill
-        return .Keep
-    }
-    if g.from_pill && !g.moved {
-        g.from_pill = false
+        // A short tap leaves the wheel open for a separate click or key selection.
+        g.phase = .Wheel
         return .Keep
     }
     if g.slot is .None || (g.fan && g.action is .None) { .Cancel } else { .Commit }

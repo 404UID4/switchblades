@@ -35,6 +35,8 @@ priv const DIAL_CONTROL_SLOTS: u64 = 6
 priv const DIAL_CONTROL_FIELDS: u64 = DIAL_CONTROL_SLOTS + DIAL_SLOT_COUNT
 priv const DIAL_CONTROL_MOVE: u64 = DIAL_CONTROL_FIELDS + 1 + DIAL_ACTION_COUNT
 priv const DIAL_CONTROL_RESET: u64 = DIAL_CONTROL_MOVE + 2
+priv const DIAL_CONTROL_TRY: u64 = DIAL_CONTROL_RESET + 1
+priv const DIAL_CONTROL_COUNT: u64 = DIAL_CONTROL_TRY + 1
 
 priv fn dial_picker_scope(i: u64) -> DialPickerScope {
     match i { 1 => .Apps, 2 => .Files, 3 => .Commands, _ => .All }
@@ -174,10 +176,9 @@ priv fn app_dial_settings_key(mut st: LauncherState, host: HostHandle, editor: D
     } else if key == KEY_RETURN || key == ' ' {
         app_dial_editor_activate(mut st, editor, editor.control, now_ns)
     } else if key == KEY_TAB || key == KEY_LEFT || key == KEY_RIGHT {
-        let n = DIAL_CONTROL_RESET + 1
-        let dir = if mods.shift || key == KEY_LEFT { n - 1 } else { 1 }
+        let dir = if mods.shift || key == KEY_LEFT { DIAL_CONTROL_COUNT - 1 } else { 1 }
         let ed = editor.clone()
-        ed.control = (ed.control + dir) % n
+        ed.control = (ed.control + dir) % DIAL_CONTROL_COUNT
         app_dial_editor_put(mut st, ed)
     }
 }
@@ -199,7 +200,7 @@ priv fn app_dial_settings_click(mut st: LauncherState, editor: DialSettingsState
             if hit_test_list_row(lv, px, py, picker.scroll) is .Some(i) { app_dial_picker_select(mut st, editor, picker, i, now_ns) }
         }
     } else {
-        for i: u64 in 0..(DIAL_CONTROL_RESET + 1) {
+        for i: u64 in 0..DIAL_CONTROL_COUNT {
             if hit_test_rect(dial_editor_control_rect(i), 0.0, px, py) { return app_dial_editor_activate(mut st, editor, i, now_ns) }
         }
         if dial_editor_preview_hit(st, editor.slot, px, py) is .Some(i) { app_dial_editor_activate(mut st, editor, i, now_ns) }
@@ -250,6 +251,7 @@ priv fn app_dial_picker_select(mut st: LauncherState, editor: DialSettingsState,
 }
 
 priv fn app_dial_editor_activate(mut st: LauncherState, editor: DialSettingsState, control: u64, now_ns: u64) needs { Store, std.sys.Fs } {
+    if control == DIAL_CONTROL_TRY { return dial_start_practice(mut st) }
     let ed = editor.clone()
     ed.control = control
     let cfg = st.dial_config.clone()

@@ -9,7 +9,6 @@ priv fn dial_speak(mut d: DialSession, hint: str) -> str {
 }
 
 priv fn dial_announcement(mut d: DialSession) -> str {
-    if d.g.phase is DialPhase.Pill { return dial_speak(mut d, "Mouse Dial. Press Space to open.") }
     if !(d.g.phase is DialPhase.Wheel) { return "" }
     if d.g.slot is .Some(i) && i < d.items.len() {
         if d.g.action is .Some(a) && a < d.items[i].children.len() {
@@ -21,6 +20,7 @@ priv fn dial_announcement(mut d: DialSession) -> str {
         let hint = d.items[i].primary.hint.clone()
         return dial_speak(mut d, hint)
     }
+    if d.practice { return dial_speak(mut d, "Practice. Actions are disabled. Escape returns to Settings.") }
     dial_speak(mut d, "Mouse Dial. Type to search, or use arrow keys to choose a tool.")
 }
 
@@ -33,13 +33,14 @@ priv fn dial_inspect_rect(s: DialSector) -> ui.Rect {
 priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
     let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
     let g = st.dial.g
-    if !(g.phase is DialPhase.Wheel) {
-        els.push(UiElement { ref_id: "dial:pill", role: .Pill, label: "Mouse Dial", shortcut: "Space",
-            rect: dial_rect(DIAL_CX, DIAL_CY, m.pill_width, m.pill_height) })
-        return ()
+    if g.phase is DialPhase.Closing { return () }
+    if st.dial.practice {
+        els.push(UiElement { ref_id: "dial:practice", role: .SectionHeader, label: "Practice · Actions are disabled",
+            rect: dial_rect(DIAL_CX, 22.0, 210.0, 27.0) })
+    } else {
+        els.push(UiElement { ref_id: "dial:query", role: .SearchBox, label: "Search", value: ui_redacted_query(st, redact),
+            rect: dial_rect(DIAL_CX, DIAL_CY, m.hub * 1.5, m.hub * 0.7) })
     }
-    els.push(UiElement { ref_id: "dial:query", role: .SearchBox, label: "Search", value: ui_redacted_query(st, redact),
-        rect: dial_rect(DIAL_CX, DIAL_CY, m.hub * 1.5, m.hub * 0.7) })
     for i: u64 in 0..st.dial.items.len() {
         let item = st.dial.items[i]
         if item.primary.title.is_empty() { continue }

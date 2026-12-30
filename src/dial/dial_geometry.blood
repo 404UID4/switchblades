@@ -1,16 +1,21 @@
 /// Clockwise turns from twelve o'clock. Adjacent sectors share their moving boundary.
-/// A spring per boundary lets a second sweep retarget without restarting the dial.
 namespace switchblade
 
 priv const DIAL_CX: f32 = PANEL_W * 0.5
 priv const DIAL_CY: f32 = PANEL_H * 0.5
+priv const DIAL_SLOT_WIDTH: f32 = 0.125
+// A boundary may travel 19.5 degrees, keeping it at least 3 degrees from each neighboring bearing.
+priv const DIAL_MAX_GROWTH_DEG: f32 = 39.0
+priv const DIAL_MAX_SHIFT: f32 = 0.5 * DIAL_MAX_GROWTH_DEG / 360.0
+priv const DIAL_REST_LAYOUT: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 priv const DIAL_REST: ui.motion.Value = ui.motion.Value { x: 0.0, v: 0.0, to: 0.0 }
 
 pub struct DialMotion {
     pub time_ns: u64 = 0
     pub opening: ui.motion.Value = DIAL_REST
     pub reveal: ui.motion.Value = DIAL_REST
-    pub shift: [ui.motion.Value; 8] = [DIAL_REST, DIAL_REST, DIAL_REST, DIAL_REST, DIAL_REST, DIAL_REST, DIAL_REST, DIAL_REST]
+    shift: [f32; 8] = DIAL_REST_LAYOUT
+    lead: [f32; 8] = DIAL_REST_LAYOUT
 }
 
 @derive(Copy)
@@ -25,11 +30,42 @@ pub struct DialSector {
 priv fn dial_wrap(t: f32) -> f32 { t - std.f32.floor(t) }
 
 @budget(max_heap_allocs: 0)
-priv fn dial_target(i: u64, selected: Option<u64>, m: DialMetrics) -> f32 {
-    let slot = selected ?? return 0.0
-    // At 84 degrees the eight spans are 84, 56, 40, 30, 24, 30, 40, 56.
+priv fn dial_growth(m: DialMetrics) -> f32 {
+    std.num.min(m.span - 45.0, DIAL_MAX_GROWTH_DEG) / 360.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_target_layout(selected: Option<u64>, m: DialMetrics) -> [f32; 8] {
+    let slot = selected ?? return DIAL_REST_LAYOUT
     let offsets: [f32; 8] = [-19.5, 19.5, 30.5, 25.5, 10.5, -10.5, -25.5, -30.5]
-    offsets[(i + 8 - slot) % 8] * (m.span - 45.0) / (39.0 * 360.0)
+    let scale = dial_growth(m) / DIAL_MAX_GROWTH_DEG
+    let target = DIAL_REST_LAYOUT
+    for i: u64 in 0..DIAL_SLOT_COUNT {
+        target[(i + slot) % DIAL_SLOT_COUNT] = std.num.clamp(offsets[i] * scale, -DIAL_MAX_SHIFT, DIAL_MAX_SHIFT)
+    }
+    target
+}
+
+/// Two cascaded exponential filters give the critically damped spring response.
+/// Shared weights blend whole layouts, preserving the bearing clearance and wedge widths on retarget.
+@budget(max_heap_allocs: 0)
+priv fn dial_advance_layout(mut p: DialMotion, target: [f32; 8], duration: f32, dt: f32, snap: bool) -> bool {
+    if !snap {
+        let elapsed = dt * ui.motion.omega(ui.motion.Spring { duration, bounce: 0.0 })
+        let keep = (-elapsed).exp()
+        let from_lead = elapsed * keep
+        let from_target = std.num.max(0.0, 1.0 - keep - from_lead)
+        let moving = false
+        for i: u64 in 0..DIAL_SLOT_COUNT {
+            p.shift[i] += (p.lead[i] - p.shift[i]) * from_lead + (target[i] - p.shift[i]) * from_target
+            p.lead[i] += (target[i] - p.lead[i]) * (1.0 - keep)
+            if (p.shift[i] - target[i]).abs() >= 0.0001 || (p.lead[i] - target[i]).abs() >= 0.0001 { moving = true }
+        }
+        if moving { return true }
+    }
+    p.shift = target
+    p.lead = target
+    false
 }
 
 @budget(max_heap_allocs: 0)
@@ -43,38 +79,40 @@ priv fn dial_advance(mut v: ui.motion.Value, target: f32, duration: f32, dt: f32
 pub fn DialMotion.step(mut p: DialMotion, g: DialGesture, m: DialMetrics, t_ns: u64, snap: bool) -> bool {
     let dt = if p.time_ns == 0 || t_ns <= p.time_ns { 0.0 } else { std.num.min(0.033, (t_ns - p.time_ns).to_f32() * 0.000000001) }
     p.time_ns = t_ns
-    let opened = g.phase is DialPhase.Wheel
+    let opened = g.phase is DialPhase.Pending | DialPhase.Wheel
     let moving = dial_advance(mut p.opening, if opened { 1.0 } else { 0.0 }, if opened { m.open_s } else { m.close_s }, dt, snap)
     if dial_advance(mut p.reveal, if g.fan && opened { 1.0 } else { 0.0 }, m.select_s, dt, snap) { moving = true }
-    for i: u64 in 0..8 {
-        if dial_advance(mut p.shift[i], dial_target(i, g.slot, m), m.select_s, dt, snap) { moving = true }
-    }
+    if dial_advance_layout(mut p, dial_target_layout(g.slot, m), m.select_s, dt, snap) { moving = true }
     moving
 }
 
 @budget(max_heap_allocs: 0)
+priv fn dial_boundary(p: DialMotion, i: u64) -> f32 {
+    i.to_f32() * DIAL_SLOT_WIDTH + p.shift[i % DIAL_SLOT_COUNT]
+}
+
+@budget(max_heap_allocs: 0)
 priv fn dial_sector(p: DialMotion, m: DialMetrics, slot: u64) -> DialSector {
-    let delta = p.shift[slot].x
-    let span = 0.125 + p.shift[(slot + 1) % 8].x - delta
-    let amount = (span - 0.125) / (m.span / 360.0 - 0.125)
+    let start = dial_boundary(p, slot)
+    let span = dial_boundary(p, slot + 1) - start
+    let amount = std.num.clamp((span - DIAL_SLOT_WIDTH) / dial_growth(m), -21.0 / DIAL_MAX_GROWTH_DEG, 1.0)
     let rise = if amount >= 0.0 { amount * (m.raised - m.edge) } else { amount * 27.0 }
-    DialSector { start: slot.to_f32() * 0.125 + delta, span, inner: m.inner, edge: m.edge + rise }
+    DialSector { start, span, inner: m.inner, edge: m.edge + rise }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn dial_fan(m: DialMetrics, slot: u64, action: u64) -> DialSector {
     let span = m.span / 360.0
-    let start = (slot.to_f32() + 0.5) * 0.125 - 0.5 * span
+    let start = (slot.to_f32() + 0.5) * DIAL_SLOT_WIDTH - 0.5 * span
     DialSector { start: start + action.to_f32() * span / 3.0, span: span / 3.0, inner: m.fan_inner, edge: m.fan_edge }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn dial_direction(p: DialMotion, m: DialMetrics, t: f32) -> u64 {
-    for i: u64 in 0..8 {
-        let s = dial_sector(p, m, i)
-        if dial_wrap(t - s.start) < s.span { return i }
-    }
-    std.num.min(7, (dial_wrap(t) * 8.0).to_u64())
+priv fn dial_direction(p: DialMotion, t: f32) -> u64 {
+    // Between fixed bearings, only the shared boundary between them can change the hit.
+    let turn = dial_wrap(t)
+    let boundary = ((turn + DIAL_SLOT_WIDTH * 0.5) / DIAL_SLOT_WIDTH).to_u64()
+    if turn < dial_boundary(p, boundary) { (boundary + DIAL_SLOT_COUNT - 1) % DIAL_SLOT_COUNT } else { boundary % DIAL_SLOT_COUNT }
 }
 
 @budget(max_heap_allocs: 0)

@@ -33,7 +33,7 @@ test "Mouse Dial has eight continuous sectors and three reachable actions in bot
                 let s = dial_sector(p, m, j)
                 sum += s.span
                 assert s.span > 0.05 && s.edge > s.inner
-                assert dial_direction(p, m, s.start + s.span * 0.5) == j
+                assert dial_direction(p, s.start + s.span * 0.5) == j
             }
             assert (sum - 1.0).abs() < 0.0001
             for a: u64 in 0..3 {
@@ -58,11 +58,12 @@ test "Mouse Dial quick tap, clamped press and unmatched releases cannot select a
     let m = DialMetrics {}
     g.point(DialMotion {}, m, 90.0, 0.0)
     assert g.release(4, 1001) == DialOutcome.Keep && g.serial == 5
-    assert g.release(5, 1002) == DialOutcome.Keep && g.phase == DialPhase.Pill
-    assert g.local_down(m, 89.0, 0.0) == DialOutcome.Keep
-    g.point(DialMotion {}, m, 89.0, 0.0)
-    assert g.release(0, 1100) == DialOutcome.Keep && g.phase == DialPhase.Wheel
+    assert g.release(5, 1002) == DialOutcome.Keep && g.phase == DialPhase.Wheel
     assert g.slot is .None
+    assert g.release(5, 1003) == DialOutcome.Keep
+    g.local_down()
+    g.point(DialMotion {}, m, 89.0, 0.0)
+    assert g.release(0, 1100) == DialOutcome.Commit
     g = DialGesture { phase: .Pending, down_ns: 5, serial: 1 }
     assert g.release(1, 5 + DIAL_HOLD_NS) == DialOutcome.Cancel
     assert g.release(1, 6 + DIAL_HOLD_NS) == DialOutcome.Keep
@@ -72,7 +73,7 @@ test "Mouse Dial quick tap, clamped press and unmatched releases cannot select a
     assert dial_signed(65535) == -1.0 && dial_signed(32768) == -32768.0
 }
 
-test "Mouse Dial commits one focus timer for a rapid gesture and ignores duplicate releases" {
+test "Mouse Dial commits one timer for a rapid gesture and ignores duplicate releases" {
     provide { std.sys.Host } {
         provide { AppTest } {
             let st = dial_fixture()
@@ -119,7 +120,7 @@ test "Mouse Dial typing disarms a held press and a changed result never executes
     }
 }
 
-test "Mouse Dial cancellation, pill click, primary and outer action use the panel event path" {
+test "Mouse Dial cancellation, tap, primary and outer action use the panel event path" {
     provide { std.sys.Host } {
         provide { AppTest } {
             let host = HostHandle { raw: 0 }
@@ -130,10 +131,7 @@ test "Mouse Dial cancellation, pill click, primary and outer action use the pane
             assert !st.visible && st.dial.g.phase == DialPhase.Closed
             dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 42, 120)
             dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 42, 130)
-            assert st.dial.g.phase == DialPhase.Pill
-            dial_test_event(mut st, mut vs, 4, 6000, 3680, 0, 140)
-            dial_test_event(mut st, mut vs, 5, 6000, 3680, 0, 150)
-            assert st.dial.g.phase == DialPhase.Wheel
+            assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
             dial_test_event(mut st, mut vs, 3, 6640, 2240, 0, 160)
             assert st.dial.g.slot == .Some(0)
             dial_test_event(mut st, mut vs, 4, 6960, 1376, 0, 170)
@@ -153,8 +151,8 @@ test "Mouse Dial keyboard navigation, typing, blur and a second press each retai
         let host = HostHandle { raw: 0 }
         dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 1, 1)
         dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 1, 2)
-        assert st.dial.g.phase == DialPhase.Pill
-        assert app_footer_announcement(mut st).contains("Space")
+        assert st.dial.g.phase == DialPhase.Wheel
+        assert app_footer_announcement(mut st).contains("arrow keys")
         assert app_footer_announcement(mut st).is_empty()
         dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 2, 3)
         dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 1, 4)
@@ -163,7 +161,6 @@ test "Mouse Dial keyboard navigation, typing, blur and a second press each retai
         st.dirty = false
         dial_update(mut st, mut vs, host, 3 + DIAL_HOLD_NS)
         assert st.dirty && st.dial.g.phase == DialPhase.Wheel && st.dial.motion.opening.x == 1.0
-        dial_test_event(mut st, mut vs, 7, ' ', 0, 0, 200000000)
         dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 200000001)
         dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 200000002)
         dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 200000003)

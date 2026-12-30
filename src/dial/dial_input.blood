@@ -25,7 +25,7 @@ priv fn dial_global(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     if st.dial.bound == 0 { return () }
     if ev.a == DIAL_CALIBRATED || ev.a == DIAL_BIND_FAILED {
         st.dial.status = if ev.a == DIAL_CALIBRATED { "Ready" } else { "Binding unavailable" }
-        if ev.a == DIAL_BIND_FAILED && !(st.dial.g.phase is DialPhase.Closed) { app_hide(mut st, host) }
+        if ev.a == DIAL_BIND_FAILED && st.dial.g.serial != 0 { app_hide(mut st, host) }
         st.dirty = true
         return ()
     }
@@ -34,7 +34,7 @@ priv fn dial_global(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     let edge_ns = if ev.t_ns > 0 { ev.t_ns } else { now_ns }
     if ev.a == DIAL_PRESS && ev.mods != 0 {
         if st.dial.g.serial == ev.mods { return () }
-        if st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || st.mode is ViewMode.Onboarding
+        if st.dial.practice || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || st.mode is ViewMode.Onboarding
             || snip_editor_open(st) || template_form_open(st) || st.overlay.ql_editor.editing || alias_editor_open(st)
             || win_layout_editor_open(st) || emoji_combo_editor_open(st) || st.input.active_arg is .Some {
             let _ = Panel.dial_panel(host, false)
@@ -60,42 +60,24 @@ priv fn dial_global(mut st: LauncherState, mut vs: LauncherViewState, host: Host
 priv const DIAL_QUERY_MAX: u64 = 1024
 
 priv fn dial_insert(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, text: str) needs { AppServices, std.sys.Clock, std.sys.Random } {
-    if text == " " && st.query.is_empty() {
-        st.dial.g = DialGesture { phase: .Wheel }
-        st.dirty = true
-    } else if ti_insert_capped(st.query, st.input.query_cursor, st.input.query_anchor, text, DIAL_QUERY_MAX) is .Some((q, c, a)) {
+    if text == " " && st.query.is_empty() { return () }
+    if ti_insert_capped(st.query, st.input.query_cursor, st.input.query_anchor, text, DIAL_QUERY_MAX) is .Some((q, c, a)) {
         app_commit_query_edit(mut st, mut vs, host, (q, c, a))
     }
 }
 
 priv fn dial_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock, std.sys.Random } {
-    if key == KEY_ESCAPE { return app_hide(mut st, host) }
-    if key == ' ' && st.query.len() == 0 {
-        st.dial.g = DialGesture { phase: .Wheel }
-    } else if key == KEY_RETURN {
-        if st.dial.g.phase is DialPhase.Pill { st.dial.g.phase = .Wheel }
-        else {
-            if st.dial.g.slot is .None && !st.query.is_empty() && st.dial.items.len() > 0 && st.dial.items[0].primary.enabled() {
-                st.dial.g.slot = .Some(0)
-            }
-            if st.dial.g.slot is .Some { dial_finish(mut st, host, .Commit, now_ns) }
+    if key == KEY_ESCAPE { return dial_finish(mut st, host, .Cancel, now_ns) }
+    if key == KEY_RETURN {
+        if st.dial.g.slot is .None && !st.dial.query.is_empty() {
+            st.dial.g.slot = dial_next(st.dial.items, .None, .None, true)
         }
-    } else if key == KEY_LEFT || key == KEY_RIGHT || key == KEY_TAB {
-        let forward = key == KEY_RIGHT || (key == KEY_TAB && (mods & MOD_SHIFT) == 0)
-        st.dial.g.phase = .Wheel
-        if st.dial.g.fan {
-            let at = st.dial.g.action ?? 1
-            st.dial.g.action = .Some((at + (if forward { 1 } else { 2 })) % 3)
-        } else {
-            let at = st.dial.g.slot ?? (if forward { 7u64 } else { 0u64 })
-            st.dial.g.slot = .Some((at + (if forward { 1 } else { 7 })) % 8)
-        }
-    } else if key == KEY_DOWN && st.dial.g.slot is .Some {
-        st.dial.g.fan = true
-        st.dial.g.action = .Some(0)
-    } else if key == KEY_UP {
-        st.dial.g.fan = false
-        st.dial.g.action = .None
+        if dial_selected(st.dial) is .Some(choice) && choice.enabled() { dial_finish(mut st, host, .Commit, now_ns) }
+    } else if key == KEY_LEFT || key == KEY_RIGHT || key == KEY_TAB || key == KEY_UP || key == KEY_DOWN {
+        let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
+        dial_navigate(mut st.dial, key, mods, m)
+    } else if st.dial.practice {
+        return ()
     } else if key == KEY_BACKSPACE || key == KEY_DELETE || (key == 'v' && (mods & (MOD_CTRL | MOD_CMD)) != 0) {
         let edit = ti_field_key(mut st, host, st.query, st.input.query_cursor, st.input.query_anchor,
             DIAL_QUERY_MAX, key, KeyMods.from_bits(mods), now_ns)
@@ -115,6 +97,13 @@ priv fn dial_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     }
     if st.dial.g.phase is DialPhase.Closed { return false }
     if kind is HostEventKind.Blur | HostEventKind.Hotkey {
+        if kind is HostEventKind.Hotkey && ev.a >= HOTKEY_CUSTOM_BASE.to_i32() {
+            let slot = ev.a.to_u64() - HOTKEY_CUSTOM_BASE
+            if slot < st.overrides.hotkeys.len() && st.overrides.hotkeys[slot].key == cmd_slug(SystemAction.OpenMouseDial) {
+                dial_finish(mut st, host, .Cancel, now_ns)
+                return true
+            }
+        }
         app_hide(mut st, host)
         return kind is HostEventKind.Blur
     }
@@ -129,15 +118,18 @@ priv fn dial_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
         if st.dial.g.serial != 0 { return true }
         let x = ev.a.to_f32() / 16.0 - DIAL_CX
         let y = ev.b.to_f32() / 16.0 - DIAL_CY
-        if kind is HostEventKind.Down && st.dial.g.local_down(dial_skin(st.dial_config.skin, app_effective_palette(st)).m, x, y) is DialOutcome.Cancel {
-            app_hide(mut st, host)
-            return true
-        }
+        if kind is HostEventKind.Down { st.dial.g.local_down() }
+        if kind is HostEventKind.Up && !st.dial.g.local { return true }
         dial_point_event(mut st, x, y)
         if kind is HostEventKind.Up {
             let outcome = st.dial.g.release(0, now_ns)
             dial_finish(mut st, host, outcome, now_ns)
         }
+        return true
+    }
+    if st.dial.practice {
+        if kind is HostEventKind.Key && ev.a >= 0 { dial_key(mut st, mut vs, host, ev.a.to_u32(), ev.mods, now_ns) }
+        if kind is HostEventKind.Preedit | HostEventKind.Commit { let _ = host_tr_ime_text(host, kind is HostEventKind.Commit, ev.mods) }
         return true
     }
     if kind is HostEventKind.Key && ev.a >= 0 {

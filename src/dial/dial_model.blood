@@ -30,8 +30,7 @@ pub struct DialSession {
     pub query: str = ""
     pub search_hint: str = ""
     pub announced: str = ""
-    pub last_title: str = "Focus"
-    pub last_symbol: str = "timer"
+    pub practice: bool = false
 }
 
 pub fn DialChoice.enabled(c: DialChoice) -> bool { c.search || c.row is .Some }

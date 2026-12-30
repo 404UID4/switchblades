@@ -6,7 +6,7 @@ priv const DIAL_EDITOR_W: f32 = PANEL_W - SPINE_X - DIAL_EDITOR_R
 priv const DIAL_EDITOR_CX: f32 = 190.0
 priv const DIAL_EDITOR_CY: f32 = 247.0
 priv const DIAL_EDITOR_SCALE: f32 = 0.65
-priv const DIAL_DIRECTIONS: [str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+priv const DIAL_DIRECTIONS: [str; 8] = ["NNE", "ENE", "ESE", "SSE", "SSW", "WSW", "WNW", "NNW"]
 priv const DIAL_FIELD_LABELS: [str; 4] = ["Primary", "Outer Left", "Outer Center", "Outer Right"]
 
 @budget(max_heap_allocs: 0)
@@ -16,7 +16,14 @@ priv fn dial_editor_control_rect(i: u64) -> ui.Rect {
     else if i < DIAL_CONTROL_FIELDS { ui.Rect.new(SPINE_X + (i - DIAL_CONTROL_SLOTS).to_f32() * 43.0, 378.0, 38.0, 27.0) }
     else if i < DIAL_CONTROL_MOVE { ui.Rect.new(DIAL_EDITOR_R, 156.0 + (i - DIAL_CONTROL_FIELDS).to_f32() * 51.0, DIAL_EDITOR_W, 44.0) }
     else if i < DIAL_CONTROL_RESET { ui.Rect.new(DIAL_EDITOR_R + (i - DIAL_CONTROL_MOVE).to_f32() * 148.0, 378.0, 142.0, 27.0) }
-    else { ui.Rect.new(PANEL_W - SPINE_X - 117.0, FOOTER_CAP_Y - 2.0, 117.0, 24.0) }
+    else {
+        let reset_w: f32 = 117.0
+        let try_w: f32 = 92.0
+        let gap: f32 = 8.0
+        let w = reset_w + gap + try_w
+        let (reset, try_dial) = ui.Rect.new(PANEL_W - SPINE_X - w, FOOTER_CAP_Y - 2.0, w, 24.0).split_left(reset_w, gap)
+        if i == DIAL_CONTROL_RESET { reset } else { try_dial }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -41,6 +48,7 @@ priv fn dial_editor_control_title(i: u64) -> str {
     else if i < DIAL_CONTROL_MOVE { DIAL_FIELD_LABELS[i - DIAL_CONTROL_FIELDS].clone() }
     else if i == DIAL_CONTROL_MOVE { "Move Left" }
     else if i == DIAL_CONTROL_MOVE + 1 { "Move Right" }
+    else if i == DIAL_CONTROL_TRY { "Try Dial" }
     else { "Reset Layout" }
 }
 
@@ -68,7 +76,7 @@ priv fn dial_editor_preview_hit(st: LauncherState, slot: u64, px: f32, py: f32) 
     let p = DialMotion {}
     let g = DialGesture { phase: .Wheel, slot: .Some(slot), fan: true }
     let _ = p.step(g, m, 0, true)
-    let hit = dial_direction(p, m, t)
+    let hit = dial_direction(p, t)
     let sector = dial_sector(p, m, hit)
     if r <= sector.edge { return .Some(DIAL_CONTROL_SLOTS + hit) }
     if r < m.fan_inner { return .None }
@@ -124,7 +132,7 @@ priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, edito
     dial_preview(mut vs, st, DIAL_EDITOR_CX, DIAL_EDITOR_CY, DIAL_EDITOR_SCALE, editor.slot)
     let item = dial_item(st, editor.slot, false, 0)
     view_text(mut vs, ui.Rect.new(DIAL_EDITOR_R, 127.0, DIAL_EDITOR_W, 23.0), clip, item.primary.title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title)
-    for i: u64 in 0..(DIAL_CONTROL_RESET + 1) {
+    for i: u64 in 0..DIAL_CONTROL_COUNT {
         let r = dial_editor_control_rect(i)
         let label = dial_editor_control_title(i)
         let focused = editor.control == i
@@ -140,6 +148,12 @@ priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, edito
                 dial_editor_field_value(item, i - DIAL_CONTROL_FIELDS), size: TYPE_LABEL, align: 2, weight: 1, ink: Ink.Title)
             view_emit_icon(mut vs, ui.Rect.new(text.right() - 10.0, r.y + 17.0, 10.0, 10.0), clip,
                 "chevron.right", ICON_SF_SYMBOL, 1, 9.0, IconTint.Role { ink: Ink.Quiet, state: State.Rest })
+        } else if i == DIAL_CONTROL_TRY {
+            let hover = view_hovered(vs, r)
+            view_emit_header_pill(mut vs, r, HeaderPill { label, lead: PillLead.Symbol { name: "play.fill" },
+                fill: if hover { GlassTone.AccentActive } else { GlassTone.AccentFill },
+                rim: if focused || hover { GlassTone.AccentStrong } else { GlassTone.AccentRim },
+                ink: if hover { Ink.OnAccent } else { Ink.AccentSoft } }, clip)
         } else {
             view_emit_header_pill(mut vs, r, HeaderPill { label,
                 fill: if selected { GlassTone.AccentSubtle } else { GlassTone.Control },
@@ -147,8 +161,13 @@ priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, edito
                 ink: if selected || focused { Ink.Title } else { Ink.Quiet } }, clip)
         }
     }
-    let hint = if st.dial_config.button > 0 && (status == "" || status == "Ready") { "Hold the ${dial_button_title(st.dial_config.button)} mouse button to open" }
-        else if st.dial_config.button == 0 { "Choosing a button reserves it across all apps" } else { "" }
+    let mouse = if st.dial_config.button == 0 { "Choosing a button reserves it across apps" }
+        else if status == "" || status == "Ready" { "Tap or hold ${dial_button_title(st.dial_config.button)} to open" }
+        else { "" }
+    let hotkey = if OverrideStore.get_hotkey(st.overrides, cmd_slug(SystemAction.OpenMouseDial)) is .Some(hk) {
+        "Shortcut ${shortcut_text(st.platform, app_hotkey_label(st, hk.label))}"
+    } else { "Find “Open Mouse Dial” in Hotkeys" }
+    let hint = if mouse.len() > 0 { "$mouse · $hotkey" } else { hotkey }
     view_emit_footer_left(mut vs, FooterLeft { symbol: "cursorarrow.rays", label: hint }, st.overlay.toast, dial_editor_control_rect(DIAL_CONTROL_RESET).x, clip)
 }
 
@@ -175,7 +194,7 @@ priv fn ui_emit_dial_settings(st: LauncherState, vs: LauncherViewState, ed: Dial
     }
     let item = dial_item(st, ed.slot, false, 0)
     let conf = st.dial_config.slot(ed.slot)
-    for i: u64 in 0..(DIAL_CONTROL_RESET + 1) {
+    for i: u64 in 0..DIAL_CONTROL_COUNT {
         let r = dial_editor_control_rect(i)
         let value = ""
         if i >= DIAL_CONTROL_FIELDS && i < DIAL_CONTROL_MOVE {
@@ -183,7 +202,8 @@ priv fn ui_emit_dial_settings(st: LauncherState, vs: LauncherViewState, ed: Dial
             let custom = if field == 0 { conf.key.len() > 0 } else { conf.key.len() > 0 || conf.actions[field - 1].len() > 0 }
             value = if redact && custom { REDACTED_CLIP } else { dial_editor_field_value(item, field) }
         }
-        els.push(UiElement { ref_id: "settings:mouse:control:$i", role: UiRole.Button, label: dial_editor_control_title(i),
+        let ref_id = if i == DIAL_CONTROL_TRY { "settings:mouse:try" } else { "settings:mouse:control:$i" }
+        els.push(UiElement { ref_id, role: UiRole.Button, label: dial_editor_control_title(i),
             value, rect: r, selected: dial_editor_control_selected(st, ed, i), hovered: view_hovered(vs, r) })
     }
 }

@@ -1,0 +1,53 @@
+/// Keyboard navigation visits live targets without reordering the user's wedges.
+namespace switchblade
+
+/// A bounded sweep handles an empty ring, including a search with no matches.
+@budget(max_heap_allocs: 0)
+priv fn dial_next(items: Vec<DialItem>, parent: Option<u64>, from: Option<u64>, forward: bool) -> Option<u64> {
+    let count = items.len()
+    if parent is .Some(i) {
+        if i >= items.len() { return .None }
+        count = items[i].children.len()
+    }
+    if count == 0 { return .None }
+    let at = from ?? (if forward { count - 1 } else { 0 })
+    let step = if forward { 1 } else { count - 1 }
+    for _ in 0..count {
+        at = (at + step) % count
+        if parent is .Some(i) {
+            if items[i].children[at].enabled() { return .Some(at) }
+        } else if items[at].primary.enabled() { return .Some(at) }
+    }
+    .None
+}
+
+priv fn dial_navigate(mut d: DialSession, key: u32, mods: u32, m: DialMetrics) {
+    let g = d.g
+    let forward = key == KEY_RIGHT || (key == KEY_TAB && (mods & MOD_SHIFT) == 0)
+    if key == KEY_DOWN {
+        if g.fan || g.slot is .None { return () }
+        g.action = dial_next(d.items, g.slot, .None, true)
+        if g.action is .None { return () }
+        g.fan = true
+    } else if key == KEY_UP {
+        g.fan = false
+        g.action = .None
+    } else if g.fan {
+        g.action = dial_next(d.items, g.slot, g.action, forward)
+        g.fan = g.action is .Some
+    } else {
+        g.slot = dial_next(d.items, .None, g.slot, forward)
+    }
+    // Key selection takes ownership. A late release must not confirm it.
+    g.serial = 0
+    g.local = false
+    g.phase = .Wheel
+    if g.slot is .Some(i) {
+        g.turn = (i.to_f32() + 0.5) * DIAL_SLOT_WIDTH
+        if g.action is .Some(a) {
+            let sector = dial_fan(m, i, a)
+            g.turn = sector.start + sector.span * 0.5
+        }
+    }
+    d.g = g
+}

@@ -113,3 +113,30 @@ test "Mouse Dial Settings can assign a file with files excluded from Root, move 
         assert st.dial_config.button == 1 && st.dial_config.skin is DialSkinKind.Outline
     }
 }
+
+test "Try Dial opens practice by keyboard or click and preserves the layout and editor" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for keyboard in [true, false] {
+            let st = dial_settings_fixture(Platform.Linux)
+            let vs = LauncherViewState.new()
+            st.mode = ViewMode.Settings
+            st.query = "mouse dial"
+            st.panel.settings.page = SettingsPage.MouseLauncher { editor: DialSettingsState { slot: 3, control: DIAL_CONTROL_RESET } }
+            st.dial_config.skin = DialSkinKind.Outline
+            dial_assign(mut st.dial_config, 3, 0, "file:/sample/Meeting Notes.txt")
+            let saved = dial_encode(st.dial_config)
+            if keyboard {
+                app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 100)
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 101)
+            } else {
+                let r = dial_editor_control_rect(DIAL_CONTROL_TRY)
+                app_handle_mouse_down(mut st, mut vs, host, r.x + r.w * 0.5, r.y + r.h * 0.5, 0, 101)
+            }
+            assert st.dial.practice && st.dial.g.phase is DialPhase.Wheel
+            assert st.mode is ViewMode.Settings && st.query == "mouse dial" && dial_encode(st.dial_config) == saved
+            let control = if keyboard { DIAL_CONTROL_TRY } else { DIAL_CONTROL_RESET }
+            assert st.panel.settings.page is SettingsPage.MouseLauncher { editor } && editor.slot == 3 && editor.control == control && editor.picker is .None
+        }
+    }
+}

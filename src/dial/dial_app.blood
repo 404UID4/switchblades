@@ -14,25 +14,18 @@ priv fn dial_sync_binding(mut st: LauncherState, host: HostHandle) needs { Input
 }
 
 priv fn dial_clear(mut st: LauncherState) {
-    st.dial.g = DialGesture {}
-    st.dial.motion = DialMotion {}
-    st.dial.moving = false
-    st.dial.close_ns = 0
-    st.dial.items.clear()
-    st.dial.query = ""
-    st.dial.search_hint = ""
-    st.dial.announced = ""
+    st.dial = DialSession { bound: st.dial.bound, status: st.dial.status.clone() }
 }
 
 priv fn dial_detach(mut st: LauncherState, host: HostHandle) needs { Panel } {
     if st.dial.g.phase is DialPhase.Closed { return () }
+    if st.is_live() && !st.dial.practice { let _ = Panel.dial_panel(host, false) }
     dial_clear(mut st)
-    if st.is_live() { let _ = Panel.dial_panel(host, false) }
     st.dirty = true
 }
 
 priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, gesture: DialGesture, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    // The next press owns the host frame already. Clearing an older pill must
+    // The next press owns the host frame already. Clearing an older session must
     // not call the host's cancel hook on the newly captured button.
     if !(st.dial.g.phase is DialPhase.Closed) { dial_clear(mut st) }
     if !st.visible {
@@ -55,6 +48,26 @@ priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     st.dial.motion = DialMotion { time_ns: now_ns }
     st.dial.items = dial_items(st, false, now_epoch_s())
     st.dirty = true
+}
+
+/// Rehearsal stays on the editor page, with no desktop capture or launcher query.
+priv fn dial_start_practice(mut st: LauncherState) {
+    dial_clear(mut st)
+    st.dial.practice = true
+    st.dial.g.phase = .Wheel
+    st.dial.items = dial_items(st, false, 0)
+    st.dirty = true
+}
+
+priv fn dial_practice_result(d: DialSession, result: DialOutcome) -> str {
+    if !(result is DialOutcome.Commit) { return "Practice canceled" }
+    let choice = dial_selected(d) ?? return "Practice canceled"
+    if !choice.enabled() { return "Action unavailable" }
+    if choice.search { return "Would open Search" }
+    if d.g.fan { return "Would run ${choice.hint}" }
+    let row = choice.row ?? return "Action unavailable"
+    if row.kind is DisplayRowKind.Timer { return "Would start a ${row.title} timer" }
+    "Would run ${row.title}"
 }
 
 priv fn dial_refresh_query(mut st: LauncherState, now_s: i64) {
@@ -89,6 +102,7 @@ priv fn dial_resolve_choice(st: LauncherState, choice: DialChoice, slot: u64, no
 }
 
 priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.dial.practice { return dial_detach(mut st, host) }
     let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
     let slot = st.dial.g.slot ?? return app_hide(mut st, host)
     let row = dial_resolve_choice(st, choice, slot, now_epoch_s())
@@ -129,16 +143,21 @@ priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
 
 priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome, now_ns: u64) needs { AppServices, std.sys.Clock } {
     st.dirty = true
+    if st.dial.practice && !(result is DialOutcome.Keep) {
+        let message = dial_practice_result(st.dial, result)
+        dial_clear(mut st)
+        app_set_toast(mut st, message, now_ns)
+        st.overlay.feedback.announce = true
+        // Consume any key repeats or extra clicks already queued above the editor.
+        st.rt.stale_actions_in_batch = true
+        return ()
+    }
     match result {
         .Keep => ()
         .Cancel => app_hide(mut st, host)
         .Commit => {
             let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
             if !choice.enabled() { return app_hide(mut st, host) }
-            if st.query.len() == 0 && st.dial.g.slot is .Some(i) {
-                st.dial.last_title = st.dial.items[i].primary.title.clone()
-                st.dial.last_symbol = st.dial.items[i].symbol.clone()
-            }
             st.dial.g.phase = .Closing
             st.dial.g.serial = 0
             st.dial.g.local = false

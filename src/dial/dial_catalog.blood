@@ -24,7 +24,7 @@ priv const DIAL_BUILTINS: [DialBuiltin; 8] = [
         actions: ["cmd:copy_latest_download", "cmd:open_latest_download", "cmd:open_trash"], labels: ["Copy Latest", "Open Latest", "Trash"] },
     DialBuiltin { title: "Emoji", symbol: "face.smiling.inverse", key: "cmd:emoji",
         actions: ["cmd:gif", "cmd:pick_color", "cmd:screen_ocr"], labels: ["GIFs", "Pick Color", "Screen OCR"] },
-    DialBuiltin { title: "Focus", symbol: "timer", key: "dial:timer:25m",
+    DialBuiltin { title: "Timer", symbol: "timer", key: "dial:timer:25m",
         actions: ["dial:timer:5m", "cmd:timers", "dial:timer:45m"], labels: ["5 min", "Timers", "45 min"] },
     DialBuiltin { title: "Search", symbol: "magnifyingglass", key: DIAL_SEARCH_KEY,
         actions: ["cmd:dictionary", "cmd:calc_history", "cmd:edit_quicklinks"], labels: ["Dictionary", "Calc History", "Quicklinks"] },

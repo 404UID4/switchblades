@@ -473,7 +473,7 @@ priv fn ctl_dispatch_live(
             ctl_ok_json("{\"quitting\":true}")
         }
         ControlOp.Dial => {
-            dial_open(mut st, mut vs, host, DialGesture { phase: .Pill }, now_ns)
+            dial_open(mut st, mut vs, host, DialGesture { phase: .Wheel }, now_ns)
             ctl_ok_json("{\"visible\":true}")
         }
         ControlOp.Show => {

@@ -1,0 +1,95 @@
+namespace switchblade
+
+priv fn dial_assert_bearings(p: DialMotion, m: DialMetrics, g: DialGesture) {
+    for slot: u64 in 0..8 {
+        let s = dial_sector(p, m, slot)
+        let next = (slot + 1) % 8
+        let end = dial_sector(p, m, next).start + (if next == 0 { 1.0 } else { 0.0 })
+        let turn = (slot.to_f32() + 0.5) / 8.0
+        assert (s.start + s.span - end).abs() < 0.0001
+        assert s.span > 0.065 && s.edge > s.inner && s.edge < m.fan_inner
+        assert turn - s.start > 2.9 / 360.0 && end - turn > 2.9 / 360.0
+        assert dial_direction(p, end - 0.0001) == slot
+        assert dial_direction(p, end + 0.0001) == next
+        let (x, y) = dial_point(turn, m.inner + 8.0)
+        let probe = g
+        probe.point(p, m, x, y)
+        assert probe.slot == .Some(slot) && !probe.fan
+    }
+}
+
+test "Mouse Dial retains all eight bearings and the selected span in reduced motion" {
+    for kind in [DialSkinKind.Glow, DialSkinKind.Outline] {
+        let m = dial_skin(kind, Palette { mode: .Light }).m
+        let p = DialMotion {}
+        let g = DialGesture { phase: .Wheel }
+        dial_assert_bearings(p, m, g)
+        for slot: u64 in 0..8 {
+            g.slot = .Some(slot)
+            assert !p.step(g, m, 1, true)
+            let selected = dial_sector(p, m, slot)
+            assert (selected.span * 360.0 - m.span).abs() < 0.001
+            assert (selected.edge - m.raised).abs() < 0.001
+            dial_assert_bearings(p, m, g)
+        }
+        g.clear_pick()
+        assert !p.step(g, m, 1, true)
+        for slot: u64 in 0..8 {
+            assert dial_sector(p, m, slot).span == 0.125
+        }
+    }
+}
+
+test "Mouse Dial opens on press and expands without moving its bearings" {
+    for kind in [DialSkinKind.Glow, DialSkinKind.Outline] {
+        let m = dial_skin(kind, Palette { mode: .Light }).m
+        let p = DialMotion { time_ns: 1 }
+        let g = DialGesture { phase: .Pending }
+        assert p.step(g, m, 8_333_334, false)
+        assert p.opening.x > 0.0 && p.opening.x < 1.0
+        g.phase = .Wheel
+        g.slot = .Some(6)
+        assert p.step(g, m, 16_666_667, false)
+        let span = dial_sector(p, m, 6).span
+        assert span > 0.125 && span < m.span / 360.0
+        let active = true
+        for frame: u64 in 3..61 {
+            dial_assert_bearings(p, m, g)
+            active = p.step(g, m, 1 + frame * 8_333_333, false)
+            let next = dial_sector(p, m, 6).span
+            assert next + 0.0001 >= span
+            span = next
+        }
+        assert !active && p.opening.x == 1.0
+        assert (span * 360.0 - m.span).abs() < 0.001
+    }
+}
+
+test "Mouse Dial bearings survive every rapid retarget and the skin span limits" {
+    let glow = dial_skin(.Glow, Palette { mode: .Light }).m
+    let outline = dial_skin(.Outline, Palette { mode: .Light }).m
+    let narrow = DialMetrics { span: 66.0, select_s: 0.3 }
+    let wide = DialMetrics { span: 90.0, select_s: 0.05 }
+    for m in [glow, outline, narrow, wide] {
+        assert dial_valid(m)
+        for from: u64 in 0..8 {
+            let settled = DialMotion {}
+            let g = DialGesture { phase: .Wheel, slot: .Some(from) }
+            assert !settled.step(g, m, 1, true)
+            for to: u64 in 0..8 {
+                let p = settled.clone()
+                g.slot = .Some(to)
+                for time in [4_000_001u64, 12_000_001u64, 23_000_001u64] {
+                    let _ = p.step(g, m, time, false)
+                    dial_assert_bearings(p, m, g)
+                }
+                g.slot = .Some((to + 3) % 8)
+                let _ = p.step(g, m, 30_000_001, false)
+                dial_assert_bearings(p, m, g)
+                g.clear_pick()
+                let _ = p.step(g, m, 63_000_001, false)
+                dial_assert_bearings(p, m, g)
+            }
+        }
+    }
+}
