@@ -465,8 +465,8 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         assert !desktop_m.contains("setIcon:")
         let shell_lin: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux.c")?
         let win_panel: str = std.sys.Fs.read_text("libs/switchblade_host/win/panel_win.c")?
-        assert shell_lin.contains(" switchblade_mac_reset_panel_position(")
-        assert win_panel.contains(" switchblade_mac_reset_panel_position(")
+        assert shell_lin.contains(" switchblade_mac_reset_panel_position(") && shell_lin.contains(" switchblade_mac_start_file_drag(")
+        assert win_panel.contains(" switchblade_mac_reset_panel_position(") && win_panel.contains(" switchblade_mac_start_file_drag(")
         let lin_clip: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux_clip.c")?
         let win_clip: str = std.sys.Fs.read_text("libs/switchblade_host/win/clip_win.c")?
         assert lin_clip.contains(" switchblade_mac_read_clipboard_for_paste(") && lin_clip.contains(" switchblade_mac_read_clipboard_image(") && lin_clip.contains(" switchblade_mac_drop_read(") && lin_clip.contains(" switchblade_mac_ax_paste_back_file(")
