@@ -727,8 +727,8 @@ uint64_t switchblade_mac_camera_size(uint64_t h) { (void)h; return 0; }
 int64_t switchblade_mac_camera_scan_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_camera_request_permission(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_open_camera_settings(void) { return 0; }
-uint64_t switchblade_mac_ax_read_context(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
-uint64_t switchblade_mac_ai_capture_selection(uint64_t h) { (void)h; return 0; }
+uint64_t switchblade_mac_ax_read_context(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_ai_capture_selection(uint64_t host);
 uint64_t switchblade_mac_ai_toast(uint64_t h, const uint8_t *t, uint64_t tl, uint64_t ttl) { (void)h;(void)t;(void)tl;(void)ttl; return 0; }
 uint64_t switchblade_mac_ai_pin_target(uint64_t h) { (void)h; return 1; }
 uint64_t switchblade_mac_ai_paste_back(uint64_t h, const uint8_t *t, uint64_t tl) { return switchblade_mac_ax_paste_back(h, t, tl, 0); }
@@ -768,11 +768,13 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t h, uint64_t c, const uint8_t *a, 
 uint64_t switchblade_mac_hyperkey_read_mapping(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_confetti_fire(uint64_t h, const ConfettiParticle *p, uint64_t pc, const ConfettiUniforms *u, uint64_t uc) { (void)h;(void)p;(void)pc;(void)u;(void)uc; return 0; }
 int64_t switchblade_mac_pick_import(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
+int64_t switchblade_mac_import_password(uint64_t h, uint64_t r, uint8_t *b, uint64_t c) { (void)h;(void)r;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_screenshots_search(uint64_t h, uint64_t s, const uint8_t *q, uint64_t ql) { (void)h;(void)s;(void)q;(void)ql; return 0; }
 uint64_t switchblade_mac_screenshots_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_open_dialog_status(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_open_dialog_use(uint64_t h, uint64_t s, const uint8_t *p, uint64_t l) { (void)h;(void)s;(void)p;(void)l; return 0; }
 uint64_t switchblade_mac_clipboard_watch(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
+uint64_t switchblade_mac_present_diag(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 
 // Sibling-module ABI prototypes checked against switchblade_abi.h (os_linux_{clip,apps,scripts,sysmon,wm}.c).
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap);

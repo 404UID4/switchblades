@@ -2,8 +2,12 @@
 
 On macOS, search for **Import from Raycast or Alfred** in Switchblade. Choose a single export:
 
-- In Raycast, run **Export Snippets** or **Export Quicklinks** and select the resulting JSON file.
-  Use separate exports for the two lists. The encrypted `.rayconfig` backup won't work.
+- In Raycast, run **Export Snippets** or **Export Quicklinks** and select the resulting JSON file,
+  or choose a Raycast 2.x `.rayconfig` backup from **Export Settings & Data** (up to 8 MiB
+  compressed / 16 MiB decompressed). For an encrypted Raycast 2.x backup, Switchblade prompts for
+  your passphrase, decrypts it in memory without saving the passphrase or decrypted archive, and
+  lets you review before writing. Legacy encrypted Raycast 1.x `.rayconfig` backups are not
+  supported; export plain JSON from Raycast instead.
 - In Alfred, export a snippet collection and select its `.alfredsnippets` file.
 
 Review the names, keywords and previews. Switchblade shows why it will skip a row, including
@@ -18,8 +22,16 @@ a keyword. Automatic snippet expansion, if enabled, applies to eligible imported
 latest batch before quitting or importing another file, open **Snippets** or **Quicklinks** and
 choose **⌘K → Undo Last Import**. An intervening edit to that file blocks undo so you keep the edit.
 
-You can also start from the ⌘K menu in either list. The rest of this guide covers manual and
-agent-assisted migration, including scripts, aliases and shortcuts.
+You can also start from the ⌘K menu in Snippets, Quicklinks, or Clipboard (for a clipboard-only
+import from a Raycast 2.x `.rayconfig`), or run `switchblade ctl import backup.rayconfig --clipboard-only --password-stdin --dry-run`
+from a terminal (drop `--dry-run` to apply). Clipboard import preserves pins, copy timestamps, text,
+links, and existing local PNG image references (with OCR text when present), deduplicates without
+removing existing pins, and warns when current retention or item/storage limits will drop older
+unpinned clips. Missing image files, non-PNG images, and copied-file entries are skipped and counted;
+source app metadata is not carried in Raycast 2.x clipboard exports, and imported PNGs reference
+their existing local files rather than being copied.
+
+The rest of this guide covers manual and agent-assisted migration, including scripts, aliases and shortcuts.
 
 ## Templates
 
@@ -53,7 +65,7 @@ keywords can expand automatically. You can still find every snippet by name.
 | AI Commands | `prompt` commands in an extension pack (OpenCode) | `~/.config/switchblade/extensions/<slug>/switchblade.toml` |
 | Hyper Key | Hyperkey (macOS, Windows) | Settings › Hotkeys › **Hyperkey** |
 | Fallback commands | Fallback Commands | Settings › Search › **Fallback Commands** |
-| Clipboard history | Built in: `⌘⇧V` | Existing Raycast history (including `.rayconfig` backups) is not imported yet; Switchblade starts recording fresh |
+| Clipboard history | Built in: `⌘⇧V` | Import from a Raycast 2.x `.rayconfig` via Clipboard **⌘K → Import Clipboard History…** or `switchblade ctl import <file> --clipboard-only --password-stdin` (pinned/unpinned text, links, and existing local PNGs; Raycast 1.x exports do not include clipboard history) |
 | File search actions | Built in (includes **Paste File** and **Copy Name** in `⌘K` on file and folder results) | Nothing to migrate |
 | Search Screenshots | Built in (macOS; includes **Move to Trash**, `⌘⌫`) | Nothing to migrate |
 | Emoji picker | Built in: `⌘⇧E` | Nothing to migrate |
@@ -431,8 +443,9 @@ A	sig	snip:;sig
   **Hyperkey** with Shift to keep pressing them with one key.
 - Hotkeys target `app:`, `cmd:`, `snip:`, `script:` and `ext:` only. Not quicklinks, panes or files.
   A hotkey on a command of a pack switched off in Settings › Extensions stays unregistered.
-- macOS: up to 64 custom chords. On Linux, the built-in Summon Hotkey uses X11 or the Wayland
-  `GlobalShortcuts` portal (`Alt+Space` by default); when the portal is unavailable, bind a
+- macOS: up to 64 custom chords. On Linux, the built-in Summon Hotkey uses X11 or a Wayland
+  `GlobalShortcuts` portal that assigns keys (`Alt+Space` by default); on Hyprland (whose portal
+  does not assign keys) or when the portal is unavailable, bind a
   compositor shortcut to `switchblade --toggle` (summon), or bind custom chords to
   `switchblade ctl run "<target>"` when the target is a built-in
   command (`cmd:clipboard`, `cmd:processes`, or its title, "Clipboard"), an extension command
