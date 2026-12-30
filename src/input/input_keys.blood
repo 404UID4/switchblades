@@ -392,7 +392,7 @@ priv fn app_handle_backspace(mut st: LauncherState, mut vs: LauncherViewState, h
         match st.mode {
             ViewMode.Clipboard => app_exec_clip_action(mut st, host, RowActionKind.DeleteClip, now_ns)
             ViewMode.Snippets => app_exec_snippet_action(mut st, host, RowActionKind.DeleteSnippet, now_ns)
-            ViewMode.Quicklinks => app_quicklinks_delete_selected(mut st, now_ns)
+            ViewMode.Quicklinks => app_quicklinks_delete_selected(mut st, host, now_ns)
             ViewMode.CalcHistory => app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryDelete, now_ns)
             _ => app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillForce, now_ns)
         }
@@ -434,7 +434,7 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
         return ()
     }
     if app_alias_editor_key(mut st, mut vs, host, key, m, now_ns) { return () }
-    if !st.overlay.actions.open && (app_template_form_key(mut st, mut vs, host, key, m, now_ns) || app_script_output_key(mut st, host, key, m, now_ns) || app_emoji_combo_editor_key(mut st, host, key, m, now_ns) || app_snip_editor_key(mut st, host, key, m, now_ns) || app_win_layout_editor_key(mut st, key, m, now_ns)) {
+    if !st.overlay.actions.open && (app_template_form_key(mut st, mut vs, host, key, m, now_ns) || app_script_output_key(mut st, host, key, m, now_ns) || app_whats_new_key(mut st, host, key, m, now_ns) || app_emoji_combo_editor_key(mut st, host, key, m, now_ns) || app_snip_editor_key(mut st, host, key, m, now_ns) || app_win_layout_editor_key(mut st, key, m, now_ns)) {
         return ()
     }
     if st.mode is ViewMode.Storage && !st.overlay.actions.open {
@@ -466,6 +466,9 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
         if key == KEY_ESCAPE { app_escape_to_root(mut st, mut vs, host) } else { app_handle_mode_nav(mut st, mut vs, host, key, m, now_ns) }
     } else if st.mode is ViewMode.Translate && app_tr_editor_key(mut st, mut vs, host, key, m) {
         ()
+    } else if st.input.preedit.marked.len() > 0 && !m.cmd && !m.ctrl {
+        // Active IME composition owns editing and navigation keys; clear only if Escape fell through.
+        if key == KEY_ESCAPE { app_discard_query_preedit(mut st, host) }
     } else if st.mode is ViewMode.Storage && st.query.len() == 0 && (key == KEY_LEFT || key == KEY_BACKSPACE || key == KEY_ESCAPE) {
         if key == KEY_ESCAPE && !st.storage.cleanup.reviewing && st.storage.parents.len() == 0 {
             app_escape_to_root(mut st, mut vs, host)
@@ -509,7 +512,7 @@ priv fn app_handle_text(mut st: LauncherState, mut vs: LauncherViewState, host: 
             let nq: str = if st.overlay.actions.query_sel_all { "" } else { st.overlay.actions.query.clone() }
             nq.push(std.text.from_scalar(ch.to_u32()))
             app_set_actions_query(mut st, host, nq)
-        } else if app_template_form_text(mut st, ch) || app_script_output_text(st) || app_emoji_combo_editor_text(mut st, ch) || app_snip_editor_text(mut st, ch) || app_win_layout_editor_text(mut st, ch) || app_quicklinks_editor_text(mut st, mut vs, ch) || app_chat_picker_text(mut st, ch) || app_settings_page_text(mut st, ch) {
+        } else if app_template_form_text(mut st, ch) || app_script_output_text(st) || app_whats_new_text(mut st, mut vs, host, ch, now_ns) || app_emoji_combo_editor_text(mut st, ch) || app_snip_editor_text(mut st, ch) || app_win_layout_editor_text(mut st, ch) || app_quicklinks_editor_text(mut st, mut vs, ch) || app_chat_picker_text(mut st, ch) || app_settings_page_text(mut st, ch) {
             ()
         } else if st.mode is ViewMode.Onboarding {
             app_onboarding_text(mut st, host, ch)

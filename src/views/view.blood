@@ -544,13 +544,14 @@ priv fn render_launcher(
     vs.alias_rows.clear()
     vs.actions_open = st.overlay.actions.open
     let t_s = t_ns.to_f64() / 1000000000.0
-    let (cur_h, panel_moving) = view_drive_panel_height(mut vs, if template_form_open(st) || script_output_open(st) { PANEL_H } else { app_target_panel_height(st) }, options.expand_spring, options, t_s)
+    let (cur_h, panel_moving) = view_drive_panel_height(mut vs, if template_form_open(st) || script_output_open(st) || whats_new_open(st) { PANEL_H } else { app_target_panel_height(st) }, options.expand_spring, options, t_s)
     let full_clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: cur_h }
     vs.th = Palette { mode: if options.mode is ViewMode.Camera { Theme.Dark } else { glass_theme(st.panel.glass) }, accent: st.overrides.accent }
     vs.fade = 1.0
     vs.query_caret_x = st.input.query_caret_x
     vs.query_sel_x0 = st.input.query_sel_x0
     vs.query_sel_x1 = st.input.query_sel_x1
+    vs.query_preedit = if st.input.preedit.marked.len() > 0 && app_query_ime_target(st) { st.input.preedit.clone() } else { QueryPreedit {} }
     let sb_dragging = app_scrollbar_drag_valid(st, vs)
     if !sb_dragging && vs.sb_drag is .Some { vs.sb_drag = .None }
     vs.sb_alpha = scrollbar_alpha(ScrollbarState { scroll_last_ns: st.input.scroll_last_ns, hover: vs.hover_scrollbar, dragging: sb_dragging, headless: options.headless }, t_ns)
@@ -580,6 +581,9 @@ priv fn render_launcher(
         false
     } else if script_output_open(st) {
         render_script_output_view(mut vs, st, full_clip)
+        false
+    } else if whats_new_open(st) {
+        render_whats_new_view(mut vs, st, full_clip)
         false
     } else {
         match options.mode {
