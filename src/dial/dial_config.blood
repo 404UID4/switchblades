@@ -1,0 +1,132 @@
+/// Private settings for the mouse launcher. Slots keep their defaults when moved around the dial.
+namespace switchblade
+
+priv const DIAL_SLOT_COUNT: u64 = 8
+priv const DIAL_ACTION_COUNT: u64 = 3
+priv const DIAL_CONFIG_FILE: str = "mouse-launcher.tsv"
+priv const DIAL_CONFIG_HEADER: str = "# switchblade-mouse-launcher v1"
+
+pub struct DialSlotConfig {
+    pub builtin: u64 = 0
+    /// Empty uses the built-in target. Other values are exact catalog keys.
+    pub key: str = ""
+    pub actions: [str; 3] = ["", "", ""]
+}
+
+pub struct DialConfig {
+    pub button: u64 = 0
+    pub skin: DialSkinKind = .Glow
+    /// Populated on the first edit or when a saved layout is loaded.
+    pub slots: Vec<DialSlotConfig> = []
+    pub source: Option<str> = .None
+    pub read_failed: bool = false
+}
+
+pub fn DialConfig.slot(config: DialConfig, slot: u64) -> DialSlotConfig {
+    if slot < config.slots.len() { config.slots[slot].clone() }
+    else { DialSlotConfig { builtin: slot } }
+}
+
+priv fn dial_fill_slots(mut cfg: DialConfig) {
+    while cfg.slots.len() < DIAL_SLOT_COUNT {
+        cfg.slots.push(DialSlotConfig { builtin: cfg.slots.len() })
+    }
+}
+
+priv fn dial_assign(mut cfg: DialConfig, slot: u64, field: u64, key: str) {
+    if slot >= DIAL_SLOT_COUNT || field > DIAL_ACTION_COUNT { return () }
+    dial_fill_slots(mut cfg)
+    if field == 0 { cfg.slots[slot].key = key.clone() }
+    else { cfg.slots[slot].actions[field - 1] = key.clone() }
+}
+
+priv fn dial_move_slot(mut cfg: DialConfig, slot: u64, forward: bool) -> u64 {
+    if slot >= DIAL_SLOT_COUNT { return slot }
+    dial_fill_slots(mut cfg)
+    let next = if forward { (slot + 1) % DIAL_SLOT_COUNT } else { (slot + DIAL_SLOT_COUNT - 1) % DIAL_SLOT_COUNT }
+    let saved = cfg.slots[slot].clone()
+    cfg.slots[slot] = cfg.slots[next].clone()
+    cfg.slots[next] = saved
+    next
+}
+
+priv fn dial_button_title(button: u64) -> str {
+    match button { 1 => "Middle", 2 => "Back", 3 => "Forward", _ => "Off" }
+}
+
+priv fn dial_encode(cfg: DialConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("$DIAL_CONFIG_HEADER\nbutton\t${cfg.button}\n")
+    out.push_str(if cfg.skin is DialSkinKind.Outline { "skin\toutline\n" } else { "skin\tglow\n" })
+    for i: u64 in 0..DIAL_SLOT_COUNT {
+        let slot = cfg.slot(i)
+        out.push_str("slot\t$i\t${slot.builtin}\t")
+        tsv_push_escaped(mut out, slot.key)
+        for a in slot.actions {
+            out.push_byte('\t')
+            tsv_push_escaped(mut out, a)
+        }
+        out.push_byte('\n')
+    }
+    bytes_into_str(out)
+}
+
+priv fn dial_decode(raw: str) -> DialConfig {
+    if raw.len() == 0 { return DialConfig { source: .Some(raw.clone()) } }
+    let cfg = DialConfig { source: .Some(raw.clone()) }
+    let header = false
+    let seen: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for raw_line in std.text.split(raw, "\n") {
+        let line = strip_cr(raw_line)
+        if !header {
+            if std.text.trim(line) != DIAL_CONFIG_HEADER { return DialConfig { read_failed: true } }
+            header = true
+            continue
+        }
+        if std.text.trim(line).len() == 0 || line.starts_with("#") { continue }
+        let cols = std.text.split(line, "\t")
+        if cols.len() >= 2 && cols[0] == "button" {
+            let button = std.num.parse_u64(cols[1]) ?? 4
+            if button > 3 { return DialConfig { read_failed: true } }
+            cfg.button = button
+        } else if cols.len() >= 2 && cols[0] == "skin" {
+            if cols[1] == "outline" { cfg.skin = DialSkinKind.Outline }
+            else if cols[1] != "glow" { return DialConfig { read_failed: true } }
+        } else if cols.len() == 7 && cols[0] == "slot" {
+            let ix = std.num.parse_u64(cols[1]) ?? DIAL_SLOT_COUNT
+            let builtin = std.num.parse_u64(cols[2]) ?? DIAL_SLOT_COUNT
+            if ix >= DIAL_SLOT_COUNT || builtin >= DIAL_SLOT_COUNT || seen[ix] { return DialConfig { read_failed: true } }
+            seen[ix] = true
+            dial_fill_slots(mut cfg)
+            cfg.slots[ix] = DialSlotConfig {
+                builtin, key: tsv_unescape(cols[3]),
+                actions: [tsv_unescape(cols[4]), tsv_unescape(cols[5]), tsv_unescape(cols[6])],
+            }
+        } else { return DialConfig { read_failed: true } }
+    }
+    cfg
+}
+
+priv fn dial_load(home: str) -> DialConfig needs { std.sys.Fs } {
+    match host_read_config(home, DIAL_CONFIG_FILE) {
+        ConfigRead.Missing => DialConfig {},
+        ConfigRead.Failed => DialConfig { read_failed: true },
+        ConfigRead.Text { text } => dial_decode(text),
+    }
+}
+
+/// Apply only persisted edits in live runs. Demo and headless settings are kept in memory.
+priv fn dial_save(mut st: LauncherState, move next: DialConfig, now_ns: u64) -> bool needs { Store, std.sys.Fs } {
+    let cfg = move next
+    if st.is_live() {
+        let raw = dial_encode(cfg)
+        if st.dial_config.read_failed || !save_config_if_unchanged(st.home, DIAL_CONFIG_FILE, st.dial_config.source, raw) {
+            app_set_toast(mut st, "Couldn’t save Mouse Dial settings", now_ns)
+            return false
+        }
+        cfg.source = .Some(raw)
+    }
+    st.dial_config = cfg
+    st.dirty = true
+    true
+}

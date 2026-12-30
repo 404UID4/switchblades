@@ -1,0 +1,164 @@
+/// Only this layer hands a selected snapshot to Switchblade. Neither hover nor drawing invokes actions.
+namespace switchblade
+
+priv fn dial_sync_binding(mut st: LauncherState, host: HostHandle) needs { Input } {
+    let want = st.dial_config.button
+    if !st.is_live() || st.dial.bound == want { return () }
+    let result = Input.dial_bind(host, want)
+    st.dial.bound = want
+    st.dial.status = if want == 0 { "Off" }
+        else if result == 2 { "Hold and move to test the binding" }
+        else if result == 1 { "Ready" }
+        else { "Unavailable. Use Open Mouse Dial." }
+    st.dirty = true
+}
+
+priv fn dial_clear(mut st: LauncherState) {
+    st.dial.g = DialGesture {}
+    st.dial.motion = DialMotion {}
+    st.dial.moving = false
+    st.dial.close_ns = 0
+    st.dial.items.clear()
+    st.dial.query = ""
+    st.dial.search_hint = ""
+    st.dial.announced = ""
+}
+
+priv fn dial_detach(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.dial.g.phase is DialPhase.Closed { return () }
+    dial_clear(mut st)
+    if st.is_live() { let _ = Panel.dial_panel(host, false) }
+    st.dirty = true
+}
+
+priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, gesture: DialGesture, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    // The next press owns the host frame already. Clearing an older pill must
+    // not call the host's cancel hook on the newly captured button.
+    if !(st.dial.g.phase is DialPhase.Closed) { dial_clear(mut st) }
+    if !st.visible {
+        st.panel.reset_to_root_on_show = true
+        app_summon(mut st, mut vs, host, now_ns)
+    } else {
+        app_enter_mode(mut st, mut vs, host, .Root)
+    }
+    if st.is_live() {
+        host_set_panel_height(host, PANEL_H.to_u64(), false)
+        vs.host_panel_h = PANEL_H.to_u64()
+        if !Panel.dial_panel(host, true) && gesture.serial != 0 {
+            // A release may already be queued. Never arm it without a usable surface.
+            let _ = Panel.dial_panel(host, false)
+            app_hide(mut st, host)
+            return ()
+        }
+    }
+    st.dial.g = gesture
+    st.dial.motion = DialMotion { time_ns: now_ns }
+    st.dial.items = dial_items(st, false, now_epoch_s())
+    st.dirty = true
+}
+
+priv fn dial_refresh_query(mut st: LauncherState, now_s: i64) {
+    st.dial.g = DialGesture { phase: .Wheel }
+    st.dial.query = st.query.clone()
+    st.dial.items = dial_items(st, st.query.len() > 0, now_s)
+    st.dial.search_hint = if st.rows.len() > 0 { "Press Return for ${st.rows[0].title}" } else { "Try another search" }
+    st.dirty = true
+}
+
+/// Use the same identity check as the Actions popover. A queued release on a vanished result
+/// must never activate whatever moved into that position during the closing animation.
+priv fn dial_resolve_choice(st: LauncherState, choice: DialChoice, slot: u64, now_s: i64) -> Option<DisplayRow> {
+    let row = choice.row ?? return .None
+    if st.dial.query != st.query { return .None }
+    let current = if !st.query.is_empty() {
+        st.rows.get_cloned(slot)
+    } else if choice.explicit {
+        let index = st.dial.g.action ?? return .None
+        dial_slot_action_row(st, slot, index, now_s)
+    } else {
+        dial_slot_row(st, slot, now_s)
+    }
+    let live = current ?? return .None
+    if !root_row_same(row, live) { return .None }
+    if choice.action is .Some(kind) {
+        let offered = dial_context(st, live, now_s)
+        for action in offered { if action.kind == kind { return .Some(live) } }
+        return .None
+    }
+    .Some(live)
+}
+
+priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
+    let slot = st.dial.g.slot ?? return app_hide(mut st, host)
+    let row = dial_resolve_choice(st, choice, slot, now_epoch_s())
+    let from_search = !st.query.is_empty()
+    dial_detach(mut st, host)
+    LauncherViewState.settle_motion(mut vs)
+    if choice.search { return () }
+    let r = row ?? return app_hide(mut st, host)
+    if r.uri_key == "cmd:mouse_dial" { return () }
+    let primary = primary_action_for_row(r, false)
+    let action = choice.action ?? primary
+    if r.kind is DisplayRowKind.Command && !row_is_cmd_fallback(r) && r.uri_key.starts_with("cmd:") {
+        if r.cmd_id.raw.to_u64() >= st.catalog.cmds.len() { return app_hide(mut st, host) }
+        let cmd = cmd_at(st.catalog.cmds, r.cmd_id)
+        if cmd.slug != r.uri_key { return app_hide(mut st, host) }
+        if action is RowActionKind.RunCommand && cmd.quit_scope is .Some {
+            app_show_confirm_command(mut st, mut vs, host, cmd.action, cmd.slug, cmd.title, now_ns)
+            return ()
+        }
+    }
+    if action == primary {
+        // The control socket's row runner already handles script and command
+        // confirmations, staged arguments, usage tracking and restoring Root.
+        let timer = r.kind is DisplayRowKind.Timer
+        let query = if timer && !from_search { r.copy_text.clone() } else { st.query.clone() }
+        app_exec_ctl_root_row(mut st, mut vs, host, r, query, now_ns)
+        if timer && st.visible && st.mode is ViewMode.Root { app_hide(mut st, host) }
+    } else if from_search {
+        st.selected = slot
+        app_exec_root_action(mut st, mut vs, host, slot, action, now_ns)
+    } else {
+        st.rows = [r]
+        st.selected = 0
+        app_exec_root_action(mut st, mut vs, host, 0, action, now_ns)
+        if st.visible && st.mode is ViewMode.Root { app_refresh_results(mut st, mut vs, host) }
+    }
+}
+
+priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.dirty = true
+    match result {
+        .Keep => ()
+        .Cancel => app_hide(mut st, host)
+        .Commit => {
+            let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
+            if !choice.enabled() { return app_hide(mut st, host) }
+            if st.query.len() == 0 && st.dial.g.slot is .Some(i) {
+                st.dial.last_title = st.dial.items[i].primary.title.clone()
+                st.dial.last_symbol = st.dial.items[i].symbol.clone()
+            }
+            st.dial.g.phase = .Closing
+            st.dial.g.serial = 0
+            st.dial.g.local = false
+            st.dial.close_ns = now_ns
+        }
+    }
+}
+
+priv fn dial_update(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    dial_sync_binding(mut st, host)
+    if st.dial.g.phase is DialPhase.Closed { return () }
+    if !st.visible { return dial_detach(mut st, host) }
+    let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
+    let phase = st.dial.g.phase
+    st.dial.g.open_if_held(now_ns)
+    if st.dial.g.phase != phase { st.dirty = true }
+    if st.dial.g.phase is DialPhase.Closing && (st.panel.reduced_motion || now_ns >= st.dial.close_ns + (m.close_s * 1000000000.0).to_u64()) {
+        return dial_dispatch(mut st, mut vs, host, now_ns)
+    }
+    let active = st.dial.motion.step(st.dial.g, m, now_ns, st.panel.reduced_motion || st.headless)
+    if active || st.dial.moving { st.dirty = true }
+    st.dial.moving = active
+}

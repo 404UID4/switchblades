@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "text_linux_atlas.h"
 #include "icon_linux_internal.h"
+#include "../../ui/dial_label.h"
 #include "emoji_linux.h"
 #include "os_linux_desktop.h"
 #include <fontconfig/fontconfig.h>
@@ -618,7 +619,21 @@ static IconEntry *atlas_get_or_raster(
     if (str && cp_n > 0) memcpy(nbuf, str, cp_n);
     nbuf[cp_n] = 0;
 
-    if (base_kind == GUI2_ICON_SF_SYMBOL) {
+    SbDialLabel label;
+    if (base_kind == GUI2_ICON_SF_SYMBOL && sb_dial_label(str, slen, &label)) {
+        cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
+                               weight >= 2 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, px_h * label.relative_size);
+        cairo_text_extents_t ink;
+        cairo_text_extents(cr, nbuf + 10, &ink);
+        double fit = fmin(1.0, px_w * 0.92 / fmax(ink.width, 1.0));
+        cairo_translate(cr, px_w * 0.5, px_h * 0.5);
+        cairo_rotate(cr, label.radians);
+        cairo_scale(cr, fit, fit);
+        cairo_move_to(cr, -ink.x_bearing - ink.width * 0.5, -ink.y_bearing - ink.height * 0.5);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+        cairo_show_text(cr, nbuf + 10);
+    } else if (base_kind == GUI2_ICON_SF_SYMBOL) {
         sb_icon_draw_sf_symbol(cr, nbuf, px_w, px_h, weight);
     } else if (base_kind == GUI2_ICON_EMOJI) {
         if (!draw_emoji_ft(ic, cr, surf, str, slen, px_w, px_h)) {

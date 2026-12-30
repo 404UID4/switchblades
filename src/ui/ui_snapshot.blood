@@ -35,6 +35,7 @@ priv fn ui_redact_text(redact: bool, text: str) -> str {
 
 priv fn ui_redacted_query(st: LauncherState, redact: bool) -> str {
     if !redact || st.query.len() == 0 { return st.query.clone() }
+    if !(st.dial.g.phase is DialPhase.Closed) { return REDACTED_CLIP }
     if st.mode is ViewMode.Contacts || root_has_contact(st) {
         REDACTED_CONTACT
     } else if st.mode is ViewMode.Clipboard || st.mode is ViewMode.Translate || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Snippets
@@ -437,12 +438,17 @@ priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapsho
     let (scroll_y, max_scroll, list_vp, crisp_vp) = ui_mode_scroll_metrics(st)
     let redact_clip = st.redacts_private()
     let els: Vec<UiElement> = []
-    ui_emit_chrome(st, vs, max_scroll, mut els)
-    if template_form_open(st) { ui_emit_template_form(st, redact_clip, vs, mut els) } else if script_output_open(st) { ui_emit_script_output(st, vs, mut els) } else if whats_new_open(st) { ui_emit_whats_new(vs, mut els) } else { ui_emit_mode_elements(st, vs, redact_clip, crisp_vp, mut els) }
+    let dial = !(st.dial.g.phase is DialPhase.Closed)
+    if dial {
+        ui_emit_dial(st, redact_clip, mut els)
+    } else {
+        ui_emit_chrome(st, vs, max_scroll, mut els)
+        if template_form_open(st) { ui_emit_template_form(st, redact_clip, vs, mut els) } else if script_output_open(st) { ui_emit_script_output(st, vs, mut els) } else if whats_new_open(st) { ui_emit_whats_new(vs, mut els) } else { ui_emit_mode_elements(st, vs, redact_clip, crisp_vp, mut els) }
+    }
     // The mode can already contain a modal (Paste Deck) and a nested preview.
     // Actions and panel cards draw above them and receive input first.
     let overlay_start = els.len()
-    ui_emit_overlays(st, vs, mut els)
+    if !dial { ui_emit_overlays(st, vs, mut els) }
     if els.len() > overlay_start {
         let top: u8 = 0
         for i: u64 in 0..overlay_start { top = std.num.max(top, els[i].layer) }
@@ -470,7 +476,7 @@ priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapsho
     let advs = ui_measure_runs(vs)
     let warnings: Vec<ui.AuditWarning> = []
     let cfg = ui.AuditConfig {
-        viewport: ui.Rect.new(0.0, 0.0, PANEL_W, if template_form_open(st) || script_output_open(st) || whats_new_open(st) { PANEL_H } else { app_target_panel_height(st) }),
+        viewport: ui.Rect.new(0.0, 0.0, PANEL_W, if dial || template_form_open(st) || script_output_open(st) || whats_new_open(st) { PANEL_H } else { app_target_panel_height(st) }),
         list_viewport: list_vp,
         crisp_viewport: crisp_vp,
         // A plugin's detail pane scrolls apart from its list.
@@ -481,7 +487,7 @@ priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapsho
     }
     ui.audit_frame(vs.buffers, vs.icons.view_of(), advs.view_of(), audit_items.view_of(), cfg, mut warnings)
 
-    let sel_idx: u64 = if st.mode is ViewMode.Timers { st.live.timers.selected } else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { st.overlay.dev_inspect.selected } else { st.selected }
+    let sel_idx: u64 = if dial { st.dial.g.slot ?? 0 } else if st.mode is ViewMode.Timers { st.live.timers.selected } else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { st.overlay.dev_inspect.selected } else { st.selected }
     let q_val: str = if ql_picker_open(st) { st.overlay.ql_editor.picker.query.clone() } else { ui_redacted_query(st, redact_clip) }
     UiSnapshot {
         mode: st.mode,

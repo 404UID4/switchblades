@@ -33,6 +33,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#include "dial_label_win.h"
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shlguid.h>
@@ -2308,7 +2309,10 @@ static bool sbw_render_icon_kind(uint8_t kind, uint8_t weight, const uint8_t *st
     }
     if (kind == GUI2_ICON_SF_SYMBOL) {
         bool ok = false;
-        if (cn == 16u && memcmp(name, "switchblade.mark", 16u) == 0) {
+        SbDialLabel label;
+        if (sb_dial_label(str, slen, &label)) {
+            ok = sbw_dial_label(str, slen, label, weight, pw, ph, dst);
+        } else if (cn == 16u && memcmp(name, "switchblade.mark", 16u) == 0) {
             sbw_dw_clear_mask(dst, pw, ph);
             sbwart_draw_brand_mark(pw, ph, dst);
             ok = true;

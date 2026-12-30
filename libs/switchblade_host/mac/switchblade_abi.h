@@ -164,6 +164,15 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_MENU_AUDIO_READY        335
 // Async summon-hotkey bind result (e.g. Wayland GlobalShortcuts portal): b is 1 if bound, 0 if refused.
 #define SWITCHBLADE_MENU_HOTKEY_STATUS      336
+// For a dial gesture, mods stores the nonzero serial and b packs signed x (low 16)
+// and y (high 16) point offsets from the visual center, with positive y down.
+#define SWITCHBLADE_MENU_DIAL_PRESS          350
+#define SWITCHBLADE_MENU_DIAL_MOVE           351
+#define SWITCHBLADE_MENU_DIAL_RELEASE        352
+#define SWITCHBLADE_MENU_DIAL_CANCEL         353
+// Asynchronous dial binding results.
+#define SWITCHBLADE_MENU_DIAL_CALIBRATED      354
+#define SWITCHBLADE_MENU_DIAL_CALIBRATION_FAILED 355
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
@@ -264,6 +273,10 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host);
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host);
 uint64_t switchblade_mac_start_drag(uint64_t host);
 uint64_t switchblade_mac_reset_panel_position(uint64_t host);
+// Present the dial over its captured press or restore the usual panel frame and chrome.
+uint64_t switchblade_mac_dial_panel(uint64_t host, uint64_t enabled);
+// 1 when applied, 2 while calibrating, 0 if unavailable. Button 0 disarms the trigger.
+uint64_t switchblade_mac_dial_bind(uint64_t host, uint64_t button);
 uint64_t switchblade_mac_headless_step(uint64_t host);
 uint64_t switchblade_mac_sync_frame(uint64_t host);
 uint64_t switchblade_mac_present_diag(uint64_t host, uint8_t *buf, uint64_t cap);

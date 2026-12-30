@@ -1,0 +1,115 @@
+namespace switchblade
+
+priv fn dial_settings_fixture(platform: Platform) -> LauncherState {
+    let index = SearchIndex.from_entries([
+        FileEntry { name: "Meeting Notes.txt", name_lower: "meeting notes.txt", path: "/sample/Meeting Notes.txt",
+            path_lower: "/sample/meeting notes.txt", dir_display: "sample", ext: "txt", kind_label: "Document", kind: EntryKind.Doc, depth: 1 },
+        FileEntry { name: "Meeting Notes.txt", name_lower: "meeting notes.txt", path: "/elsewhere/Meeting Notes.txt",
+            path_lower: "/elsewhere/meeting notes.txt", dir_display: "elsewhere", ext: "txt", kind_label: "Document", kind: EntryKind.Doc, depth: 1 },
+    ])
+    LauncherState { idx: index, platform, demo: true, headless: true,
+        catalog: CatalogRuntimeState { cat: CatalogIndex.demo_for(platform), cmds: builtin_commands_for(platform) } }
+}
+
+test "Mouse Dial settings round-trip reordered groups and escaped catalog keys" {
+    let cfg = DialConfig { button: 3, skin: DialSkinKind.Outline }
+    let file = "file:C:\\Sample\\QA\tNotes.txt"
+    dial_assign(mut cfg, 0, 0, file)
+    dial_assign(mut cfg, 0, 2, "cmd:clipboard")
+    assert dial_move_slot(mut cfg, 0, false) == 7
+    let raw = dial_encode(cfg)
+    let saved = dial_decode(raw)
+    assert !saved.read_failed && saved.button == 3 && saved.skin is DialSkinKind.Outline
+    assert saved.slot(7).builtin == 0 && saved.slot(7).key == file
+    assert saved.slot(7).actions[0] == "" && saved.slot(7).actions[1] == "cmd:clipboard"
+    assert saved.slot(0).builtin == 7 && dial_encode(saved) == raw
+    assert dial_decode("# switchblade-mouse-launcher v2\nbutton\t3\n").read_failed
+    assert dial_decode("# switchblade-mouse-launcher v1\nbutton\t5\n").read_failed
+    assert dial_decode("# switchblade-mouse-launcher v1\nslot\t0\t8\t\t\t\t\n").read_failed
+}
+
+test "Mouse Dial defaults resolve across platforms and timer choices can run through Root" {
+    for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+        let st = dial_settings_fixture(platform)
+        assert st.dial_config.button == 0 && st.dial_config.skin is DialSkinKind.Glow
+        for slot: u64 in 0..DIAL_SLOT_COUNT {
+            assert dial_slot_title(st, slot).len() > 0 && dial_slot_symbol(st, slot).len() > 0
+            if slot < 7 { assert dial_slot_row(st, slot, 1000) is .Some }
+            for action: u64 in 0..DIAL_ACTION_COUNT {
+                assert dial_slot_action_has_target(st, slot, action)
+                assert dial_slot_action_row(st, slot, action, 1000) is .Some
+            }
+        }
+        assert dial_slot_is_search(st, 7) && dial_slot_row(st, 7, 1000) is .None
+        assert dial_slot_row(st, 6, 1000) is .Some(DisplayRow { copy_text: "timer 25m", .. })
+        assert dial_slot_action_row(st, 6, 0, 1000) is .Some(DisplayRow { copy_text: "timer 5m", .. })
+        assert dial_slot_action_row(st, 6, 2, 1000) is .Some(DisplayRow { copy_text: "timer 45m", .. })
+    }
+}
+
+test "Mouse Dial assignments resolve exact catalog keys and retain positions when a target disappears" {
+    let st = dial_settings_fixture(Platform.MacOS)
+    let key = "file:/sample/Meeting Notes.txt"
+    dial_assign(mut st.dial_config, 3, 0, key)
+    dial_assign(mut st.dial_config, 3, 2, "cmd:clipboard")
+    assert dial_slot_title(st, 3) == "Meeting Notes.txt"
+    assert dial_slot_row(st, 3, 0) is .Some(DisplayRow { copy_text: "/sample/Meeting Notes.txt", .. })
+    assert !dial_slot_action_has_target(st, 3, 0)
+    assert dial_slot_action_has_target(st, 3, 1)
+    st.catalog.cmds = []
+    assert dial_slot_action_has_target(st, 3, 1) && dial_slot_action_row(st, 3, 1, 0) is .None
+    assert SearchIndex.remove_path(mut st.idx, "/sample/Meeting Notes.txt")
+    assert dial_slot_row(st, 3, 0) is .None && st.dial_config.slot(3).key == key
+    assert dial_slot_title(st, 3) == "Meeting Notes.txt"
+}
+
+test "Mouse Dial resolves dynamic commands by their catalog slug" {
+    let st = dial_settings_fixture(Platform.MacOS)
+    let devices = bluetooth_device_commands(BluetoothState.demo())
+    assert devices.len() > 0
+    let cmd = devices[0]
+    st.catalog.cmds.push(cmd.clone())
+    dial_assign(mut st.dial_config, 5, 0, cmd.slug)
+    assert dial_slot_row(st, 5, 0) is .Some(row) && row.uri_key == cmd.slug
+}
+
+test "Mouse Dial excludes its own launcher command from saved assignments" {
+    let st = dial_settings_fixture(Platform.MacOS)
+    let key = cmd_slug(SystemAction.OpenMouseDial)
+    let _ = OverrideStore.toggle_pin(mut st.overrides, key)
+    for query in ["", "Open Mouse Dial"] {
+        for item in dial_picker_items(st, DialPickerScope.Commands, query, 0) { assert item.key != key }
+    }
+    dial_assign(mut st.dial_config, 0, 0, key)
+    assert dial_slot_row(st, 0, 0) is .None
+}
+
+test "Mouse Dial Settings can assign a file with files excluded from Root, move the wedge and reset the layout" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_settings_fixture(Platform.MacOS)
+        st.mode = ViewMode.Settings
+        st.query = "mouse launcher"
+        st.overrides.files_in_search = false
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        app_settings_activate(mut st, mut vs, host, 100)
+        assert st.panel.settings.page is SettingsPage.MouseLauncher { .. }
+        app_dial_editor_activate(mut st, DialSettingsState {}, 1, 101)
+        app_dial_editor_activate(mut st, DialSettingsState {}, 5, 102)
+        app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_FIELDS, 103)
+        app_dial_picker_insert(mut st, "Meeting Notes")
+        if st.panel.settings.page is SettingsPage.MouseLauncher { editor } && editor.picker is .Some(pick) {
+            let i = for ii: u64 in 0..pick.items.len() {
+                if pick.items[ii].key == "file:/sample/Meeting Notes.txt" { break ii }
+            } else { pick.items.len() }
+            assert i < pick.items.len()
+            app_dial_picker_select(mut st, editor.clone(), pick.clone(), i, 104)
+        } else { assert false }
+        assert dial_slot_title(st, 3) == "Meeting Notes.txt" && st.query == "mouse launcher"
+        app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_MOVE + 1, 105)
+        assert dial_slot_title(st, 4) == "Meeting Notes.txt" && dial_slot_title(st, 3) == "Files"
+        app_dial_editor_activate(mut st, DialSettingsState { slot: 4 }, DIAL_CONTROL_RESET, 106)
+        assert dial_slot_title(st, 4) == "Files" && dial_slot_title(st, 3) == "Scratchpad"
+        assert st.dial_config.button == 1 && st.dial_config.skin is DialSkinKind.Outline
+    }
+}

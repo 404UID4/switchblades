@@ -10,6 +10,7 @@
 #include "os_linux_internal.h"
 #include "shell_linux_display_util.h"
 #include "shell_linux_ime.h"
+#include "../../switchblade_host/dial_core.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -46,6 +47,7 @@ struct xkb_keymap;
 struct xkb_state;
 struct xkb_compose_state;
 struct SbHotkeyMgr;
+struct SbDialKde;
 
 #define INBOX_CAP 256u
 #define SB_MAX_WL_OUTPUTS 16u
@@ -54,7 +56,32 @@ typedef struct SbWlOutput {
     uint32_t          name;
     struct wl_output *proxy;
     int32_t           scale;
+    char              connector[128];
 } SbWlOutput;
+
+typedef struct SbDialPoint {
+    double x, y;
+} SbDialPoint;
+
+typedef struct SbDialBounds {
+    double x, y, w, h;
+} SbDialBounds;
+
+typedef struct SbDialLinux {
+    struct SbDialKde *kde;
+    SbDialFrame frame;
+    SbDialBounds output;
+    uint32_t output_name;
+    uint32_t serial;
+    uint64_t last_move;
+    uint64_t xcb_target_until;
+    uint32_t normal_height;
+    xcb_window_t xcb_target;
+    uint8_t xcb_button;
+    uint8_t xcb_held;
+    bool anchored;
+    bool panel;
+} SbDialLinux;
 
 typedef struct SbWlBackdrop {
     uint32_t                         output_name;
@@ -174,6 +201,7 @@ typedef struct LinuxShell {
     SbImeState          ime;
     struct SbHotkeyMgr *hk;
     bool                hk_recording;
+    SbDialLinux          dial;
 
     HostEvent inbox[INBOX_CAP];
     uint32_t  head, tail;
@@ -182,9 +210,10 @@ typedef struct LinuxShell {
 // Caller must hold s->inbox_mu. Returns false when the ring is full so callers
 // pairing an event with a side FIFO (e.g. UI_EV_COMMIT) can roll back cleanly.
 static inline bool sb_sh_inbox_push_locked(LinuxShell *s, HostEvent ev) {
-    if (s->head != s->tail && (ev.kind == GUI2_EV_RESIZE || ev.kind == GUI2_EV_MOVE)) {
+    bool dial_move = ev.kind == GUI2_EV_MENU && ev.a == SWITCHBLADE_MENU_DIAL_MOVE;
+    if (s->head != s->tail && (ev.kind == GUI2_EV_RESIZE || ev.kind == GUI2_EV_MOVE || dial_move)) {
         HostEvent *prev = &s->inbox[(s->tail + INBOX_CAP - 1u) % INBOX_CAP];
-        if (prev->kind == ev.kind && prev->mods == ev.mods) {
+        if (prev->kind == ev.kind && prev->mods == ev.mods && (!dial_move || prev->a == ev.a)) {
             *prev = ev;
             return true;
         }
@@ -239,3 +268,22 @@ int  sb_sh_display_fd(LinuxShell *s);
 bool sb_sh_wayland_prepare_read(LinuxShell *s);
 void sb_sh_wayland_cancel_read(LinuxShell *s);
 void sb_sh_display_finish_poll(LinuxShell *s, bool wl_prepared, int poll_r, short revents);
+bool sb_sh_display_prepare_dial(LinuxShell *s, bool enabled);
+bool sb_sh_xcb_dial_bind(LinuxShell *s, uint64_t button);
+void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns);
+
+bool sb_sh_kde_dial_open(LinuxShell *s, uint64_t button);
+uint64_t sb_sh_kde_dial_button(const LinuxShell *s);
+bool sb_sh_kde_dial_ready(const LinuxShell *s);
+uint64_t sb_sh_kde_dial_rebind(LinuxShell *s, uint64_t button);
+void sb_sh_kde_dial_close(LinuxShell *s);
+void sb_sh_kde_dial_edge(LinuxShell *s, bool pressed, uint64_t time_ns);
+void sb_sh_kde_dial_bound(LinuxShell *s, bool bound);
+int sb_sh_kde_dial_fd(const LinuxShell *s);
+void sb_sh_kde_dial_poll(LinuxShell *s);
+void sb_sh_kde_dial_cancel(LinuxShell *s);
+void sb_sh_kde_dial_panel_closed(LinuxShell *s);
+bool sb_sh_kde_dial_deadline(const LinuxShell *s);
+uint64_t sb_sh_kde_dial_window_metrics(const LinuxShell *s, uint8_t *buf, uint64_t cap);
+uint64_t sb_sh_kde_dial_window_frame(LinuxShell *s, uint64_t wid, uint64_t pid,
+                                     float x, float y, float w, float h, uint64_t op);

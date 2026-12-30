@@ -105,6 +105,7 @@ typedef struct MacShell {
     NSView            *tint_view;
     bool               glass_native;
     GlassKnobs         glass;
+    bool               panel_backdrop_hidden;
     UiMetal         *metal;
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
@@ -494,7 +495,7 @@ static void layout_backdrop(MacShell *s, NSSize size) {
     if (side < 0.0) side = 0.0;
     if (s->vibrancy) {
         s->vibrancy.frame = NSMakeRect(0, 0, side, size.height);
-        s->vibrancy.hidden = side <= 0.0;
+        s->vibrancy.hidden = s->panel_backdrop_hidden || side <= 0.0;
     }
     if (s->content_bg) s->content_bg.frame = NSMakeRect(side, 0, size.width - side, size.height);
 }
@@ -631,13 +632,23 @@ static bool apply_appearance(MacShell *s, bool light) {
 // When the glass is hidden, the tint still belongs on top of the frost.
 // As native glass takes over, let it supply that share of the tint.
 static void apply_glass_to_root(MacShell *s, NSView *root) {
+    if (!root) return;
+    if (s->panel_backdrop_hidden) {
+        s->glass_view.hidden = YES;
+        s->frost_view.hidden = YES;
+        s->tint_view.hidden = YES;
+        s->vibrancy.hidden = YES;
+        s->content_bg.hidden = YES;
+        root.layer.masksToBounds = NO;
+        return;
+    }
     const GlassKnobs *k = &s->glass;
     CGFloat gop = clamp01(k->glass_opacity);
     CGFloat fop = clamp01(k->frost_opacity);
     bool want_frost = fop > 0.002;
     bool want_glass = gop > 0.002;
     bool want = want_glass || want_frost;
-    if (!root || (!want && !s->glass_view && !s->frost_view)) return;
+    if (!want && !s->glass_view && !s->frost_view) return;
     NSRect full = root.bounds;
     if (!s->frost_view && want_frost) {
         UiFrostView *fv = [[UiFrostView alloc] initWithFrame:full];
@@ -3533,6 +3544,21 @@ uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t cou
     if (s->headless) return 1;
     @autoreleasepool {
         apply_glass(s);
+    }
+    return 1;
+}
+
+uint64_t blood_mac_set_panel_backdrop_hidden(uint64_t host, bool hidden) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->is_panel || !s->window) return 0;
+    if (s->panel_backdrop_hidden != hidden) {
+        s->panel_backdrop_hidden = hidden;
+        if (!hidden) {
+            s->content_bg.hidden = NO;
+            layout_backdrop(s, s->window.contentView.bounds.size);
+        }
+        apply_glass(s);
+        [s->window invalidateShadow];
     }
     return 1;
 }

@@ -48,6 +48,9 @@ typedef struct FakeProxy {
     int32_t                    dest_h;
     uint32_t                   kbd_mode;
     uint32_t                   kbd_set_count;
+    uint32_t                   anchor;
+    int32_t                    margin_left, margin_top;
+    struct FakeProxy           *input_region;
     uint32_t                   acked_serial;
 } FakeProxy;
 
@@ -146,6 +149,8 @@ struct wl_proxy *wl_proxy_marshal_flags(
     } else if (p->iface == &wl_surface_interface) {
         if (opcode == WL_SURFACE_ATTACH) {
             p->attached_buf = va_arg(ap, void *);
+        } else if (opcode == WL_SURFACE_SET_INPUT_REGION) {
+            p->input_region = va_arg(ap, void *);
         } else if (opcode == WL_SURFACE_COMMIT) {
             p->commits++;
             if (p->first_commit_seq == 0u) p->first_commit_seq = ++g_seq;
@@ -159,6 +164,13 @@ struct wl_proxy *wl_proxy_marshal_flags(
             p->kbd_set_count++;
         } else if (opcode == SB_WLR_LAYER_SURFACE_ACK_CONFIGURE) {
             p->acked_serial = va_arg(ap, uint32_t);
+        } else if (opcode == SB_WLR_LAYER_SURFACE_SET_ANCHOR) {
+            p->anchor = va_arg(ap, uint32_t);
+        } else if (opcode == SB_WLR_LAYER_SURFACE_SET_MARGIN) {
+            p->margin_top = va_arg(ap, int32_t);
+            (void)va_arg(ap, int32_t);
+            (void)va_arg(ap, int32_t);
+            p->margin_left = va_arg(ap, int32_t);
         }
     } else if (p->iface == &wl_output_interface && opcode == WL_OUTPUT_RELEASE) {
         p->released = true;
@@ -272,7 +284,7 @@ static void test_multi_output_create_order_and_shared_buffer(void) {
     // Duplicate registry name is ignored.
     sb_sh_wl_output_add(&s, s.wl_reg, 20u, 3u);
     assert(fake_count_alive(&wl_output_interface) == 3u);
-    assert(as_fake(s.wl_outputs[0].proxy)->version == 3u);
+    assert(as_fake(s.wl_outputs[0].proxy)->version == 4u); // The dial uses the connector name.
     assert(as_fake(s.wl_outputs[2].proxy)->version == 2u);
 
     s.wl_surf = wl_compositor_create_surface(s.wl_comp);
@@ -504,12 +516,37 @@ static void test_output_cap_and_partial_create_failure(void) {
     assert(fake_count_alive(&sb_wp_viewport_interface) == 0u);
 }
 
+static void test_dial_layer(const bool with_backdrop) {
+    LinuxShell s;
+    init_shell(&s, 4u);
+    sb_sh_wl_output_add(&s, s.wl_reg, 10u, 4u);
+    sb_sh_wl_output_add(&s, s.wl_reg, 20u, 4u);
+    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
+    s.ui_scale = 1.0f;
+    s.dial.panel = true;
+    s.dial.output_name = 20u;
+    s.dial.output = (SbDialBounds){ -1920, 0, 1920, 1080 };
+    s.dial.frame = sb_dial_frame(-1910, 45, -1920, 32, 0, 1080, s.ui_scale);
+    assert(sb_sh_wl_attach_layer_role(&s, 750, 460, with_backdrop));
+    FakeProxy *layer = as_fake(s.wl_layer_surf);
+    assert(layer->output_arg == s.wl_outputs[1].proxy);
+    assert(layer->anchor == (SB_WLR_ANCHOR_TOP | SB_WLR_ANCHOR_LEFT));
+    assert(layer->margin_left == -187 && layer->margin_top == -10);
+    assert(layer->kbd_mode == SB_WLR_KBD_EXCLUSIVE); // Search and Escape work immediately.
+    assert(as_fake(s.wl_surf)->input_region);
+    sb_sh_wl_destroy_surface_exts(&s);
+    wl_surface_destroy(s.wl_surf);
+    sb_sh_wl_outputs_destroy(&s);
+}
+
 int main(void) {
     test_zero_outputs_fallback();
     test_multi_output_create_order_and_shared_buffer();
     test_partial_and_total_timeout();
     test_closed_and_global_remove_and_hotplug();
     test_output_cap_and_partial_create_failure();
+    test_dial_layer(true);
+    test_dial_layer(false);
     printf("wayland_backdrop_linux_test: ok\n");
     return 0;
 }

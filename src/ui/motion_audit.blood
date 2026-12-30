@@ -350,7 +350,7 @@ priv fn ma_print_samples(tr: MotionTrace) needs { std.os.Libc } {
 /// CLI entry point for --motion-trace [all|popover_open|popover_close|mode_switch|scroll_down|pin_reorder|pin_drag|storage_scan].
 priv fn run_motion_trace(target: str) -> u8 needs { std.os.Libc } {
     let names: Vec<str> = if target.len() == 0 || target == "all" {
-        ["popover_open", "popover_close", "mode_switch", "scroll_down", "pin_reorder", "pin_drag", "storage_scan"]
+        ["popover_open", "popover_close", "mode_switch", "scroll_down", "pin_reorder", "pin_drag", "storage_scan", "mouse_dial"]
     } else {
         [target.clone()]
     }
@@ -364,7 +364,7 @@ priv fn run_motion_trace(target: str) -> u8 needs { std.os.Libc } {
                 traces.push(tr)
             }
             .None => {
-                ma_print("switchblade --motion-trace: unknown scenario '$name' (expected all|popover_open|popover_close|mode_switch|scroll_down|pin_reorder|pin_drag|storage_scan)")
+                ma_print("switchblade --motion-trace: unknown scenario '$name' (expected all|popover_open|popover_close|mode_switch|scroll_down|pin_reorder|pin_drag|storage_scan|mouse_dial)")
                 all_ok = false
             }
         }

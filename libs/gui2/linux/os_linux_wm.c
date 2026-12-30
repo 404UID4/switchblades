@@ -420,7 +420,7 @@ static bool wm_has_atom(const uint32_t *list, uint32_t n, xcb_atom_t a) {
     return false;
 }
 
-static void wm_x11_metrics(WmOut *o) {
+static void wm_x11_metrics(WmOut *o, uint32_t active) {
     int scr_num = 0;
     xcb_connection_t *c = xcb_connect(NULL, &scr_num);
     if (!c || xcb_connection_has_error(c)) {
@@ -457,10 +457,8 @@ static void wm_x11_metrics(WmOut *o) {
         wm_put(o, "WORKAREA\t%d\t%d\t%u\t%u\n", (int32_t)wa[wa_ix * 4u], (int32_t)wa[wa_ix * 4u + 1u], wa[wa_ix * 4u + 2u], wa[wa_ix * 4u + 3u]);
     }
 
-    uint32_t active = 0;
-    if (wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1) == 1 && active != 0) {
-        wm_put(o, "ACTIVE\t%u\n", active);
-    }
+    if (!active) (void)wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1);
+    if (active) wm_put(o, "ACTIVE\t%u\n", active);
 
     xcb_atom_t a_desk = wm_atom(c, "_NET_WM_DESKTOP");
     xcb_atom_t a_state = wm_atom(c, "_NET_WM_STATE");
@@ -685,15 +683,25 @@ static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float 
     return wm_sway_reply_ok(reply, rlen) ? 1u : 0u;
 }
 
+// Standalone WM tests link only the existing compositor adapters.
+extern uint64_t gui2_linux_kde_dial_window_metrics(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
+extern uint64_t gui2_linux_kde_dial_window_frame(uint64_t, uint64_t, uint64_t,
+                                                float, float, float, float, uint64_t) __attribute__((weak));
+extern uint32_t gui2_linux_xcb_dial_window_target(uint64_t) __attribute__((weak));
+
 uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8_t *buf, uint64_t cap) {
     (void)scan;
     if (gui2_linux_shell_is_headless(host) || !buf || cap == 0) return 0;
     WmOut o = { .buf = (char *)buf, .cap = (size_t)cap, .len = 0, .full = false };
     WmBackend be = wm_backend();
+    if (be == WM_NONE && gui2_linux_kde_dial_window_metrics) {
+        uint64_t n = gui2_linux_kde_dial_window_metrics(host, buf, cap);
+        if (n) return n;
+    }
     static const char *names[] = { "unsupported", "x11", "hyprland", "sway" };
     wm_put(&o, "WINFRAME_LINUX_V1\nBACKEND\t%s\nSELF\t%d\n", names[be], (int)getpid());
     if (be == WM_X11) {
-        wm_x11_metrics(&o);
+        wm_x11_metrics(&o, gui2_linux_xcb_dial_window_target ? gui2_linux_xcb_dial_window_target(host) : 0);
     } else if (be == WM_HYPRLAND || be == WM_SWAY) {
         size_t tcap = (size_t)cap;
         char *tmp = (char *)malloc(tcap);
@@ -718,7 +726,11 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
         case WM_X11: return wm_x11_apply(wid, x, y, w, h, op);
         case WM_HYPRLAND: return wm_hypr_apply(wid, x, y, w, h, op);
         case WM_SWAY: return wm_sway_apply(wid, x, y, w, h, op);
-        case WM_NONE: break;
+        case WM_NONE:
+            if (gui2_linux_kde_dial_window_frame) {
+                return gui2_linux_kde_dial_window_frame(host, wid, pid, x, y, w, h, op);
+            }
+            break;
     }
     return 0;
 }

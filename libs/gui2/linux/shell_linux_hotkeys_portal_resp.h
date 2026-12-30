@@ -5,9 +5,11 @@ typedef struct {
     uint64_t create_deadline;
     uint64_t create_gen;
     bool     create_has_summon;
+    bool     create_has_dial;
     char     bind_req[256];
     uint64_t bind_gen;
     bool     bind_has_summon;
+    bool     bind_has_dial;
 } SbHkPortalPending;
 
 typedef struct {
@@ -22,6 +24,7 @@ static inline void sb_hk_portal_add_matches(const SbDBusApi *a, SbDBusConn *conn
     static const char *const rules[] = {
         "type='signal',interface='" SB_PORTAL_REQ_IFACE "',member='Response'",
         "type='signal',interface='" SB_PORTAL_GS_IFACE "',member='Activated'",
+        "type='signal',interface='" SB_PORTAL_GS_IFACE "',member='Deactivated'",
         "type='signal',interface='" SB_PORTAL_GS_IFACE "',member='ShortcutsChanged'",
         "type='signal',interface='" SB_PORTAL_SES_IFACE "',member='Closed'",
         "type='signal',sender='" SB_DBUS_IFACE "',interface='" SB_DBUS_IFACE
@@ -82,9 +85,12 @@ static inline bool sb_hk_portal_handle_lifecycle(const SbDBusApi *a, SbDBusMsg *
     return false;
 }
 
-static inline bool sb_hk_portal_has_summon(const SbHkPortalEntry *entries, uint32_t count) {
-    for (uint32_t i = 0u; i < count; i++) if (entries[i].id == 1u) return true;
+static inline bool sb_hk_portal_has_id(const SbHkPortalEntry *entries, uint32_t count, uint32_t id) {
+    for (uint32_t i = 0u; i < count; i++) if (entries[i].id == id) return true;
     return false;
+}
+static inline bool sb_hk_portal_has_summon(const SbHkPortalEntry *entries, uint32_t count) {
+    return sb_hk_portal_has_id(entries, count, 1u);
 }
 
 static inline bool sb_hk_portal_is_space(char c) {
@@ -129,6 +135,30 @@ static inline void sb_hk_portal_emit_status_ex(SbHkPortal *p, uint64_t gen, uint
 
 static inline void sb_hk_portal_emit_status(SbHkPortal *p, uint64_t gen, uint32_t id, bool bound) {
     sb_hk_portal_emit_status_ex(p, gen, id, bound, NULL);
+}
+
+// KDE uses QKeySequence::NativeText, which localizes modifier names. Accept a single F9
+// chord with two modifier labels, then require the same label after assignment. The physical
+// button trial proves that this label really refers to the chord installed in KWin.
+static inline bool sb_hk_portal_dial_trigger(const char *trigger) {
+    const char *first = strchr(trigger, '+');
+    if (!first || first == trigger || strchr(trigger, ',')) return false;
+    const char *second = strchr(first + 1, '+');
+    if (!second || second == first + 1) return false;
+    const char *key = second + 1;
+    while (sb_hk_portal_is_space(*key)) ++key;
+    return strcmp(key, "F9") == 0;
+}
+
+static inline void sb_hk_portal_dial_status(SbHkPortal *p, uint64_t gen, const char *trigger) {
+    bool bound = false;
+    pthread_mutex_lock(&p->mu);
+    if (!p->stop && p->gen == gen && sb_hk_portal_dial_trigger(trigger)) {
+        if (!p->dial_trigger[0]) snprintf(p->dial_trigger, sizeof(p->dial_trigger), "%s", trigger);
+        bound = strcmp(p->dial_trigger, trigger) == 0;
+    }
+    pthread_mutex_unlock(&p->mu);
+    sb_hk_portal_emit_status(p, gen, SB_HK_DIAL_ID, bound);
 }
 
 static inline uint64_t sb_hk_portal_read_summon_trigger(SbHotkeyMgr *mgr, uint8_t *buf, uint64_t cap) {
@@ -279,7 +309,7 @@ static inline bool sb_hk_portal_handle_shortcuts_changed(SbHkPortal *p, SbDBusMs
                                                          const char *session_path, bool session_bound) {
     const SbDBusApi *a = &p->api;
     if (!a->msg_is_signal(msg, SB_PORTAL_GS_IFACE, "ShortcutsChanged")) return false;
-    if (!session_path[0] || !session_bound || pend->bind_req[0] || !pend->bind_has_summon) return true;
+    if (!session_path[0] || !session_bound || pend->bind_req[0]) return true;
     SbDBusMessageIter it;
     if (!a->iter_init(msg, &it) || a->iter_get_arg_type(&it) != SB_DBUS_TYPE_OBJECT_PATH) return true;
     const char *sh = NULL;
@@ -288,8 +318,12 @@ static inline bool sb_hk_portal_handle_shortcuts_changed(SbHkPortal *p, SbDBusMs
     if (!a->iter_next(&it) || a->iter_get_arg_type(&it) != SB_DBUS_TYPE_ARRAY) return true;
     bool has_trig = false;
     char trig[256] = { 0 };
-    if (!sb_hk_portal_find_shortcut(a, &it, 1u, &has_trig, trig, sizeof(trig))) return true;
-    bool bound = sb_hk_portal_trigger_bound(has_trig, trig);
-    sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, bound, trig);
+    if (pend->bind_has_summon && sb_hk_portal_find_shortcut(a, &it, 1u, &has_trig, trig, sizeof(trig))) {
+        sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, sb_hk_portal_trigger_bound(has_trig, trig), trig);
+    }
+    if (pend->bind_has_dial) {
+        bool found = sb_hk_portal_find_shortcut(a, &it, SB_HK_DIAL_ID, &has_trig, trig, sizeof(trig));
+        sb_hk_portal_dial_status(p, pend->bind_gen, found ? trig : "");
+    }
     return true;
 }

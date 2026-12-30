@@ -147,6 +147,10 @@ pub extern service DesktopHost {
     fn start_drag(host: u64) -> u64 = "switchblade_mac_start_drag"
     /// Clears any dragged panel offset and re-centers the panel at its default position on the active display.
     fn reset_panel_position(host: u64) -> u64 = "switchblade_mac_reset_panel_position"
+    /// Prepares the transparent dial at the captured press (1), or restores the previous panel (0).
+    fn dial_panel(host: u64, enabled: u64) -> u64 = "switchblade_mac_dial_panel"
+    /// Configures the dial trigger (0 off, 1 middle, 2 back, 3 forward). Returns 1 when applied, 2 while calibrating, 0 if unavailable.
+    fn dial_bind(host: u64, button: u64) -> u64 = "switchblade_mac_dial_bind"
     /// Enqueues the next headless CLI script event via `blood_mac_post_event`; 0 in live mode.
     fn headless_step(host: u64) -> u64 = "switchblade_mac_headless_step"
     /// Main-thread pre-present sync: binds latest camera frame to external slot 1 and uploads ready thumbs.

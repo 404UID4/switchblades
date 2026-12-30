@@ -86,6 +86,10 @@ run_suite dict_mac_test "${C23_FLAGS[@]}" \
   -framework Cocoa -framework CoreServices -Wl,-dead_strip \
   tests/dict_mac_test.m
 
+run_suite dial_core_test -std=c23 -O2 -Wall -Wextra -Werror tests/dial_core_test.c
+run_suite dial_mac_test "${C23_FLAGS[@]}" \
+  -framework Cocoa -framework ApplicationServices -Wl,-dead_strip tests/dial_mac_test.m
+
 run_suite keys_mac_test "${C23_FLAGS[@]}" \
   -framework Cocoa -framework Carbon \
   tests/keys_mac_test.m

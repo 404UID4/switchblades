@@ -1,0 +1,128 @@
+/// The existing GPU arc profile accepts a corner radius in end_w.y and gutter in arc.w.
+/// Every primitive here uses logical points. Preview and launcher use the same encoder.
+namespace switchblade
+
+priv const DIAL_CLIP: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+
+pub struct DialCanvas {
+    x: f32
+    y: f32
+    scale: f32
+    skin: DialSkin
+    alpha: f32 = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect {
+    ui.Rect { x: x - w * 0.5, y: y - h * 0.5, w, h }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialCanvas.at(c: DialCanvas, turn: f32, r: f32) -> (f32, f32) {
+    let (x, y) = dial_point(turn, r * c.scale)
+    (c.x + x, c.y + y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_arc(mut vs: LauncherViewState, c: DialCanvas, face: DialSector, gap: f32, corner: f32, ink: ThemeRgba, alpha: f32) {
+    let r = 0.5 * (face.edge + face.inner) * c.scale
+    let hw = 0.5 * (face.edge - face.inner) * c.scale
+    let start = (face.start - 0.25) * ui.motion.TAU
+    let sweep = face.span * ui.motion.TAU
+    if hw <= 0.05 || alpha * c.alpha <= 0.001 { return () }
+    let k = std.num.min(hw, std.num.min(corner * c.scale, (0.5 * sweep * face.inner - gap) * c.scale))
+    vs.buffers.strokes.push(ui.stroke_inst(c.x, c.y, start, start + sweep,
+        r, std.num.max(k, 0.0), hw, r * sweep, 0.0, 1.0, 0.0, gap * c.scale, 255,
+        ui.STROKE_ARC, 0, ink.to_ui(), c.alpha * alpha, ui.NO_CLIP))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_light(mut vs: LauncherViewState, x: f32, y: f32, radius: f32, ink: ThemeRgba, alpha: f32) {
+    if alpha <= 0.001 { return () }
+    vs.buffers.quads.push(ui.glow_quad(x, y, radius, radius, DIAL_CLIP, 0, ink.to_ui(), 0.39, alpha))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, selected: bool, luminous: bool, alpha: f32, phase: f32) {
+    let m = c.skin.m
+    let ink = if selected { c.skin.selected } else { c.skin.tile }
+    let corner = std.num.min(m.corner, (sector.edge - sector.inner) * 0.28)
+    if m.rim > 0.0 {
+        dial_arc(mut vs, c, sector, m.gap, corner, c.skin.ink, 0.7 * alpha)
+    }
+    let inside = DialSector { inner: sector.inner + m.rim, edge: sector.edge - m.rim, ..sector }
+    dial_arc(mut vs, c, inside, m.gap + m.rim, corner - m.rim, ink, alpha)
+    if luminous && m.glow > 0.0 && sector.edge - sector.inner > 3.0 {
+        let glow = alpha * m.glow * c.alpha
+        // Glows sit behind the face. A pair of concentric highlights follows each edge.
+        for i: u64 in 0..4 {
+            let outer = i < 2
+            let side = if i % 2 == 0 { 0.23 } else { 0.77 }
+            let t = sector.start + sector.span * (side + 0.04 * std.f32.sin(phase + i.to_f32()))
+            let radius = if outer { sector.edge } else { sector.inner }
+            let tint = if i == 1 || i == 2 { c.skin.cool } else { c.skin.warm }
+            let steps: u64 = if sector.span > 0.14 { 16 } else { 8 }
+            for j: u64 in 0..(steps + 1) {
+                let u = 2.0 * j.to_f32() / steps.to_f32() - 1.0
+                let (x, y) = c.at(t + sector.span * u * 0.18, radius)
+                let power = (1.0 - u * u * 0.94) * glow
+                dial_light(mut vs, x, y, m.glow_radius * c.scale, tint, power * 0.64)
+            }
+            for j: u64 in 0..3 {
+                let half = 2.7 - j.to_f32()
+                let span = sector.span * (0.26 - j.to_f32() * 0.045)
+                let band = DialSector { inner: radius - half, edge: radius + half, start: t - span * 0.5, span }
+                dial_arc(mut vs, c, band, 0.0, half, tint, (0.16 + 0.24 * j.to_f32()) * alpha * m.glow)
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_tick(mut vs: LauncherViewState, c: DialCanvas, t: f32, r: f32, len: f32, width: f32, ink: ThemeRgba, alpha: f32) {
+    let (x, y) = c.at(t, r)
+    let (dx, dy) = dial_point(t, len * c.scale)
+    vs.buffers.strokes.push(ui.stroke_inst(x, y, x + dx * 0.5, y + dy * 0.5, x + dx, y + dy,
+        width * 0.5 * c.scale, len * c.scale, 0.0, 1.0, 0.0, 0.0, 255, ui.STROKE_LINE, ui.CAP_ROUND,
+        ink.to_ui(), alpha * c.alpha, ui.NO_CLIP))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_ticks(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: DialMotion) {
+    let m = c.skin.m
+    if m.tick_count == 0 { return () }
+    for i: u64 in 0..8 {
+        let s = dial_sector(p, m, i)
+        let edge = s.edge + (if g.slot == .Some(i) { p.reveal.x * (m.fan_edge - m.raised) } else { 0.0 })
+        let n = std.num.max(1, (m.tick_count.to_f32() * s.span * edge / m.edge).round().to_u64())
+        for j: u64 in 0..n {
+            let section = j.to_f32() / n.to_f32()
+            let t = s.start + s.span * section
+            let major = j % m.tick_major == 0
+            dial_tick(mut vs, c, t, edge + 6.0, if major { 6.0 } else { 2.8 },
+                if major { 0.9 } else { 0.6 }, c.skin.ink, if major { 0.43 } else { 0.19 })
+        }
+    }
+    if g.slot is .Some(i) {
+        let r = if g.fan { m.fan_edge } else { dial_sector(p, m, i).edge }
+        dial_tick(mut vs, c, g.turn, r + 4.0, 9.0, 1.7, c.skin.cool, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_text(mut vs: LauncherViewState, text: str, x: f32, y: f32, width: f32, size: f32, weight: u8, color: ThemeRgba, alpha: f32) {
+    if alpha <= 0.002 || text.is_empty() { return () }
+    let (off, len) = view_push_text(mut vs.text, text)
+    encode_text_run(mut vs.buffers, dial_rect(x, y, width, size * 1.5), DIAL_CLIP, off, len,
+        size, weight, 1, color.r, color.g, color.b, view_fade_a8(255, alpha))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_icon(mut vs: LauncherViewState, symbol: str, path: str, x: f32, y: f32, size: f32, weight: u8, color: ThemeRgba, alpha: f32) {
+    if alpha <= 0.002 { return () }
+    let file = path.len() > 0
+    let (off, len) = if file { view_push_text(mut vs.text, path) } else { view_push_text(mut vs.text, symbol) }
+    let side = if file { size * 1.3 } else { size }
+    encode_icon_run(mut vs.icons, dial_rect(x, y, side, side), DIAL_CLIP, off, len,
+        if file { ICON_FILE_PATH | ICON_OVERLAY } else { ICON_SF_SYMBOL | ICON_OVERLAY }, weight, size, color.r, color.g, color.b, view_fade_a8(255, alpha))
+}

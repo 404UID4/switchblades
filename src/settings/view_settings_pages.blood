@@ -288,7 +288,7 @@ priv fn render_settings_password_page(mut vs: LauncherViewState, draft: str, has
 /// Draw the open Settings sub-view `page` over the whole panel; `glass` is what list rows select on.
 priv fn render_settings_page_view(mut vs: LauncherViewState, page: SettingsPage, toast: str, full_clip: ui.Rect, glass: GlassConfig) needs { TextMeasure } {
     match page {
-        SettingsPage.None => ()
+        SettingsPage.None | SettingsPage.MouseLauncher { .. } => ()
         SettingsPage.IgnoredApps { draft, note, items, scroll, undo, caret, anchor } => render_settings_ignored_page(
             mut vs, draft, caret, anchor, note, items, scroll, undo.len() > 0,
             IgnoredPageCopy {

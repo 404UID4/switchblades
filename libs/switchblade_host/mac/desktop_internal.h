@@ -48,6 +48,9 @@ typedef struct SwitchbladeDesktop {
     uint32_t           h_pt;
     float              scale;
     NSRect             automatic_frame;
+    bool               dial_panel;
+    bool               dial_restore_shadow;
+    NSRect             dial_restore_frame;
     _Atomic uint64_t   last_show_ns;
     DesktopPermGuard   perm_guard;
     uint64_t           summon_gen;
@@ -184,6 +187,8 @@ DESKTOP_INTERNAL void ax_request_access(void);
 
 // desktop_mac.m
 DESKTOP_INTERNAL void     desktop_position_panel_on_active_screen(SwitchbladeDesktop *d);
+DESKTOP_INTERNAL void     desktop_dial_cancel_input(uint64_t host);
+DESKTOP_INTERNAL void     ax_open_dialog_shutdown(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void     desktop_yield_window_for_system_ui(void);
 DESKTOP_INTERNAL void     desktop_reassert_key(SwitchbladeDesktop *d, bool restore_status_level);
 DESKTOP_INTERNAL void     on_async_data_ready(void *ctx, int32_t menu_a);

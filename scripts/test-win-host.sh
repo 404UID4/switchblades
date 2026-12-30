@@ -71,6 +71,12 @@ echo "=== keys_win_core_test ==="
 "$CC" "${CFLAGS[@]}" tests/keys_win_core_test.c -o "$WORK/keys_win_core_test.exe"
 run_exe "$WORK/keys_win_core_test.exe"
 
+echo "=== dial_core_test and dial_win_test ==="
+"$CC" "${CFLAGS[@]}" tests/dial_core_test.c -o "$WORK/dial_core_test.exe"
+run_exe "$WORK/dial_core_test.exe"
+"$CC" "${CFLAGS[@]}" tests/dial_win_test.c -o "$WORK/dial_win_test.exe" -luser32
+run_exe "$WORK/dial_win_test.exe"
+
 echo "=== keys_win_test ==="
 "$CC" "${CFLAGS[@]}" tests/keys_win.c -o "$WORK/keys_win_test.exe" -luser32
 run_exe "$WORK/keys_win_test.exe"

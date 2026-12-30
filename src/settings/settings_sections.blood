@@ -94,6 +94,7 @@ priv fn settings_step_tab_for(cur: SettingsSection, forward: bool, platform: Pla
 /// chevron, and returns to the tab and row it was opened from.
 pub enum SettingsPage {
     None,
+    MouseLauncher { editor: DialSettingsState },
     /// The ignored-apps editor: the bundle ID or name being typed, why the last add was refused, and a
     /// snapshot of the ignore list so the renderer needs no launcher state.
     IgnoredApps { draft: str, note: str, items: Vec<str>, scroll: f32 = 0.0, undo: Vec<str> = [], caret: u64 = 0, anchor: u64 = 0 },

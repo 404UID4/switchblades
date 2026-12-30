@@ -1,0 +1,140 @@
+/// Built-in dial assignments and exact resolution against the current launcher catalog.
+namespace switchblade
+
+priv const DIAL_SEARCH_KEY: str = "dial:search"
+
+priv struct DialBuiltin {
+    title: str
+    symbol: str
+    key: str
+    actions: [str; 3]
+    labels: [str; 3]
+}
+
+priv const DIAL_BUILTINS: [DialBuiltin; 8] = [
+    DialBuiltin { title: "Clipboard", symbol: "doc.on.clipboard.fill", key: "cmd:clipboard",
+        actions: ["cmd:snippets", "cmd:paste_deck", "cmd:create_snippet"], labels: ["Snippets", "Paste Deck", "New Snippet"] },
+    DialBuiltin { title: "Windows", symbol: "macwindow.on.rectangle", key: "cmd:window_center",
+        actions: ["cmd:window_left_half", "cmd:window_maximize", "cmd:window_right_half"], labels: ["Left Half", "Maximize", "Right Half"] },
+    DialBuiltin { title: "Media", symbol: "play.circle.fill", key: "cmd:media_play_pause",
+        actions: ["cmd:media_prev", "cmd:audio_mute", "cmd:media_next"], labels: ["Previous", "Mute", "Next"] },
+    DialBuiltin { title: "Scratchpad", symbol: "square.and.pencil", key: "cmd:scratchpad",
+        actions: ["cmd:create_snippet", "cmd:translate", "cmd:dictionary"], labels: ["New Snippet", "Translate", "Dictionary"] },
+    DialBuiltin { title: "Files", symbol: "folder.fill", key: "cmd:search_files",
+        actions: ["cmd:copy_latest_download", "cmd:open_latest_download", "cmd:open_trash"], labels: ["Copy Latest", "Open Latest", "Trash"] },
+    DialBuiltin { title: "Emoji", symbol: "face.smiling.inverse", key: "cmd:emoji",
+        actions: ["cmd:gif", "cmd:pick_color", "cmd:screen_ocr"], labels: ["GIFs", "Pick Color", "Screen OCR"] },
+    DialBuiltin { title: "Focus", symbol: "timer", key: "dial:timer:25m",
+        actions: ["dial:timer:5m", "cmd:timers", "dial:timer:45m"], labels: ["5 min", "Timers", "45 min"] },
+    DialBuiltin { title: "Search", symbol: "magnifyingglass", key: DIAL_SEARCH_KEY,
+        actions: ["cmd:dictionary", "cmd:calc_history", "cmd:edit_quicklinks"], labels: ["Dictionary", "Calc History", "Quicklinks"] },
+]
+
+priv fn dial_builtin(slot: DialSlotConfig) -> DialBuiltin {
+    DIAL_BUILTINS[std.num.min(slot.builtin, DIAL_SLOT_COUNT - 1)].clone()
+}
+
+priv fn dial_primary_key(slot: DialSlotConfig) -> str {
+    if slot.key.len() > 0 { slot.key.clone() } else { dial_builtin(slot).key }
+}
+
+priv fn dial_action_key(slot: DialSlotConfig, action: u64) -> str {
+    if action >= DIAL_ACTION_COUNT { return "" }
+    if slot.actions[action].len() > 0 { return slot.actions[action].clone() }
+    if slot.key.len() > 0 { return "" }
+    dial_builtin(slot).actions[action].clone()
+}
+
+priv fn dial_slot_is_search(st: LauncherState, slot: u64) -> bool {
+    slot < DIAL_SLOT_COUNT && dial_primary_key(st.dial_config.slot(slot)) == DIAL_SEARCH_KEY
+}
+
+priv fn dial_slot_action_has_target(st: LauncherState, slot: u64, action: u64) -> bool {
+    slot < DIAL_SLOT_COUNT && dial_action_key(st.dial_config.slot(slot), action).len() > 0
+}
+
+priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<DisplayRow> {
+    if key.len() == 0 || key == cmd_slug(SystemAction.OpenMouseDial) || OverrideStore.is_key_hidden_on(st.overrides, key, st.platform) { return .None }
+    let pinned = OverrideStore.is_pinned(st.overrides, key)
+    let rc = RankReceipt {}
+    if key.starts_with("app:") {
+        for i: u64 in 0..st.catalog.cat.apps.len() {
+            let a = st.catalog.cat.apps[i]
+            if a.uri_key == key { return .Some(row_from_app(a, i, pinned, rc)) }
+        }
+    } else if key.starts_with("file:") {
+        let id = SearchIndex.find_path(st.idx, key[5..key.len()]) ?? return .None
+        let i = id.raw.to_u64()
+        if (st.idx.name_masks[i] & APP_MASK_BIT) != 0 { return .None }
+        let e = st.idx.entries[i]
+        if !OverrideStore.is_file_excluded(st.overrides, e.path, e.kind is EntryKind.Dir, st.platform) {
+            return .Some(row_from_entry_rc(e, id, key.clone(), pinned, rc))
+        }
+    } else if key.starts_with("script:") {
+        for sc in st.catalog.scripts.items {
+            if sc.uri_key == key { return .Some(row_from_script(sc, RowBuildFlags { pinned, has_sel: app_script_selection(st).len() > 0 }, rc)) }
+        }
+    } else if key.starts_with("ext:") && OverrideStore.ext_allows(st.overrides, key) {
+        if ExtRegistry.find_uri(st.catalog.exts, key) is .Some(cmd) {
+            return .Some(row_from_ext(cmd, RowBuildFlags { pinned, has_sel: app_script_selection(st).len() > 0 }, rc))
+        }
+    } else if key.starts_with("snip:") {
+        for s in st.catalog.snippets.items {
+            if snippet_key(s) == key { return .Some(row_from_snippet(s, pinned, rc)) }
+        }
+    } else if key.starts_with("ql:") {
+        for q in st.catalog.quicklinks {
+            if quicklink_key(q) == key { return .Some(row_from_quicklink_rc(q, pinned, rc)) }
+        }
+    } else if key.starts_with("dial:timer:") {
+        let duration = key["dial:timer:".len()..key.len()]
+        let query = "timer $duration"
+        if timer_parse_entry_query(query, now_s, st.rt.tz_offset_s) is .Some {
+            return .Some(row_inline(DisplayRowKind.Timer, duration.clone(), "Timer", query, uri_key: key.clone(), sf_symbol: "timer", answer_from: "Timer"))
+        }
+    } else {
+        for i: u64 in 0..st.catalog.cmds.len() {
+            if st.catalog.cmds[i].slug == key {
+                return .Some(row_from_cmd_rc(st.catalog.cmds, CmdId { raw: i.to_u32() }, pinned, rc))
+            }
+        }
+    }
+    .None
+}
+
+priv fn dial_slot_row(st: LauncherState, slot: u64, now_s: i64) -> Option<DisplayRow> {
+    if slot >= DIAL_SLOT_COUNT { return .None }
+    dial_resolve_row(st, dial_primary_key(st.dial_config.slot(slot)), now_s)
+}
+
+priv fn dial_slot_action_row(st: LauncherState, slot: u64, action: u64, now_s: i64) -> Option<DisplayRow> {
+    if slot >= DIAL_SLOT_COUNT { return .None }
+    dial_resolve_row(st, dial_action_key(st.dial_config.slot(slot), action), now_s)
+}
+
+priv fn dial_key_label(st: LauncherState, key: str) -> str {
+    if key == DIAL_SEARCH_KEY { return "Search" }
+    if dial_resolve_row(st, key, 0) is .Some(row) { return row.title.clone() }
+    let tail = alias_key_tail(key)
+    if key.starts_with("app:") || key.starts_with("file:") { path_basename(tail, st.platform) }
+    else { tail }
+}
+
+priv fn dial_slot_title(st: LauncherState, slot: u64) -> str {
+    if slot >= DIAL_SLOT_COUNT { return "" }
+    let s = st.dial_config.slot(slot)
+    if s.key.len() > 0 { dial_key_label(st, s.key) } else { dial_builtin(s).title }
+}
+
+priv fn dial_slot_symbol(st: LauncherState, slot: u64) -> str {
+    if slot >= DIAL_SLOT_COUNT { return "" }
+    let s = st.dial_config.slot(slot)
+    if s.key.len() == 0 { dial_builtin(s).symbol } else { "" }
+}
+
+priv fn dial_action_title(st: LauncherState, slot: u64, action: u64) -> str {
+    if slot >= DIAL_SLOT_COUNT || action >= DIAL_ACTION_COUNT { return "" }
+    let s = st.dial_config.slot(slot)
+    if s.actions[action].len() > 0 || s.key.len() > 0 { "" }
+    else { dial_builtin(s).labels[action].clone() }
+}

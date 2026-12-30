@@ -90,7 +90,9 @@ priv fn app_handle_ime_event(
     if commit {
         app_clear_query_preedit(mut st)
         if st.visible && text.len() > 0 && !st.overlay.actions.recording() {
-            if st.overlay.card is PanelCard.OpenWith { .. } {
+            if !(st.dial.g.phase is DialPhase.Closed) {
+                dial_insert(mut st, mut vs, host, text)
+            } else if st.overlay.card is PanelCard.OpenWith { .. } {
                 app_open_with_append(mut st, text)
             } else if st.overlay.card is PanelCard.None {
                 for ch: u32 in text.chars() {
@@ -179,6 +181,10 @@ priv fn ime_root_scope_pill_name(st: LauncherState) -> str {
 /// overlay, editor, or sub-page field; in the shared search bar, anchors at the visible start of
 /// any marked span while UTF-16 selection offsets stay at `st.query`'s original replacement range.
 priv fn app_ime_cursor_for(st: LauncherState) -> ui.ImeCursor needs { TextMeasure } {
+    if !(st.dial.g.phase is DialPhase.Closed) && st.visible {
+        let field = dial_rect(DIAL_CX, DIAL_CY - 7.5, 100.0, 24.0)
+        return ime_field_cursor(field, 0.0, st.query, st.input.query_cursor, st.input.query_anchor, TYPE_LABEL)
+    }
     if st.visible && !st.overlay.actions.recording() && st.overlay.card is PanelCard.OpenWith { shown } {
         return app_open_with_ime_cursor(st.overlay.open_with, shown)
     }
@@ -245,6 +251,10 @@ priv fn app_ime_cursor_for(st: LauncherState) -> ui.ImeCursor needs { TextMeasur
             }
             SettingsPage.AiModel { editor } => {
                 return ime_field_cursor(settings_page_input_rect(), SETTINGS_FIELD_PAD_X, editor.draft, editor.cursor, editor.anchor, TYPE_LABEL)
+            }
+            SettingsPage.MouseLauncher { editor } => {
+                if editor.picker is .Some(p) { return ime_field_cursor(settings_page_input_rect(), SETTINGS_FIELD_PAD_X, p.query, p.cursor, p.anchor, TYPE_LABEL) }
+                return ui.ImeCursor.inactive()
             }
             SettingsPage.OpenCodePassword { draft, has_existing, .. } => {
                 let r = settings_pw_input_rect(has_existing)

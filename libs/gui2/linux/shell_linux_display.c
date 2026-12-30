@@ -383,27 +383,7 @@ static xcb_atom_t xcb_intern(xcb_connection_t *c, const char *name) {
     return a;
 }
 
-static xcb_visualid_t find_xcb_argb32_visual(xcb_screen_t *scr) {
-    xcb_depth_iterator_t di = xcb_screen_allowed_depths_iterator(scr);
-    for (; di.rem; xcb_depth_next(&di)) {
-        if (di.data->depth != 32) continue;
-        xcb_visualtype_iterator_t vi = xcb_depth_visuals_iterator(di.data);
-        for (; vi.rem; xcb_visualtype_next(&vi)) {
-            if (vi.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR) return vi.data->visual_id;
-        }
-    }
-    return 0;
-}
-
-static void xcb_recenter_window(LinuxShell *s) {
-    uint16_t pw = (uint16_t)lroundf((float)s->w_pt * s->scale);
-    uint16_t ph = (uint16_t)lroundf((float)s->h_pt * s->scale);
-    int16_t cx = 0, cy = 0;
-    sb_sh_xcb_compute_panel_pos(s->xcb_conn, s->xcb_root, s->xcb_win, s->xcb_net_active, pw, ph, 0, 0, &cx, &cy);
-    if (pw >= 16u && ph >= 16u) sb_sh_xcb_set_normal_hints(s->xcb_conn, s->xcb_win, cx, cy, pw, ph, true);
-    uint32_t pos[2] = { (uint32_t)(int32_t)cx, (uint32_t)(int32_t)cy };
-    xcb_configure_window(s->xcb_conn, s->xcb_win, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, pos);
-}
+#include "shell_linux_xcb_panel.h"
 
 static bool xcb_refresh_scale(LinuxShell *s) {
     float next_base = sb_sh_x11_detect_scale(s->xcb_conn, s->xcb_root, getenv("SWITCHBLADE_SCALE"));
@@ -620,14 +600,21 @@ static void pump_xcb_events(LinuxShell *s) {
             else if (kr->event == s->xcb_root) sb_sh_xcb_hk_release(&s->xcb_hk_rep, &s->xcb_hk_grab_kc, kr->detail, kr->time);
         } else if (rt == XCB_MOTION_NOTIFY) {
             xcb_motion_notify_event_t *mn = (xcb_motion_notify_event_t *)ev;
-            sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = (int32_t)((float)mn->event_x / s->scale * 16.0f),
+            if (mn->event == s->xcb_root && s->dial.xcb_held) {
+                if (s->dial.anchored) sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_MOVE,
+                    (SbDialPoint){ mn->root_x, mn->root_y }, sb_sh_mono_ns());
+            } else {
+                sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = (int32_t)((float)mn->event_x / s->scale * 16.0f),
                                           .b = (int32_t)((float)mn->event_y / s->scale * 16.0f), .t_ns = sb_sh_mono_ns() });
+            }
         } else if (rt == XCB_LEAVE_NOTIFY) {
             if (sb_sh_xcb_should_clear_hover((const xcb_leave_notify_event_t *)ev, s->xcb_win))
                 sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = -16, .b = -16, .t_ns = sb_sh_mono_ns() });
         } else if (rt == XCB_BUTTON_PRESS || rt == XCB_BUTTON_RELEASE) {
             xcb_button_press_event_t *bp = (xcb_button_press_event_t *)ev;
-            if (bp->detail == 1) {
+            if (xcb_dial_button(s, bp, rt == XCB_BUTTON_PRESS)) {
+                // The root grab owns both edges, including release after cancellation.
+            } else if (bp->detail == 1) {
                 sb_sh_push_ev(s, (HostEvent){ .kind = (rt == XCB_BUTTON_PRESS ? GUI2_EV_DOWN : GUI2_EV_UP),
                                               .mods = sb_sh_normalize_mods(sb_hk_xcb_state_to_mods(bp->state)),
                                               .a = (int32_t)((float)bp->event_x / s->scale * 16.0f),
@@ -696,9 +683,13 @@ void sb_sh_display_apply_size(LinuxShell *s, bool recenter, bool defer_commit) {
             sb_sh_xcb_set_normal_hints(s->xcb_conn, s->xcb_win, 0, 0, vals[0], vals[1], false);
             xcb_configure_window(s->xcb_conn, s->xcb_win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, vals);
             if (s->xcb_kde_blur != XCB_ATOM_NONE) {
-                uint32_t blur_rect[4] = { 0, 0, vals[0], vals[1] };
-                xcb_change_property(s->xcb_conn, XCB_PROP_MODE_REPLACE, s->xcb_win,
-                                    s->xcb_kde_blur, XCB_ATOM_CARDINAL, 32, 4, blur_rect);
+                if (s->dial.panel) {
+                    xcb_delete_property(s->xcb_conn, s->xcb_win, s->xcb_kde_blur);
+                } else {
+                    uint32_t blur_rect[4] = { 0, 0, vals[0], vals[1] };
+                    xcb_change_property(s->xcb_conn, XCB_PROP_MODE_REPLACE, s->xcb_win,
+                                        s->xcb_kde_blur, XCB_ATOM_CARDINAL, 32, 4, blur_rect);
+                }
             }
             if (recenter && s->visible) xcb_recenter_window(s);
             xcb_flush(s->xcb_conn);

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include "switchblade_abi.h"
+#include "dial_win.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -19,6 +20,9 @@
 
 extern void *ui_win_hwnd_for_host(uint64_t host);
 extern uint64_t blood_win_present_diag(uint64_t host, uint8_t *buf, uint64_t cap);
+extern uint64_t blood_win_place_panel_frame(uint64_t host, int32_t x, int32_t y,
+                                             uint32_t w_pt, uint32_t h_pt, float dpi_scale);
+extern uint64_t blood_win_set_panel_backdrop_hidden(uint64_t host, bool hidden);
 extern uint64_t blood_ui_set_theme(uint64_t host, uint64_t light);
 extern void switchblade_win_http_shutdown(uint64_t host);
 extern void switchblade_win_capture_target(HWND panel);
@@ -37,6 +41,10 @@ static volatile LONG g_suppress_focus_restore = 0;
 static bool g_aumid_set = false;
 static HWND g_panel_hwnd = NULL;
 static WNDPROC g_prev_wndproc = NULL;
+static uint32_t g_panel_h_pt = SWITCHBLADE_DIAL_HEIGHT;
+static bool g_dial_panel;
+static RECT g_dial_restore_frame;
+static float g_dial_restore_dpi;
 
 // Suppress the next g_show_foreground restore in switchblade_mac_on_set_visible(0) when an action
 // (window switch, browser tab focus, or app launch) is intentionally handing focus elsewhere.
@@ -76,7 +84,7 @@ static BOOL CALLBACK panel_dpi_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return TRUE;
 }
 
-static float panel_monitor_scale(HMONITOR mon, float fallback) {
+float switchblade_win_panel_monitor_scale(HMONITOR mon, float fallback) {
     (void)InitOnceExecuteOnce(&g_panel_dpi_once, panel_dpi_init, NULL, NULL);
     if (mon && g_panel_get_dpi) {
         UINT dx = 96u, dy = 96u;
@@ -163,7 +171,7 @@ static void center_panel_on_active_monitor(uint64_t host, HWND hwnd, HWND ref_fg
     if (!GetWindowRect(hwnd, &wr)) return;
     UINT cur_dpi = GetDpiForWindow(hwnd);
     float cur_scale = cur_dpi >= 48u ? (float)cur_dpi / 96.0f : 1.0f;
-    float target_scale = panel_monitor_scale(mon, cur_scale);
+    float target_scale = switchblade_win_panel_monitor_scale(mon, cur_scale);
     int x = 0, y = 0, tw = 0, th = 0;
     if (!panel_compute_placement(mi.rcWork, (int)(wr.right - wr.left), (int)(wr.bottom - wr.top),
                                  (double)cur_scale, (double)target_scale, &x, &y, &tw, &th)) {
@@ -252,7 +260,8 @@ static void panel_recenter_on_width_change(HWND hwnd, WINDOWPOS *pos) {
 
 static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
-        panel_recenter_on_width_change(hwnd, (WINDOWPOS *)lp);
+        if (g_active_host) switchblade_win_dial_ui_scale(g_active_host, blood_ui_ui_scale(g_active_host));
+        if (!g_dial_panel) panel_recenter_on_width_change(hwnd, (WINDOWPOS *)lp);
     }
     WNDPROC prev = (hwnd == g_panel_hwnd) ? g_prev_wndproc : NULL;
     bool destroying = (msg == WM_NCDESTROY && hwnd == g_panel_hwnd);
@@ -261,16 +270,19 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     LRESULT res = prev ? CallWindowProcW(prev, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
     if (destroying) {
+        (void)switchblade_mac_dial_bind(g_active_host, SWITCHBLADE_DIAL_BUTTON_OFF);
+        g_dial_panel = false;
         g_panel_hwnd = NULL;
         g_prev_wndproc = NULL;
         return res;
     }
     if (msg == WM_SETTINGCHANGE &&
         (wp == SPI_SETHIGHCONTRAST || (lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0))) {
-        if (g_active_host != 0u && g_knobs_host == g_active_host && IsWindow(hwnd)) {
+        if (!g_dial_panel && g_active_host != 0u && g_knobs_host == g_active_host && IsWindow(hwnd)) {
             (void)apply_glass_backdrop(hwnd, &g_last_knobs);
         }
     }
+    if (msg == WM_DISPLAYCHANGE) switchblade_win_dial_cancel(g_active_host);
     return res;
 }
 
@@ -376,6 +388,11 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
         (void)SetCurrentProcessExplicitAppUserModelID(L"Anomaly.Switchblade");
     }
     if (host != 0u) {
+        if (g_active_host && g_active_host != host) {
+            (void)switchblade_mac_dial_bind(g_active_host, SWITCHBLADE_DIAL_BUTTON_OFF);
+            (void)switchblade_mac_dial_panel(g_active_host, 0u);
+            g_panel_h_pt = SWITCHBLADE_DIAL_HEIGHT;
+        }
         g_active_host = host;
         (void)InterlockedExchange(&g_suppress_focus_restore, 0);
         capture_init();
@@ -402,7 +419,7 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
                 // A show over an already visible panel has no fresh summon target, so never retry.
                 if (!IsWindowVisible(hwnd)) {
                     g_show_foreground = GetForegroundWindow();
-                    center_panel_on_active_monitor(host, hwnd, g_show_foreground);
+                    if (!g_dial_panel) center_panel_on_active_monitor(host, hwnd, g_show_foreground);
                 } else if (GetForegroundWindow() != hwnd) {
                     g_show_foreground = NULL;
                 }
@@ -411,6 +428,7 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
                 schedule_focus_check(host);
             }
         } else if (g_active_host == host) {
+            if (g_dial_panel) (void)switchblade_mac_dial_panel(host, 0u);
             LONG suppressed = InterlockedExchange(&g_suppress_focus_restore, 0);
             HWND prev = g_show_foreground;
             HWND hwnd = ui_win_hwnd_for_host(host);
@@ -428,18 +446,21 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
     return 1u;
 }
 
-// Switchblade's panel width is constant in logical points; the host only resizes the height.
-#define SB_PANEL_W_PT 750u
-
 uint64_t switchblade_mac_set_panel_height(uint64_t host, uint64_t h_pt, uint64_t sync_tx) {
     (void)sync_tx;
     if (h_pt < 56u) h_pt = 56u;
-    if (h_pt > 460u) h_pt = 460u;
-    blood_ui_set_logical_size(host, SB_PANEL_W_PT, (uint32_t)h_pt);
+    if (h_pt > SWITCHBLADE_DIAL_HEIGHT) h_pt = SWITCHBLADE_DIAL_HEIGHT;
+    if (host == g_active_host) {
+        if (g_dial_panel) return 1u;
+        g_panel_h_pt = (uint32_t)h_pt;
+    }
+    blood_ui_set_logical_size(host, SWITCHBLADE_DIAL_WIDTH, (uint32_t)h_pt);
     return 1u;
 }
 
 uint64_t switchblade_mac_detach_panel(uint64_t host) {
+    (void)switchblade_mac_dial_bind(host, SWITCHBLADE_DIAL_BUTTON_OFF);
+    if (g_active_host == host && g_dial_panel) (void)switchblade_mac_dial_panel(host, 0u);
     switchblade_win_camera_shutdown(host);
     switchblade_win_preview_destroy();
     switchblade_confetti_shutdown(host);
@@ -451,6 +472,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         capture_reset();
         switchblade_win_capture_target(NULL);
         g_active_host = 0u;
+        g_panel_h_pt = SWITCHBLADE_DIAL_HEIGHT;
         g_show_foreground = NULL;
         (void)InterlockedExchange(&g_suppress_focus_restore, 0);
     }
@@ -537,7 +559,7 @@ uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {
 // Client-area drag for the header/footer bands: hand the current left-button press to the
 // DefWindowProc caption move loop, which owns snapping, DPI and the modal mouse handling.
 uint64_t switchblade_mac_start_drag(uint64_t host) {
-    if (host == 0u) return 0u;
+    if (host == 0u || g_dial_panel) return 0u;
     HWND hwnd = ui_win_hwnd_for_host(host);
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return 0u;
     if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) return 0u;
@@ -550,11 +572,63 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
 
 // Re-center the panel at its default optical anchor on the active monitor (cursor, then window).
 uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
-    if (host == 0u) return 0u;
+    if (host == 0u || g_dial_panel) return 0u;
     HWND hwnd = ui_win_hwnd_for_host(host);
     if (!hwnd || !IsWindow(hwnd)) return 0u;
     center_panel_on_active_monitor(host, hwnd, NULL);
     return 1u;
+}
+
+uint64_t switchblade_mac_dial_panel(uint64_t host, uint64_t enabled) {
+    if (!host || host != g_active_host) return 0u;
+    HWND hwnd = ui_win_hwnd_for_host(host);
+    if (!hwnd) return 0u;
+    if (!enabled) {
+        switchblade_win_dial_finish(host);
+        if (!g_dial_panel) return 1u;
+        (void)SetWindowRgn(hwnd, NULL, TRUE);
+        (void)blood_win_place_panel_frame(host, g_dial_restore_frame.left, g_dial_restore_frame.top,
+                                          SWITCHBLADE_DIAL_WIDTH, g_panel_h_pt, g_dial_restore_dpi);
+        g_dial_panel = false;
+        (void)blood_win_set_panel_backdrop_hidden(host, false);
+        if (g_knobs_host == host) (void)apply_glass_backdrop(hwnd, &g_last_knobs);
+        return 1u;
+    }
+
+    SbDialFrame frame;
+    float dpi_scale;
+    HWND foreground;
+    UINT dpi = GetDpiForWindow(hwnd);
+    float current_dpi = dpi >= 48u ? (float)dpi / 96.0f : 1.0f;
+    float ui_scale = blood_ui_ui_scale(host);
+    if (switchblade_win_dial_press_frame(host, &frame, &dpi_scale, &foreground)) {
+        if (GetForegroundWindow() != foreground || fabs(frame.scale - (double)dpi_scale * ui_scale) > 0.001) {
+            switchblade_win_dial_cancel(host);
+            return 0u;
+        }
+    } else {
+        POINT cursor;
+        if (!GetCursorPos(&cursor) || !switchblade_win_dial_frame_at(cursor, current_dpi, ui_scale, &frame, &dpi_scale)) return 0u;
+    }
+
+    if (!g_dial_panel) {
+        if (!GetWindowRect(hwnd, &g_dial_restore_frame) || !blood_win_set_panel_backdrop_hidden(host, true)) {
+            switchblade_win_dial_cancel(host);
+            return 0u;
+        }
+        g_dial_restore_dpi = current_dpi;
+        g_dial_panel = true;
+    }
+    double radius = SWITCHBLADE_DIAL_RADIUS * frame.scale;
+    HRGN circle = CreateEllipticRgn((int)floor(frame.w * 0.5 - radius), (int)floor(frame.h * 0.5 - radius),
+                                   (int)ceil(frame.w * 0.5 + radius), (int)ceil(frame.h * 0.5 + radius));
+    bool placed = circle && blood_win_place_panel_frame(host, (int32_t)frame.x, (int32_t)frame.y,
+                                                        SWITCHBLADE_DIAL_WIDTH, SWITCHBLADE_DIAL_HEIGHT, dpi_scale);
+    if (placed && SetWindowRgn(hwnd, circle, TRUE)) return 1u;
+    if (circle) (void)DeleteObject(circle);
+    switchblade_win_dial_cancel(host);
+    (void)switchblade_mac_dial_panel(host, 0u);
+    return 0u;
 }
 
 uint64_t switchblade_mac_headless_step(uint64_t host) {
@@ -596,6 +670,7 @@ uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKn
     uint32_t r = (rgb >> 16) & 0xFFu, g = (rgb >> 8) & 0xFFu, b = rgb & 0xFFu;
     uint32_t luma = (r * 2126u + g * 7152u + b * 722u) / 10000u;
     (void)blood_ui_set_theme(host, luma >= 140u ? 1u : 0u);
+    if (g_dial_panel && host == g_active_host) return 1u;
     HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
     return apply_glass_backdrop(hwnd, &g_last_knobs);
 }

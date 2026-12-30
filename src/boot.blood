@@ -491,6 +491,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
                 app_open_apps_page(mut st)
             }
             if options.proof_settings_page == "fallbacks" { app_open_fallbacks_page(mut st) }
+            if options.proof_settings_page == "mouse-dial" || options.proof_settings_page == "mouse-launcher" { app_open_dial_settings(mut st) }
             if options.proof_settings_page == "currency" { app_open_currency_page(mut st) }
             if options.proof_settings_page == "hotkey" { app_open_hotkey_recorder(mut st, host, "cmd:clipboard", "Clipboard") }
             app_settings_hotkeys_proof(mut st, host, options.proof_settings_page)
@@ -616,6 +617,12 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         if app_handle_deep_link_url(mut st, mut vs, host, options.startup_url, std.sys.Clock.now()) is .Err(err) {
             app_log(mut st.logs, "switchblade: ignored startup deep link: ${deep_link_error_text(err)}")
         }
+    }
+    if st.is_live() {
+        st.dial_config = dial_load(st.home)
+        dial_sync_binding(mut st, host)
+    } else if options.demo && options.headless && options.proof_card.starts_with("dial") {
+        dial_proof(mut st, options.proof_card)
     }
     LauncherViewState.settle_motion(mut vs)
     (st, vs)

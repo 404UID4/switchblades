@@ -544,6 +544,10 @@ priv fn render_launcher(
     vs.settings_tabs.clear()
     vs.alias_rows.clear()
     vs.actions_open = st.overlay.actions.open
+    if !(st.dial.g.phase is DialPhase.Closed) {
+        render_dial(mut vs, st, t_ns)
+        return ()
+    }
     let t_s = t_ns.to_f64() / 1000000000.0
     let (cur_h, panel_moving) = view_drive_panel_height(mut vs, if template_form_open(st) || script_output_open(st) || whats_new_open(st) { PANEL_H } else { app_target_panel_height(st) }, options.expand_spring, options, t_s)
     let full_clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: cur_h }
@@ -716,7 +720,9 @@ priv fn render_launcher(
             false
         }
         ViewMode.Settings => {
-            if settings_has_page(st) {
+            if st.panel.settings.page is SettingsPage.MouseLauncher { editor } {
+                render_dial_settings(mut vs, st, editor, full_clip)
+            } else if settings_has_page(st) {
                 render_settings_page_view(mut vs, st.panel.settings.page, st.overlay.toast, full_clip, st.panel.glass)
             } else {
                 render_settings_view(mut vs, settings_snapshot(st), st.query, st.input.query_w, options, st.selected, sy, st.panel.glass, st.overlay.toast, full_clip)

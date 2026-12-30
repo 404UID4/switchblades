@@ -16,6 +16,7 @@ priv fn ui_setting_row_state(snap: SettingsSnapshot, row: SettingRow) -> (UiRole
         },
         SettingRow.Widgets => (UiRole.Row, snap.widgets.clone(), Option<bool>.None),
         SettingRow.SummonHotkey => (UiRole.Row, snap.summon_hotkey.clone(), Option<bool>.None),
+        SettingRow.MouseLauncher => (UiRole.Row, snap.mouse_launcher.clone(), Option<bool>.None),
         SettingRow.CmdTabSwitcher => (UiRole.Switch, "", Option<bool>.Some(snap.cmd_tab_switcher)),
         SettingRow.Hyperkey => (UiRole.Row, snap.hyperkey.clone(), Option<bool>.None),
         SettingRow.HotkeyToggleVisibility => (UiRole.Switch, "", Option<bool>.Some(snap.hotkey_toggle_visibility)),
@@ -69,7 +70,7 @@ priv fn ui_setting_row_state(snap: SettingsSnapshot, row: SettingRow) -> (UiRole
 /// recorder's listening pill. A password draft is reported only as bullets.
 priv fn ui_emit_settings_page(page: SettingsPage, mod_p: str, redact_clip: bool, hover: Option<u64>, mut els: Vec<UiElement>) {
     match page {
-        SettingsPage.None => ()
+        SettingsPage.None | SettingsPage.MouseLauncher { .. } => ()
         SettingsPage.IgnoredApps { draft, note, items, scroll, .. } | SettingsPage.IgnoredPatterns { draft, note, items, scroll, .. } | SettingsPage.FileIncludeFolders { draft, note, items, scroll, .. } | SettingsPage.FileIgnorePatterns { draft, note, items, scroll, .. } => {
             let (start, shown) = slot_list_window(ignored_list_viewport(items.len()), scroll)
             let input_label = if page is SettingsPage.IgnoredApps { .. } { "Bundle ID" } else if page is SettingsPage.FileIncludeFolders { .. } { "Folder path" } else { "Pattern" }
@@ -149,6 +150,9 @@ priv fn ui_emit_settings(
     mut els: Vec<UiElement>,
 ) {
     if settings_has_page(st) {
+        if st.panel.settings.page is SettingsPage.MouseLauncher { editor } {
+            return ui_emit_dial_settings(st, vs, editor, redact_clip, mut els)
+        }
         if st.panel.settings.page is SettingsPage.AiModel { .. } && !st.overlay.actions.open {
             for h in vs.footer_hits {
                 let shortcut = if h.label == "Reset" { "${mod_p}R" } else { h.key.clone() }

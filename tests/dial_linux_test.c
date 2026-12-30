@@ -1,0 +1,203 @@
+// Headless tests use a synthetic compositor sample stream and isolated KConfig commands.
+#include "../libs/gui2/linux/shell_linux_dial_kde.c"
+#include <assert.h>
+
+bool os_lin_mkdir_parent_0700(const char *file_path) {
+    char dir[PATH_MAX];
+    assert(strlen(file_path) < sizeof(dir));
+    strcpy(dir, file_path);
+    char *last = strrchr(dir, '/');
+    assert(last);
+    *last = '\0';
+    return mkdir(dir, 0700) == 0 || errno == EEXIST;
+}
+
+void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns) {
+    int32_t offset = s->dial.anchored ? sb_dial_offset(s->dial.frame, at.x, at.y) : 0;
+    assert(sb_sh_inbox_push_locked(s, (HostEvent){
+        .kind = GUI2_EV_MENU, .a = event, .b = offset, .mods = 1, .t_ns = time_ns,
+    }));
+}
+
+static const char press_sample[] =
+    "press\t7\t-1910\t50\tDP-1\t-1920\t0\t1920\t1080\t-1920\t32\t1920\t1048"
+    "\t5021\t0\t-1710\t90\t800\t700\t-1920\t32\t1920\t1048";
+
+static void test_samples(void) {
+    SbDialKde k = { .request = 7, .pressed = true, .mapped = true, .press_ns = 4000 };
+    LinuxShell s = { .ui_scale = 1.0, .dial.kde = &k };
+    s.wl_outputs[0] = (SbWlOutput){ .name = 3, .proxy = (struct wl_output *)(uintptr_t)1, .connector = "eDP-1" };
+    s.wl_outputs[1] = (SbWlOutput){ .name = 8, .proxy = (struct wl_output *)(uintptr_t)1, .connector = "DP-1" };
+    assert(find_output(&s, "HDMI-A-1") == 0);
+    assert(find_output(&s, "DP-1") == 8);
+
+    k.trial_deadline = sb_sh_mono_ns() + DIAL_TRIAL_NS;
+    report_sample(&s, press_sample);
+    report_sample(&s, "move\t6\t-1740\t220"); // Stale generation.
+    report_sample(&s, "move\t7\t-1907\t48");  // Below the trial threshold.
+    k.pressed = false;
+    k.finishing = true;
+    report_sample(&s, "release\t7\t-1870\t80");
+    assert(!k.calibrated && !s.dial.anchored && s.tail == 0);
+
+    k.pressed = true;
+    k.moved_in_trial = false;
+    report_sample(&s, press_sample);
+    report_sample(&s, "move\t7\t-1890\t54");
+    report_sample(&s, "release\t7\t-1870\t80"); // Release edge has not arrived.
+    assert(k.pressed && !k.calibrated && s.tail == 0);
+    k.pressed = false;
+    k.finishing = true;
+    k.release_ns = 7500;
+    report_sample(&s, "release\t7\t-1870\t80");
+    assert(k.calibrated && k.trial_deadline == 0 && !s.dial.anchored);
+    assert(s.tail == 1 && s.inbox[0].a == SWITCHBLADE_MENU_DIAL_CALIBRATED);
+
+    k.pressed = true;
+    report_sample(&s, press_sample);
+    assert(s.dial.anchored && s.dial.output_name == 8);
+    assert(s.inbox[1].a == SWITCHBLADE_MENU_DIAL_PRESS && s.inbox[1].t_ns == 4000);
+    assert(s.inbox[1].b == sb_dial_pack(-178, -170));
+    report_sample(&s, "move\t7\t-1750\t180");
+    report_sample(&s, "move\t7\t-1730\t200");
+    assert(s.tail == 3 && s.inbox[2].a == SWITCHBLADE_MENU_DIAL_MOVE);
+    assert(s.inbox[2].b == sb_dial_pack(2, -20));
+    k.pressed = false;
+    k.finishing = true;
+    k.release_ns = 9000;
+    report_sample(&s, "release\t8\t-1840\t97");
+    report_sample(&s, "release\t7\t-1840\t97");
+    assert(s.tail == 4 && s.inbox[3].a == SWITCHBLADE_MENU_DIAL_RELEASE && s.inbox[3].t_ns == 9000);
+    assert(s.inbox[3].b == sb_dial_pack(-108, -123));
+    uint8_t metrics[512];
+    s.dial.panel = true;
+    assert(sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
+    assert(strstr((char *)metrics, "WIN\t7\t5021\t-1710\t90\t800\t700\t0\t0"));
+    sb_sh_kde_dial_panel_closed(&s);
+    s.dial.panel = false;
+    assert(sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
+    k.window_deadline = 1;
+    assert(!sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
+}
+
+static void mock_config(const char *work) {
+    static const char script[] =
+        "#!/bin/sh\n"
+        "key='' value='' missing=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --file|--group) shift;;\n"
+        "    --key) key=$2; shift;;\n"
+        "    --default) missing=$2; shift;;\n"
+        "    --notify) ;;\n"
+        "    *) value=$1;;\n"
+        "  esac\n"
+        "  shift\n"
+        "done\n"
+        "case \"$key\" in MiddleButton|BackButton|ForwardButton) ;; *) exit 1;; esac\n"
+        "file=$SB_DIAL_TEST_DIR/$key\n"
+        "case \"$0\" in\n"
+        "  *kreadconfig6) if [ -f \"$file\" ]; then cat \"$file\"; else printf '%s\\n' \"$missing\"; fi;;\n"
+        "  *kwriteconfig6) if [ \"$value\" = --delete ]; then rm -f \"$file\"; else printf '%s\\n' \"$value\" > \"$file\"; fi;;\n"
+        "esac\n";
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/kreadconfig6", work);
+    FILE *file = fopen(path, "wx");
+    assert(file && fputs(script, file) >= 0 && fclose(file) == 0 && chmod(path, 0700) == 0);
+    char write_path[PATH_MAX];
+    snprintf(write_path, sizeof(write_path), "%s/kwriteconfig6", work);
+    assert(link(path, write_path) == 0);
+    snprintf(path, sizeof(path), "%s:/usr/bin:/bin", work);
+    assert(setenv("PATH", path, 1) == 0 && setenv("XDG_STATE_HOME", work, 1) == 0);
+    assert(setenv("SB_DIAL_TEST_DIR", work, 1) == 0);
+}
+
+static void test_restoration(void) {
+    char work[] = "/tmp/switchblade-dial-test.XXXXXX";
+    assert(mkdtemp(work));
+    mock_config(work);
+    int lease = open_lease();
+    assert(lease >= 0 && open_lease() == -1);
+    SbDialKde k = { .lease_fd = lease, .button = 1, .guard_fd = -1 };
+    assert(put_mapping(&k));
+    char value[128];
+    assert(read_mapping(1, value, sizeof(value)) && strcmp(value, DIAL_BINDING) == 0);
+    assert(!put_mapping(&k)); // Already owned, so no second write.
+    char button_path[PATH_MAX];
+    snprintf(button_path, sizeof(button_path), "%s/MiddleButton", work);
+    FILE *file = fopen(button_path, "w");
+    assert(file && fputs("Disabled\n", file) >= 0 && fclose(file) == 0);
+    assert(drop_mapping(&k)); // A user edit after assignment takes precedence.
+    assert(read_mapping(1, value, sizeof(value)) && strcmp(value, "Disabled") == 0);
+    assert(!put_mapping(&k));
+    assert(unlink(button_path) == 0);
+    close(lease);
+
+    int ready[2];
+    assert(pipe2(ready, O_CLOEXEC) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(ready[0]);
+        SbDialKde owner = { .lease_fd = open_lease(), .button = 1, .guard_fd = -1 };
+        assert(owner.lease_fd >= 0 && start_guard(&owner) && put_mapping(&owner));
+        assert(write(ready[1], "y", 1) == 1);
+        pause();
+        _exit(1);
+    }
+    close(ready[1]);
+    char signal_byte = '\0';
+    assert(read(ready[0], &signal_byte, 1) == 1 && signal_byte == 'y');
+    close(ready[0]);
+    assert(kill(child, SIGKILL) == 0 && waitpid(child, NULL, 0) == child);
+    for (unsigned attempt = 0; attempt < 100 && (lease = open_lease()) < 0; ++attempt) {
+        struct timespec interval = { .tv_nsec = 10000000 };
+        nanosleep(&interval, NULL);
+    }
+    assert(lease >= 0);
+    struct stat st;
+    assert(fstat(lease, &st) == 0 && st.st_size == 0);
+    assert(read_mapping(1, value, sizeof(value)) && strcmp(value, DIAL_UNASSIGNED) == 0);
+    close(lease);
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/switchblade/dial-kde.lock", work);
+    assert(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/switchblade", work);
+    assert(rmdir(path) == 0);
+    snprintf(path, sizeof(path), "%s/kreadconfig6", work);
+    assert(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/kwriteconfig6", work);
+    assert(unlink(path) == 0);
+    assert(rmdir(work) == 0);
+}
+
+static void test_trial_chord(void) {
+    char chord[64];
+    assert(sb_hk_format_xdg_trigger(SB_HK_DIAL_KEY_CODE, SB_HK_DIAL_MODS, chord, sizeof(chord)));
+    assert(strcmp(chord, "CTRL+SHIFT+F9") == 0);
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(ctx);
+    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = "us" };
+    struct xkb_keymap *keymap = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(keymap);
+    xkb_keycode_t key = xkb_keymap_key_by_name(keymap, "FK09");
+    struct xkb_state *state = xkb_state_new(keymap);
+    assert(state && key != XKB_KEYCODE_INVALID);
+    xkb_mod_index_t ctrl = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_CTRL);
+    xkb_mod_index_t shift = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_SHIFT);
+    assert(ctrl < 32 && shift < 32);
+    xkb_state_update_mask(state, (1u << ctrl) | (1u << shift), 0, 0, 0, 0, 0);
+    assert(xkb_state_key_get_one_sym(state, key) == XKB_KEY_F9);
+    xkb_state_unref(state);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(ctx);
+}
+
+int main(void) {
+    test_trial_chord();
+    test_samples();
+    test_restoration();
+    puts("dial_linux_test: PASS");
+    return 0;
+}

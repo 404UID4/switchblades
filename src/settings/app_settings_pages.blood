@@ -141,6 +141,7 @@ priv fn settings_page_input_edit(st: LauncherState) -> Option<(str, u64, u64)> {
     match st.panel.settings.page {
         SettingsPage.OpenCodeUrl { editor } => .Some((editor.draft.clone(), editor.cursor, editor.anchor))
         SettingsPage.AiModel { editor } => .Some((editor.draft.clone(), editor.cursor, editor.anchor))
+        SettingsPage.MouseLauncher { editor } => if editor.picker is .Some(p) { .Some((p.query.clone(), p.cursor, p.anchor)) } else { .None }
         _ => settings_ignored_edit(st)
     }
 }
@@ -221,7 +222,9 @@ priv fn app_ignored_page_set_caret(mut st: LauncherState, caret: u64, anchor: u6
 }
 
 priv fn app_settings_page_input_set_caret(mut st: LauncherState, caret: u64, anchor: u64) {
-    if st.panel.settings.page is SettingsPage.OpenCodeUrl { .. } | SettingsPage.AiModel { .. } {
+    if st.panel.settings.page is SettingsPage.MouseLauncher { .. } {
+        app_dial_picker_caret(mut st, caret, anchor)
+    } else if st.panel.settings.page is SettingsPage.OpenCodeUrl { .. } | SettingsPage.AiModel { .. } {
         let page = std.mem.replace(mut st.panel.settings.page, SettingsPage.None)
         st.panel.settings.page = match move page {
             SettingsPage.OpenCodeUrl { editor } => {
@@ -469,6 +472,7 @@ priv fn app_settings_page_key(mut st: LauncherState, host: HostHandle, key: u32,
     if !settings_has_page(st) { return false }
     match st.panel.settings.page {
         SettingsPage.None => ()
+        SettingsPage.MouseLauncher { editor } => app_dial_settings_key(mut st, host, editor.clone(), key, KeyMods.from_bits(mods), now_ns)
         SettingsPage.IgnoredApps { .. } | SettingsPage.IgnoredPatterns { .. } | SettingsPage.FileIncludeFolders { .. } | SettingsPage.FileIgnorePatterns { .. } => app_ignored_page_key(mut st, host, key, mods, now_ns)
         SettingsPage.OpenCodeUrl { editor } => app_oc_url_key(mut st, host, editor.clone(), key, KeyMods.from_bits(mods), now_ns)
         SettingsPage.AiModel { editor } => app_ai_model_key(mut st, host, editor.clone(), key, KeyMods.from_bits(mods), now_ns)
@@ -487,7 +491,9 @@ priv fn app_settings_page_key(mut st: LauncherState, host: HostHandle, key: u32,
 /// written). False when no sub-view shows.
 priv fn app_settings_page_text(mut st: LauncherState, ch: i32) -> bool {
     if !settings_has_page(st) { return false }
-    if st.panel.settings.page is SettingsPage.OpenCodeUrl { editor } {
+    if st.panel.settings.page is SettingsPage.MouseLauncher { .. } {
+        if ch >= ' ' && ch != 0x7f { app_dial_picker_insert(mut st, std.text.from_scalar(ch.to_u32())) }
+    } else if st.panel.settings.page is SettingsPage.OpenCodeUrl { editor } {
         if ch >= ' ' && ch != 0x7f { app_oc_url_insert(mut st, editor.clone(), std.text.from_scalar(ch.to_u32())) }
     } else if st.panel.settings.page is SettingsPage.AiModel { editor } {
         if ch >= ' ' { app_ai_model_insert(mut st, editor.clone(), std.text.from_scalar(ch.to_u32())) }
@@ -510,6 +516,7 @@ priv fn app_settings_page_text(mut st: LauncherState, ch: i32) -> bool {
 /// A click in a sub-view: an input well's caret, an ignore-list row's remove mark, the password editor's `Clear`, or a row.
 priv fn app_settings_page_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs } {
     match st.panel.settings.page {
+        SettingsPage.MouseLauncher { editor } => app_dial_settings_click(mut st, editor.clone(), px, py, now_ns)
         SettingsPage.IgnoredApps { draft, items, scroll, caret, anchor, .. } | SettingsPage.IgnoredPatterns { draft, items, scroll, caret, anchor, .. } | SettingsPage.FileIncludeFolders { draft, items, scroll, caret, anchor, .. } | SettingsPage.FileIgnorePatterns { draft, items, scroll, caret, anchor, .. } => {
             let r = settings_page_input_rect()
             if hit_test_rect(r, 0.0, px, py) {

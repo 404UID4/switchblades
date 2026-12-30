@@ -148,6 +148,11 @@ run_suite dict_linux_test \
   libs/gui2/linux/os_linux_http_curl.c libs/gui2/linux/os_linux_http_parse.c \
   -lpthread
 
+# This test injects compositor samples and uses fake KConfig commands in a temporary directory.
+printf 'static const char sb_dial_kwin_qml[] = "";\n' > "$WORK/dial_kwin_qml.h"
+run_suite dial_linux_test -I"$WORK" tests/dial_linux_test.c \
+  "${XKB_WL_XCB_FLAGS[@]}" -lpthread -ldl -lm
+
 if [ "$HAS_WGPU" = "1" ]; then
   run_suite frost_linux_test \
     tests/frost_linux_test.c "$HOST_BUILD/libgui2linux.a" "$HOST_BUILD/libwgpu_native.a" \

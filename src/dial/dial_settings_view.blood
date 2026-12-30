@@ -1,0 +1,189 @@
+/// Settings preview, wedge controls and catalog picker share their drawing and hit geometry.
+namespace switchblade
+
+priv const DIAL_EDITOR_R: f32 = 386.0
+priv const DIAL_EDITOR_W: f32 = PANEL_W - SPINE_X - DIAL_EDITOR_R
+priv const DIAL_EDITOR_CX: f32 = 190.0
+priv const DIAL_EDITOR_CY: f32 = 247.0
+priv const DIAL_EDITOR_SCALE: f32 = 0.65
+priv const DIAL_DIRECTIONS: [str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+priv const DIAL_FIELD_LABELS: [str; 4] = ["Primary", "Outer Left", "Outer Center", "Outer Right"]
+
+@budget(max_heap_allocs: 0)
+priv fn dial_editor_control_rect(i: u64) -> ui.Rect {
+    if i < 4 { ui.Rect.new(SPINE_X + i.to_f32() * 79.0, 75.0, 73.0, 28.0) }
+    else if i < DIAL_CONTROL_SLOTS { ui.Rect.new(DIAL_EDITOR_R + (i - 4).to_f32() * 83.0, 75.0, 77.0, 28.0) }
+    else if i < DIAL_CONTROL_FIELDS { ui.Rect.new(SPINE_X + (i - DIAL_CONTROL_SLOTS).to_f32() * 43.0, 378.0, 38.0, 27.0) }
+    else if i < DIAL_CONTROL_MOVE { ui.Rect.new(DIAL_EDITOR_R, 156.0 + (i - DIAL_CONTROL_FIELDS).to_f32() * 51.0, DIAL_EDITOR_W, 44.0) }
+    else if i < DIAL_CONTROL_RESET { ui.Rect.new(DIAL_EDITOR_R + (i - DIAL_CONTROL_MOVE).to_f32() * 148.0, 378.0, 142.0, 27.0) }
+    else { ui.Rect.new(PANEL_W - SPINE_X - 117.0, FOOTER_CAP_Y - 2.0, 117.0, 24.0) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_picker_scope_rect(i: u64) -> ui.Rect {
+    ui.Rect.new(SETTINGS_PAGE_X + i.to_f32() * 90.0, 113.0, 84.0, 26.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_picker_viewport(count: u64) -> ListViewport {
+    ListViewport.standard(150.0, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_pick_rect(lv: ListViewport, scroll: f32, i: u64) -> ui.Rect {
+    ui.Rect.new(SETTINGS_PAGE_X, lv.row_y(scroll, i), SETTINGS_PAGE_W, lv.row_h)
+}
+
+priv fn dial_editor_control_title(i: u64) -> str {
+    if i < 4 { dial_button_title(i) }
+    else if i < DIAL_CONTROL_SLOTS { if i == 4 { "Glow" } else { "Outline" } }
+    else if i < DIAL_CONTROL_FIELDS { DIAL_DIRECTIONS[i - DIAL_CONTROL_SLOTS].clone() }
+    else if i < DIAL_CONTROL_MOVE { DIAL_FIELD_LABELS[i - DIAL_CONTROL_FIELDS].clone() }
+    else if i == DIAL_CONTROL_MOVE { "Move Left" }
+    else if i == DIAL_CONTROL_MOVE + 1 { "Move Right" }
+    else { "Reset Layout" }
+}
+
+priv fn dial_editor_control_selected(st: LauncherState, ed: DialSettingsState, i: u64) -> bool {
+    if i < 4 { i == st.dial_config.button }
+    else if i < DIAL_CONTROL_SLOTS { i == (if st.dial_config.skin is DialSkinKind.Outline { 5 } else { 4 }) }
+    else { i >= DIAL_CONTROL_SLOTS && i < DIAL_CONTROL_FIELDS && i - DIAL_CONTROL_SLOTS == ed.slot }
+}
+
+priv fn dial_editor_field_value(item: DialItem, field: u64) -> str {
+    if field == 0 { return item.primary.title.clone() }
+    let a = field - 1
+    if a < item.children.len() && item.children[a].title.len() > 0 { item.children[a].title.clone() }
+    else { "No action" }
+}
+
+/// Clicking an inner wedge in the preview selects it. Clicking a visible outer action edits it.
+priv fn dial_editor_preview_hit(st: LauncherState, slot: u64, px: f32, py: f32) -> Option<u64> {
+    let x = (px - DIAL_EDITOR_CX) / DIAL_EDITOR_SCALE
+    let y = (py - DIAL_EDITOR_CY) / DIAL_EDITOR_SCALE
+    let r = std.f32.sqrt(x * x + y * y)
+    let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
+    if r < m.inner || r > m.fan_edge { return .None }
+    let t = dial_wrap(std.f32.atan2(x, -y) / ui.motion.TAU)
+    let p = DialMotion {}
+    let g = DialGesture { phase: .Wheel, slot: .Some(slot), fan: true }
+    let _ = p.step(g, m, 0, true)
+    let hit = dial_direction(p, m, t)
+    let sector = dial_sector(p, m, hit)
+    if r <= sector.edge { return .Some(DIAL_CONTROL_SLOTS + hit) }
+    if r < m.fan_inner { return .None }
+    let item = dial_item(st, slot, false, 0)
+    for i: u64 in 0..item.children.len() {
+        let s = dial_fan(m, slot, i)
+        if item.children[i].title.len() > 0 && dial_wrap(t - s.start) < s.span {
+            return .Some(DIAL_CONTROL_FIELDS + 1 + i)
+        }
+    }
+    .None
+}
+
+priv fn view_dial_settings_picker(mut vs: LauncherViewState, st: LauncherState, editor: DialSettingsState, p: DialPicker, clip: ui.Rect) needs { TextMeasure } {
+    let title = DIAL_FIELD_LABELS[p.field]
+    view_emit_settings_page_header(mut vs, "Choose $title", dial_slot_title(st, editor.slot), clip)
+    view_emit_settings_edit(mut vs, settings_page_input_rect(), p.query, "Search launcher items", p.cursor, p.anchor, clip)
+    for i: u64 in 0..4 {
+        let on = dial_picker_scope_index(p.scope) == i
+        view_emit_header_pill(mut vs, dial_picker_scope_rect(i), HeaderPill { label: dial_picker_scope_title(i), quiet: !on,
+            fill: if on { GlassTone.ControlLit } else { GlassTone.Control }, ink: if on { Ink.Title } else { Ink.Quiet } }, clip)
+    }
+    let lv = dial_picker_viewport(p.items.len())
+    let list_clip = ui.Rect.new(SETTINGS_PAGE_X, lv.top, SETTINGS_PAGE_W, lv.h)
+    for i: u64 in lv.first_row(p.scroll)..lv.end_row(p.scroll) {
+        let item = p.items[i]
+        let r = dial_pick_rect(lv, p.scroll, i)
+        let on = p.selection == i
+        let hover = view_track_hover(mut vs, r)
+        if on || hover {
+            view_box(mut vs, r.inset(1.0), list_clip, RADIUS_CONTROL, RULE_W,
+                view_glass_themed(vs.th, if on { GlassTone.AccentSubtle } else { GlassTone.Control }),
+                view_glass_themed(vs.th, if on { GlassTone.AccentRim } else { GlassTone.ControlRim }))
+        }
+        let body = r.inset_xy(11.0, 0.0)
+        view_text(mut vs, body.with_w(272.0), list_clip, item.title, size: TYPE_LABEL, weight: 1, ink: Ink.Title)
+        view_text(mut vs, body.offset(294.0, 0.0).with_w(240.0), list_clip, item.detail, size: TYPE_CHIP, align: 2, ink: Ink.Quiet)
+    }
+    if p.items.len() == 1 {
+        view_text(mut vs, list_clip.offset(0.0, ROW_H).with_h(38.0), list_clip, "No matching items", size: TYPE_LABEL, align: 1, ink: Ink.Faint)
+    }
+    view_emit_slot_scrollbar(mut vs, lv, p.scroll, clip)
+    view_emit_footer(mut vs, FooterLeft { symbol: "", label: "" }, st.overlay.toast, [], clip)
+}
+
+priv fn render_dial_settings(mut vs: LauncherViewState, st: LauncherState, editor: DialSettingsState, clip: ui.Rect) needs { TextMeasure } {
+    if editor.picker is .Some(p) { return view_dial_settings_picker(mut vs, st, editor, p, clip) }
+    let status = if st.dial_config.read_failed { "Settings unavailable" } else { st.dial.status.clone() }
+    view_emit_settings_page_header(mut vs, SettingRow.MouseLauncher.title(), status, clip)
+    view_text(mut vs, ui.Rect.new(SPINE_X, 52.0, 230.0, 19.0), clip, "Mouse Button", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+    view_text(mut vs, ui.Rect.new(DIAL_EDITOR_R, 52.0, DIAL_EDITOR_W, 19.0), clip, "Appearance", size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+    view_fill(mut vs, ui.Rect.new(SPINE_X, 117.0, PANEL_W - SPINE_X * 2.0, RULE_W), clip, 0.0, view_glass_themed(vs.th, GlassTone.ControlRim))
+    dial_preview(mut vs, st, DIAL_EDITOR_CX, DIAL_EDITOR_CY, DIAL_EDITOR_SCALE, editor.slot)
+    let item = dial_item(st, editor.slot, false, 0)
+    view_text(mut vs, ui.Rect.new(DIAL_EDITOR_R, 127.0, DIAL_EDITOR_W, 23.0), clip, item.primary.title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title)
+    for i: u64 in 0..(DIAL_CONTROL_RESET + 1) {
+        let r = dial_editor_control_rect(i)
+        let label = dial_editor_control_title(i)
+        let focused = editor.control == i
+        let selected = dial_editor_control_selected(st, editor, i)
+        if i >= DIAL_CONTROL_FIELDS && i < DIAL_CONTROL_MOVE {
+            let hov = view_track_hover(mut vs, r)
+            view_box(mut vs, r, clip, RADIUS_CONTROL, RULE_W,
+                view_glass_themed(vs.th, if hov || focused { GlassTone.ControlLit } else { GlassTone.Card }),
+                view_glass_themed(vs.th, if focused { GlassTone.AccentRim } else { GlassTone.ControlRim }))
+            let text = r.inset_xy(11.0, 0.0)
+            view_text(mut vs, text.with_w(96.0), clip, label, size: TYPE_CHIP, weight: 1, ink: Ink.Quiet)
+            view_text(mut vs, text.offset(105.0, 0.0).with_w(text.w - 124.0), clip,
+                dial_editor_field_value(item, i - DIAL_CONTROL_FIELDS), size: TYPE_LABEL, align: 2, weight: 1, ink: Ink.Title)
+            view_emit_icon(mut vs, ui.Rect.new(text.right() - 10.0, r.y + 17.0, 10.0, 10.0), clip,
+                "chevron.right", ICON_SF_SYMBOL, 1, 9.0, IconTint.Role { ink: Ink.Quiet, state: State.Rest })
+        } else {
+            view_emit_header_pill(mut vs, r, HeaderPill { label,
+                fill: if selected { GlassTone.AccentSubtle } else { GlassTone.Control },
+                rim: if focused { GlassTone.AccentRim } else { GlassTone.ControlRim },
+                ink: if selected || focused { Ink.Title } else { Ink.Quiet } }, clip)
+        }
+    }
+    let hint = if st.dial_config.button > 0 && (status == "" || status == "Ready") { "Hold the ${dial_button_title(st.dial_config.button)} mouse button to open" }
+        else if st.dial_config.button == 0 { "Choosing a button reserves it across all apps" } else { "" }
+    view_emit_footer_left(mut vs, FooterLeft { symbol: "cursorarrow.rays", label: hint }, st.overlay.toast, dial_editor_control_rect(DIAL_CONTROL_RESET).x, clip)
+}
+
+priv fn ui_emit_dial_settings(st: LauncherState, vs: LauncherViewState, ed: DialSettingsState, redact: bool, mut els: Vec<UiElement>) {
+    if ed.picker is .Some(p) {
+        els.push(UiElement { ref_id: "settings:mouse:search", role: UiRole.SearchBox, label: "Search launcher items",
+            value: if redact { "" } else { p.query.clone() }, rect: settings_page_input_rect() })
+        for i: u64 in 0..4 {
+            let r = dial_picker_scope_rect(i)
+            els.push(UiElement { ref_id: "settings:mouse:scope:$i", role: UiRole.Tab, label: dial_picker_scope_title(i),
+                rect: r, selected: i == dial_picker_scope_index(p.scope), hovered: view_hovered(vs, r) })
+        }
+        let lv = dial_picker_viewport(p.items.len())
+        for i: u64 in lv.first_row(p.scroll)..lv.end_row(p.scroll) {
+            let item = p.items[i]
+            let private = !(item.kind is DisplayRowKind.Command) || audio_is_cmd_slug(item.key) || item.key.starts_with("bt:")
+            let masked = redact && item.key.len() > 0 && private
+            let r = dial_pick_rect(lv, p.scroll, i)
+            els.push(UiElement { ref_id: "settings:mouse:pick:$i", role: UiRole.Row,
+                label: if masked { REDACTED_CLIP } else { item.title.clone() }, subtitle: if redact { "" } else { item.detail.clone() },
+                rect: r, selected: i == p.selection, hovered: view_hovered(vs, r) })
+        }
+        return ()
+    }
+    let item = dial_item(st, ed.slot, false, 0)
+    let conf = st.dial_config.slot(ed.slot)
+    for i: u64 in 0..(DIAL_CONTROL_RESET + 1) {
+        let r = dial_editor_control_rect(i)
+        let value = ""
+        if i >= DIAL_CONTROL_FIELDS && i < DIAL_CONTROL_MOVE {
+            let field = i - DIAL_CONTROL_FIELDS
+            let custom = if field == 0 { conf.key.len() > 0 } else { conf.key.len() > 0 || conf.actions[field - 1].len() > 0 }
+            value = if redact && custom { REDACTED_CLIP } else { dial_editor_field_value(item, field) }
+        }
+        els.push(UiElement { ref_id: "settings:mouse:control:$i", role: UiRole.Button, label: dial_editor_control_title(i),
+            value, rect: r, selected: dial_editor_control_selected(st, ed, i), hovered: view_hovered(vs, r) })
+    }
+}

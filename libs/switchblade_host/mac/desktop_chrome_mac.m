@@ -60,7 +60,7 @@ static void apply_native_glass_knobs(SwitchbladeDesktop *d) {
     (void)blood_ui_set_glass(d->host, &uk, 1u);
 
     NSWindow *win = desktop_window(d);
-    if (win) {
+    if (win && !d->dial_panel) {
         win.hasShadow = (k->shadow_opacity > 0.02f);
         [win invalidateShadow];
     }
@@ -81,7 +81,7 @@ static void on_knobs_event(void *ctx, int32_t menu_a, int32_t menu_b, const Swit
 
 uint64_t switchblade_mac_start_drag(uint64_t host) {
     SwitchbladeDesktop *d = desktop_for(host);
-    if (!d || d->headless) return 0;
+    if (!d || d->headless || d->dial_panel) return 0;
     @autoreleasepool {
         NSWindow *win = desktop_window(d);
         NSEvent *cur = [NSApp currentEvent];

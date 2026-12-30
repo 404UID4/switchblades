@@ -26,6 +26,10 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
 
 #include "shell_linux_display.c"
 
+void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns) {
+    (void)s; (void)event; (void)at; (void)time_ns;
+}
+
 // Minimal shell, GPU, and monitor stubs required by shell_linux_display.c.
 struct Gui2LinuxGpu { int dummy; };
 static struct Gui2LinuxGpu g_fake_gpu;

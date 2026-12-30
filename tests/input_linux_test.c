@@ -18,6 +18,10 @@
 
 #include "shell_linux_display.c"
 
+void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns) {
+    (void)s; (void)event; (void)at; (void)time_ns;
+}
+
 _Static_assert(sizeof(SbWlCursorImage) == sizeof(struct wl_cursor_image), "SbWlCursorImage ABI mismatch");
 _Static_assert(sizeof(SbWlCursor) == sizeof(struct wl_cursor), "SbWlCursor ABI mismatch");
 

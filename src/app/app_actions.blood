@@ -271,6 +271,7 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
 }
 
 priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_mode: ViewMode) needs { AppServices, std.sys.Clock } {
+    dial_detach(mut st, host)
     app_discard_query_preedit(mut st, host)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     if st.mode is ViewMode.Scratchpad { app_scratchpad_leave(mut st, host) }
@@ -401,6 +402,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
 }
 
 priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    dial_detach(mut st, host)
     app_clear_root_back(mut st)
     if st.panel.opened_via_hotkey {
         st.panel.opened_via_hotkey = false
@@ -465,6 +467,38 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     host_set_visible(host, false)
 }
 
+priv fn filter_platform_actions(mut out: Vec<RowAction>, row: DisplayRow, platform: Platform) {
+    if platform.is_windows() {
+        let is_packaged = is_win_apps_folder_path(row.copy_text)
+        let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
+        out.retain(|a: RowAction| -> bool {
+            if a.kind is RowActionKind.QuickLook { can_preview }
+            else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
+            else { true }
+        })
+        for i: u64 in 0..out.len() {
+            if out[i].kind is RowActionKind.RevealInFinder {
+                out[i].title = "Show in File Explorer"
+                out[i].title_lower = "show in file explorer"
+            } else if out[i].kind is RowActionKind.QuickLook {
+                out[i].title = "Preview"
+                out[i].title_lower = "preview"
+            }
+        }
+    }
+    if platform.is_linux() {
+        out.retain(|a: RowAction| -> bool {
+            !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
+        })
+        for i: u64 in 0..out.len() {
+            if out[i].kind is RowActionKind.RevealInFinder {
+                out[i].title = "Show in Folder"
+                out[i].title_lower = "show in folder"
+            }
+        }
+    }
+}
+
 priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let now_s = now_epoch_s()
     let q_low = std.text.lower(std.text.trim(st.query))
@@ -483,35 +517,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                 } else {
                     build_actions_for_row(row, st.idx, st.catalog.usage, st.overrides, q_low, now_s, st.platform)
                 }
-                if st.platform.is_windows() {
-                    let is_packaged = is_win_apps_folder_path(row.copy_text)
-                    let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
-                    out.retain(|a: RowAction| -> bool {
-                        if a.kind is RowActionKind.QuickLook { can_preview }
-                        else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
-                        else { true }
-                    })
-                    for i: u64 in 0..out.len() {
-                        if out[i].kind is RowActionKind.RevealInFinder {
-                            out[i].title = "Show in File Explorer"
-                            out[i].title_lower = "show in file explorer"
-                        } else if out[i].kind is RowActionKind.QuickLook {
-                            out[i].title = "Preview"
-                            out[i].title_lower = "preview"
-                        }
-                    }
-                }
-                if st.platform.is_linux() {
-                    out.retain(|a: RowAction| -> bool {
-                        !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
-                    })
-                    for i: u64 in 0..out.len() {
-                        if out[i].kind is RowActionKind.RevealInFinder {
-                            out[i].title = "Show in Folder"
-                            out[i].title_lower = "show in folder"
-                        }
-                    }
-                }
+                filter_platform_actions(mut out, row, st.platform)
                 if row.kind is DisplayRowKind.Command && audio_is_cmd_slug(row.uri_key) {
                     if audio_parse_cmd_slug(row.uri_key) is .Some(target) {
                         if audio_target_resolve(st.live.audio.devices, target) is .Some(idx) {
@@ -695,6 +701,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.InstallUpdate => app_install_update(mut st, host, now_ns)
         SystemAction.SendFeedback => app_send_feedback(mut st, host, now_ns)
         SystemAction.QuitSwitchblade => st.should_quit = true
+        SystemAction.OpenMouseDial => dial_open(mut st, mut vs, host, DialGesture { phase: .Pill }, now_ns)
         SystemAction.Confetti => app_confetti_fire(mut st, host, now_ns)
         SystemAction.ImportLauncher => {
             if snip_editor_open(st) || st.overlay.ql_editor.editing || template_form_open(st) {
