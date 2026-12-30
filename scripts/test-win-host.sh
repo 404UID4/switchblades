@@ -57,6 +57,10 @@ echo "=== windows_win_core_test ==="
 "$CC" "${CFLAGS[@]}" tests/windows_win_core_test.c -o "$WORK/windows_win_core_test.exe"
 "$WORK/windows_win_core_test.exe"
 
+echo "=== keys_win_core_test ==="
+"$CC" "${CFLAGS[@]}" tests/keys_win_core_test.c -o "$WORK/keys_win_core_test.exe"
+"$WORK/keys_win_core_test.exe"
+
 echo "=== keys_win_test ==="
 "$CC" "${CFLAGS[@]}" tests/keys_win.c -o "$WORK/keys_win_test.exe" -luser32
 "$WORK/keys_win_test.exe"
