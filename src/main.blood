@@ -559,7 +559,9 @@ priv fn app_next_wait_ms(st: LauncherState, vs: LauncherViewState) -> u64 needs 
     let has_toast = st.overlay.toast_until_ns > 0 && st.overlay.toast.len() > 0
     if st.dial.g.phase is DialPhase.Pending | DialPhase.Closing { return 8 }
     let now_ns = std.sys.Clock.now()
-    let wait_ms = app_wait_ms_for(st, WaitActivity { any_active: vs.any_active, has_toast }, now_epoch_s(), now_ns)
+    let wall_ns = std.sys.Clock.wall().ns
+    let activity = WaitActivity { any_active: vs.any_active, has_toast, wall_subsec_ms: wall_subsec_ms(wall_ns) }
+    let wait_ms = app_wait_ms_for(st, activity, wall_ns / 1_000_000_000, now_ns)
     if st.dial.hold is .Some(h) { return std.num.min(wait_ms, std.num.max(1, h.remaining_ms(st.dial_config.hold_ms, now_ns))) }
     wait_ms
 }

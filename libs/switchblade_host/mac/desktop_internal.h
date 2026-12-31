@@ -75,7 +75,7 @@ typedef struct SwitchbladeDesktop {
 
     NSStatusItem      *status_item;
     id                 status_target;
-    char               status_title[64];
+    char               status_title[160];
     char               status_meeting[160];
 
     void              *camera_ctrl;
@@ -221,6 +221,11 @@ DESKTOP_INTERNAL void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void     desktop_cancel_summon_motion(NSWindow *win, bool reset_alpha);
 DESKTOP_INTERNAL void     desktop_begin_summon_lift(SwitchbladeDesktop *d, NSWindow *win);
 DESKTOP_INTERNAL uint64_t desktop_open_pref_pane(NSString *spec);
+DESKTOP_INTERNAL void     desktop_sync_keep_awake_status(bool active);
+
+// system_mac.m
+DESKTOP_INTERNAL bool     desktop_keep_awake_status(void);
+DESKTOP_INTERNAL bool     desktop_keep_awake_disable(void);
 
 // desktop_drag_mac.m
 DESKTOP_INTERNAL void     desktop_drag_attach(uint64_t host);

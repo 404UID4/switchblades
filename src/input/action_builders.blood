@@ -11,27 +11,13 @@ priv fn filter_platform_actions(mut out: Vec<RowAction>, row: DisplayRow, platfo
             else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
             else { true }
         })
-        for i: u64 in 0..out.len() {
-            if out[i].kind is RowActionKind.RevealInFinder {
-                out[i].title = "Show in File Explorer"
-                out[i].title_lower = "show in file explorer"
-            } else if out[i].kind is RowActionKind.QuickLook {
-                out[i].title = "Preview"
-                out[i].title_lower = "preview"
-            }
-        }
     }
     if platform.is_linux() {
         out.retain(|a: RowAction| -> bool {
             !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
         })
-        for i: u64 in 0..out.len() {
-            if out[i].kind is RowActionKind.RevealInFinder {
-                out[i].title = "Show in Folder"
-                out[i].title_lower = "show in folder"
-            }
-        }
     }
+    act_apply_platform_labels(mut out, platform)
 }
 
 priv fn act_push_oc_perm_actions(mut out: Vec<RowAction>) {
@@ -146,6 +132,30 @@ priv fn act_reveal_item(symbol: str, shortcut: str) -> RowAction {
 priv fn act_preview_item() -> RowAction {
     let title = if std.os.windows() { "Preview" } else { "Quick Look" }
     act_make_kw(RowActionKind.QuickLook, ActionSpec { title, symbol: "eye", shortcut: "⌘Y", keywords: "preview quick look" })
+}
+
+/// Apply platform-specific titles to reveal and preview actions for an explicit `platform`,
+/// so simulated `Platform` values are never overridden by the host OS.
+priv fn act_apply_platform_labels(mut out: Vec<RowAction>, platform: Platform) {
+    let (reveal, reveal_low) = match platform {
+        Platform.Windows => ("Show in File Explorer", "show in file explorer")
+        Platform.Linux => ("Show in Folder", "show in folder")
+        Platform.MacOS => ("Reveal in Finder", "reveal in finder")
+    }
+    let (preview, preview_low) = if platform.is_windows() {
+        ("Preview", "preview")
+    } else {
+        ("Quick Look", "quick look")
+    }
+    for i: u64 in 0..out.len() {
+        if out[i].kind is RowActionKind.RevealInFinder {
+            out[i].title = reveal.clone()
+            out[i].title_lower = reveal_low.clone()
+        } else if out[i].kind is RowActionKind.QuickLook {
+            out[i].title = preview.clone()
+            out[i].title_lower = preview_low.clone()
+        }
+    }
 }
 
 /// A Root script row's own actions: Run (or Enter Argument), stdin transforms, editor, Finder and path.
