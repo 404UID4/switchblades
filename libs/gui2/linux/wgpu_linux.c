@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "wgpu_linux_internal.h"
 #include "wgpu_linux_backend.h"
 #include "shaders_wgsl.h"
@@ -387,6 +388,7 @@ void gui2_linux_gpu_release_hidden(Gui2LinuxGpu *g) {
     release_target_resources(g, true);
     release_draw_buffers(g);
     release_atlas_resources(g, true);
+    sb_icon_atlas_trim(g->icon);
     sb_wgpu_release_hidden_images(g);
     if (g->device) wgpuDevicePoll(g->device, true, NULL);
 }
