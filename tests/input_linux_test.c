@@ -470,6 +470,24 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
     return NULL;
 }
 
+static void test_wayland_dial_detach(void) {
+    reset_fake_wl();
+    LinuxShell s = {
+        .kind = GUI2_LINUX_SURFACE_WAYLAND,
+        .daemon_mode = true,
+        .visible = true,
+        .w_pt = 750u,
+        .h_pt = 460u,
+        .dial = { .panel = true, .anchored = true, .normal_height = 220u },
+        .wl_dpy = (struct wl_display *)alloc_fake_wl(&wl_display_interface, 1u),
+        .wl_surf = (struct wl_surface *)alloc_fake_wl(&wl_surface_interface, 4u),
+    };
+    FakeWlProxy *dial = (FakeWlProxy *)s.wl_surf;
+    assert(sb_sh_display_prepare_dial(&s, false));
+    assert(s.visible && !s.dial.panel && !s.dial.anchored && s.h_pt == 220u);
+    assert(dial->destroyed && !s.wl_surf && g_wl_nproxies == 2u);
+}
+
 static int             g_fake_theme_tag = 0;
 static int             g_fake_buf_tag = 0;
 static int             g_fake_theme_loads = 0;
@@ -590,6 +608,7 @@ static void test_wayland_pointer_cursor(void) {
 int main(void) {
     test_wayland_pointer_leave();
     test_wayland_pointer_cursor();
+    test_wayland_dial_detach();
     test_x11_pointer_leave();
     test_x11_hotkey_repeat_detectable();
     test_x11_hotkey_repeat_legacy();

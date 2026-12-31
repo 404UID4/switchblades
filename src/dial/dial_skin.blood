@@ -2,9 +2,50 @@
 namespace switchblade
 
 @derive(Eq, Copy)
-pub enum DialSkinKind { Glow, Outline }
+pub enum DialSkinKind { Arc, Orbit, Tiles, Disc, Frost, Chrome, Outline, Glow }
+
+priv const DIAL_PACKS: [DialSkinKind; 8] = [.Arc, .Orbit, .Tiles, .Disc, .Frost, .Chrome, .Outline, .Glow]
+
+priv fn dial_pack_name(kind: DialSkinKind) -> str {
+    match kind {
+        .Arc => "Arc"
+        .Orbit => "Orbit"
+        .Tiles => "Tiles"
+        .Disc => "Disc"
+        .Frost => "Frost"
+        .Chrome => "Chrome"
+        .Outline => "Outline"
+        .Glow => "Glow"
+    }
+}
+
+priv fn dial_pack_id(kind: DialSkinKind) -> str {
+    match kind {
+        .Arc => "arc"
+        .Orbit => "orbit"
+        .Tiles => "tiles"
+        .Disc => "disc"
+        .Frost => "frost"
+        .Chrome => "chrome"
+        .Outline => "outline"
+        .Glow => "prism"
+    }
+}
+
+priv fn dial_parse_pack(id: str) -> Option<DialSkinKind> {
+    // Older files saved the original glow even when only the hold delay was edited.
+    if id == "glow" { return .Some(.Arc) }
+    for kind in DIAL_PACKS {
+        if dial_pack_id(kind) == id { return .Some(kind) }
+    }
+    .None
+}
+
+@derive(Eq, Copy)
+pub enum DialShape { Wedges, Circles, Tiles, Disc, Frost, Chrome }
 
 pub struct DialMetrics {
+    pub shape: DialShape = .Wedges
     pub hub: f32 = 62.0
     pub inner: f32 = 70.0
     pub edge: f32 = 114.0
@@ -14,18 +55,18 @@ pub struct DialMetrics {
     pub gap: f32 = 2.5
     pub corner: f32 = 11.0
     pub span: f32 = 84.0
-    pub icon: f32 = 16.0
+    pub fan_span: f32 = 84.0
+    pub icon: f32 = 19.0
     pub label: f32 = 13.0
     pub caption: f32 = 11.0
     pub value: f32 = 30.0
     pub weight: u8 = 2
     pub icon_weight: u8 = 1
-    pub tick_count: u64 = 80
+    pub tick_count: u64 = 0
     pub tick_major: u64 = 5
     pub prompt: f32 = 13.0
-    pub glow_radius: f32 = 12.0
     pub rim: f32 = 0.0
-    pub glow: f32 = 1.0
+    pub glow: f32 = 0.0
     pub open_s: f32 = 0.25
     pub select_s: f32 = 0.12
     pub close_s: f32 = 0.15
@@ -36,11 +77,12 @@ priv fn dial_valid(m: DialMetrics) -> bool {
     m.hub >= 46.0 && m.hub + 3.0 <= m.inner && m.inner + 30.0 <= m.edge
         && m.edge <= m.raised && m.raised + 3.0 <= m.fan_inner
         && m.fan_inner + 26.0 <= m.fan_edge && m.fan_edge <= 176.0
-        && m.span >= 66.0 && m.span <= 90.0 && m.gap >= 1.0 && m.gap <= 4.0
-        && m.corner >= 1.0 && m.corner <= 14.0 && m.icon >= 12.0 && m.icon <= 20.0
+        && m.fan_span >= 66.0 && m.fan_span <= 90.0
+        && m.span > 45.0 && m.span <= 90.0 && m.gap >= 0.25 && m.gap <= 4.0
+        && m.corner >= 1.0 && m.corner <= 14.0 && m.icon >= 12.0 && m.icon <= 32.0
         && m.label >= 10.0 && m.label <= 15.0 && m.caption >= 9.0 && m.caption <= 13.0
         && m.value >= 18.0 && m.value <= 34.0 && m.weight <= 3 && m.icon_weight <= 3
-        && m.prompt >= 10.0 && m.prompt <= 15.0 && m.glow_radius >= 4.0 && m.glow_radius <= 20.0
+        && m.prompt >= 10.0 && m.prompt <= 15.0
         && m.tick_major >= 2 && m.tick_major <= 12 && m.tick_count <= 144 && m.rim >= 0.0 && m.rim <= 2.0 && m.glow >= 0.0 && m.glow <= 1.0
         && m.open_s >= 0.05 && m.open_s <= 0.5 && m.select_s >= 0.05 && m.select_s <= 0.3
         && m.close_s >= 0.05 && m.close_s <= 0.3
@@ -55,8 +97,7 @@ pub struct DialSkin {
     pub ink: ThemeRgba
     pub quiet: ThemeRgba
     pub inverse: ThemeRgba
-    pub cool: ThemeRgba
-    pub warm: ThemeRgba
+    pub accent: ThemeRgba
 }
 
 @budget(max_heap_allocs: 0)
@@ -73,33 +114,73 @@ priv fn dial_contrast(fg: ThemeRgba, bg: ThemeRgba) -> ThemeRgba {
 @budget(max_heap_allocs: 0)
 priv fn dial_skin(kind: DialSkinKind, th: Palette) -> DialSkin {
     let light = th.mode == Theme.Light
-    let base = th.custom.get(.Surface) ?? dial_rgb(if light { 0xfcfcfe } else { 0x17191f })
-    let ink = dial_contrast(th.custom.get(.Text) ?? dial_rgb(if light { 0x0d1018 } else { 0xf6f7fb }), base)
-    let active = th.custom.get(.Selection) ?? dial_rgb(0x10131a)
-    let tile = th.custom.get(.SurfaceElevated) ?? dial_rgb(if light { 0xe5e9f0 } else { 0x363a43 })
-    let accent = th.custom.get(.Accent) ?? dial_rgb(0x21baff)
-    let skin = DialSkin {
-        m: DialMetrics {}, hub: base, tile, selected: active, ink,
+    let m = dial_pack_metrics(kind)
+    let dark = kind is DialSkinKind.Disc || (!light && !(kind is DialSkinKind.Frost | DialSkinKind.Chrome))
+    let base = th.custom.get(.Surface) ?? dial_rgb(if dark { 0x1e2026 } else { 0xfdfdfe })
+    let ink = dial_contrast(th.custom.get(.Text) ?? dial_rgb(if dark { 0xf7f8fe } else { 0x171a21 }), base)
+    let tile = th.custom.get(.SurfaceElevated) ?? dial_rgb(if dark { 0x383b43 } else { 0xe8ebf0 })
+    let accent = th.custom.get(.Accent) ?? dial_rgb(match kind {
+        .Disc => 0xabefd3
+        .Orbit => 0x6558de
+        .Frost => 0x295dc7
+        .Chrome => 0xb75038
+        .Glow => 0x29b9ff
+        _ => if dark { 0xf6f7fa } else { 0x15171c }
+    })
+    let active = th.custom.get(.Selection) ?? match kind {
+        .Disc | .Orbit | .Frost => accent
+        .Glow => dial_rgb(0x122840)
+        _ => ink
+    }
+    let face = match kind {
+        .Outline | .Orbit => base
+        .Frost => th.custom.get(.SurfaceElevated) ?? dial_rgb(0xf9fcff)
+        .Chrome => th.custom.get(.SurfaceElevated) ?? dial_rgb(0xe3e6ec)
+        _ => tile
+    }
+    DialSkin {
+        m: if dial_valid(m) { m } else { DialMetrics {} },
+        hub: base, tile: face, selected: active, ink, accent,
         rim: th.custom.get(.Border) ?? ink,
-        quiet: dial_contrast(th.custom.get(.TextMuted) ?? theme_mix_rgba(ink, base, 0.28), base),
+        quiet: dial_contrast(th.custom.get(.TextMuted) ?? theme_mix_rgba(ink, base, 0.35), base),
         inverse: dial_contrast(th.custom.get(.AccentText) ?? dial_rgb(0xffffff), active),
-        cool: accent, warm: th.custom.get(.Warning) ?? dial_rgb(0xff9227),
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_pack_metrics(kind: DialSkinKind) -> DialMetrics {
     match kind {
-        .Glow => ()
-        .Outline => {
-            skin.m = DialMetrics {
-                hub: 60.0, inner: 67.0, raised: 129.0, fan_inner: 136.0, fan_edge: 169.0,
-                corner: 5.0, gap: 3.0, span: 75.0, glow: 0.0, rim: 1.1, tick_count: 48, tick_major: 3, prompt: 12.0,
-                weight: 1, icon_weight: 0, value: 27.0, open_s: 0.14, select_s: 0.09, close_s: 0.1,
-            }
-            skin.selected = ink
-            skin.inverse = base
-            skin.tile = base
-            skin.cool = ink
-            skin.warm = ink
+        .Arc => DialMetrics {}
+        .Orbit => DialMetrics {
+            shape: .Circles, hub: 50.0, inner: 62.0, edge: 114.0, raised: 126.0,
+            fan_inner: 135.0, fan_edge: 171.0, span: 50.0, corner: 14.0, icon: 24.0,
+            open_s: 0.19, select_s: 0.10, close_s: 0.11,
         }
+        .Tiles => DialMetrics {
+            shape: .Tiles, hub: 51.0, inner: 68.0, edge: 116.0, raised: 126.0,
+            fan_inner: 138.0, fan_edge: 174.0, span: 48.0, corner: 11.0, icon: 27.0,
+            open_s: 0.22, select_s: 0.12, close_s: 0.13,
+        }
+        .Disc => DialMetrics {
+            shape: .Disc, hub: 47.0, inner: 52.0, edge: 127.0, raised: 127.0,
+            fan_inner: 133.0, fan_edge: 170.0, gap: 0.55, corner: 2.0, span: 48.0,
+            icon: 22.0, label: 10.5, weight: 1, value: 20.0, open_s: 0.18, close_s: 0.10,
+        }
+        .Frost => DialMetrics {
+            shape: .Frost, hub: 50.0, inner: 55.0, edge: 114.0, raised: 119.0,
+            fan_inner: 129.0, fan_edge: 165.0, gap: 1.0, corner: 6.0, span: 51.0,
+            icon: 24.0, weight: 1, value: 22.0, open_s: 0.17, select_s: 0.10, close_s: 0.12,
+        }
+        .Chrome => DialMetrics {
+            shape: .Chrome, hub: 60.0, inner: 76.0, edge: 115.0, raised: 115.0,
+            fan_inner: 139.0, fan_edge: 173.0, gap: 1.0, corner: 5.0, span: 47.0,
+            icon: 20.0, weight: 2, value: 23.0, open_s: 0.18, select_s: 0.11, close_s: 0.12,
+        }
+        .Outline => DialMetrics {
+            hub: 60.0, inner: 67.0, raised: 129.0, fan_inner: 136.0, fan_edge: 169.0,
+            corner: 5.0, gap: 3.0, span: 75.0, fan_span: 75.0, rim: 1.1, tick_count: 48, tick_major: 3, prompt: 12.0,
+            weight: 1, icon_weight: 0, value: 27.0, open_s: 0.14, select_s: 0.09, close_s: 0.1,
+        }
+        .Glow => DialMetrics { glow: 1.0, gap: 3.5, tick_count: 80, tick_major: 5 }
     }
-    if !dial_valid(skin.m) { skin.m = DialMetrics {} }
-    skin
 }

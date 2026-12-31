@@ -107,3 +107,32 @@ test "Left Hold keyboard takeover and a delayed native release leave the next cl
         assert st.dial.g.phase == DialPhase.Closing && st.live.timers.items.len() == 0
     }
 }
+
+test "Left Hold stays invisible right up to the deadline in every theme pack" {
+    provide { std.sys.Host, AppTest } {
+        for pack in DIAL_PACKS {
+            let st = dial_hold_fixture()
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.dial_config.skin = pack
+            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 22, 5)
+            for time in [6u64, 100_000_005u64, 250_000_005u64, 300_000_004u64] {
+                dial_update(mut st, mut vs, host, time)
+                assert !st.visible && !st.panel.pending_show && st.dial.g.phase == DialPhase.Closed
+                assert st.dial.items.len() == 0 && st.dial.motion.opening.x == 0.0
+            }
+            dial_update(mut st, mut vs, host, 300_000_005)
+            assert st.visible && st.dial.g.phase == DialPhase.Wheel
+            assert st.dial.motion.opening.x > 0.0 && st.dial.g.slot is .None
+            // Inspect live-style draw commands, with the headless proof background omitted.
+            st.headless = false
+            render_dial(mut vs, st)
+            assert vs.icons.len() == 8
+            for quad in vs.buffers.quads {
+                assert quad.kind != ui.QUAD_GLOW
+                assert ma_rect4(quad.rect).w < PANEL_W
+            }
+            if pack is DialSkinKind.Arc { assert vs.buffers.runs.len() == 0 }
+        }
+    }
+}

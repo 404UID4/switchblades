@@ -31,8 +31,9 @@ pub struct DialSettingsState {
     pub picker: Option<DialPicker> = .None
 }
 
-priv const DIAL_CONTROL_SKIN: u64 = 5
-priv const DIAL_CONTROL_DELAY: u64 = DIAL_CONTROL_SKIN + 2
+priv const DIAL_CONTROL_PACK_PREVIOUS: u64 = 5
+priv const DIAL_CONTROL_PACK_NEXT: u64 = DIAL_CONTROL_PACK_PREVIOUS + 1
+priv const DIAL_CONTROL_DELAY: u64 = DIAL_CONTROL_PACK_NEXT + 1
 priv const DIAL_CONTROL_SLOTS: u64 = DIAL_CONTROL_DELAY + 2
 priv const DIAL_CONTROL_FIELDS: u64 = DIAL_CONTROL_SLOTS + DIAL_SLOT_COUNT
 priv const DIAL_CONTROL_MOVE: u64 = DIAL_CONTROL_FIELDS + 1 + DIAL_ACTION_COUNT
@@ -45,6 +46,21 @@ priv const DIAL_HOLD_STEP_MS: u64 = 25
 @budget(max_heap_allocs: 0)
 priv fn dial_editor_button(control: u64) -> u64 {
     match control { 0 => DIAL_BUTTON_LEFT_HOLD, 4 => 0, _ => control }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_pack_index(kind: DialSkinKind) -> u64 {
+    for i: u64 in 0..DIAL_PACKS.len() {
+        if DIAL_PACKS[i] == kind { return i }
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_editor_step_pack(kind: DialSkinKind, forward: bool) -> DialSkinKind {
+    let count = DIAL_PACKS.len()
+    let step = if forward { 1 } else { count - 1 }
+    DIAL_PACKS[(dial_pack_index(kind) + step) % count]
 }
 
 @budget(max_heap_allocs: 0)
@@ -273,10 +289,10 @@ priv fn app_dial_editor_activate(mut st: LauncherState, editor: DialSettingsStat
     ed.control = control
     let cfg = st.dial_config.clone()
     if control < DIAL_CONTROL_SLOTS {
-        if control < DIAL_CONTROL_SKIN {
+        if control < DIAL_CONTROL_PACK_PREVIOUS {
             cfg.button = dial_editor_button(control)
         } else if control < DIAL_CONTROL_DELAY {
-            cfg.skin = if control == DIAL_CONTROL_SKIN { DialSkinKind.Glow } else { DialSkinKind.Outline }
+            cfg.skin = dial_editor_step_pack(cfg.skin, control == DIAL_CONTROL_PACK_NEXT)
         } else if control == DIAL_CONTROL_DELAY {
             cfg.hold_ms = std.num.max(DIAL_HOLD_MIN_MS, cfg.hold_ms - DIAL_HOLD_STEP_MS)
         } else {

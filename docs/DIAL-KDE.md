@@ -4,9 +4,13 @@
 
 With Switchblade running in the background, hold the primary button still for 300 ms. Release in place to keep the wheel open, or aim at a tool after it appears and release to choose it. An ordinary click or a drag begun before activation leaves the launcher hidden. By default the foreground app receives the press and release. You can [opt in to click cancellation](#cancel-a-click-in-selected-apps) for specific native Wayland apps.
 
+The pointer stays unchanged during the wait. The first visible frame contains the wheel without a rectangular launcher background. On monitors with enough room for the ring, Switchblade centers it on the pointer even when the transparent window margins extend past an edge.
+
 **Left Hold** is the default for new layouts. Set the delay under **Settings → General → Mouse Dial → Left Hold Delay**. Saved button selections, including **Off**, stay in effect until you change them.
 
 KWin delivers button transitions through the [Switchblade Left Hold desktop effect](../assets/linux/kwin/left-hold/README.md). This small native extension runs inside the compositor. It is inactive until Switchblade subscribes, uses no mouse grab and requires no button remap or portal shortcut. KWin checks the [effect plugin version](https://github.com/KDE/kwin/blob/v6.8.4/src/effect/effectloader.cpp#L275-L283) when it loads. Build the effect on the target Fedora release using the [matching development package](https://packages.fedoraproject.org/pkgs/kwin/kwin-devel/index.html).
+
+Choose a style in **Settings → General → Mouse Dial → Theme Pack**. [Arc and seven other packs](MOUSE-DIAL.md#theme-packs) are built in. Use the arrows to switch and **Try Dial** to practice.
 
 ### Install from the launcher RPM and effect source RPM
 

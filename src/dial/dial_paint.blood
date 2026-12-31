@@ -36,46 +36,41 @@ priv fn dial_arc(mut vs: LauncherViewState, c: DialCanvas, face: DialSector, gap
         ui.STROKE_ARC, 0, ink.to_ui(), c.alpha * alpha, ui.NO_CLIP))
 }
 
+/// A stationary, single-color falloff shares the face's rounded arc geometry.
+/// Keep it inside the gutters, even during a fan reveal or rapid retarget.
 @budget(max_heap_allocs: 0)
-priv fn dial_light(mut vs: LauncherViewState, x: f32, y: f32, radius: f32, ink: ThemeRgba, alpha: f32) {
-    if alpha <= 0.001 { return () }
-    vs.buffers.quads.push(ui.glow_quad(x, y, radius, radius, DIAL_CLIP, 0, ink.to_ui(), 0.39, alpha))
+priv fn dial_halo(mut vs: LauncherViewState, c: DialCanvas, s: DialSector, corner: f32, alpha: f32) {
+    let m = c.skin.m
+    let spread = std.num.min(3.0, m.gap)
+    for i: u64 in 0..5 {
+        let k = i.to_f32() / 5.0
+        let d = spread * (1.0 - k)
+        let band = DialSector { inner: s.inner - d, edge: s.edge + d, ..s }
+        dial_arc(mut vs, c, band, m.gap - d, corner + d, c.skin.accent, alpha * (0.05 + 0.55 * k * k))
+    }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, selected: bool, luminous: bool, alpha: f32, phase: f32) {
+priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, selected: bool, luminous: bool, alpha: f32) {
     let m = c.skin.m
     let ink = if selected { c.skin.selected } else { c.skin.tile }
     let corner = std.num.min(m.corner, (sector.edge - sector.inner) * 0.28)
+    if luminous && m.glow > 0.0 && sector.edge - sector.inner > 3.0 {
+        dial_halo(mut vs, c, sector, corner, alpha * m.glow)
+    }
     if m.rim > 0.0 {
-        dial_arc(mut vs, c, sector, m.gap, corner, c.skin.ink, 0.7 * alpha)
+        dial_arc(mut vs, c, sector, m.gap, corner, c.skin.rim, 0.7 * alpha)
     }
     let inside = DialSector { inner: sector.inner + m.rim, edge: sector.edge - m.rim, ..sector }
     dial_arc(mut vs, c, inside, m.gap + m.rim, corner - m.rim, ink, alpha)
-    if luminous && m.glow > 0.0 && sector.edge - sector.inner > 3.0 {
-        let glow = alpha * m.glow * c.alpha
-        // Glows sit behind the face. A pair of concentric highlights follows each edge.
-        for i: u64 in 0..4 {
-            let outer = i < 2
-            let side = if i % 2 == 0 { 0.23 } else { 0.77 }
-            let t = sector.start + sector.span * (side + 0.04 * std.f32.sin(phase + i.to_f32()))
-            let radius = if outer { sector.edge } else { sector.inner }
-            let tint = if i == 1 || i == 2 { c.skin.cool } else { c.skin.warm }
-            let steps: u64 = if sector.span > 0.14 { 16 } else { 8 }
-            for j: u64 in 0..(steps + 1) {
-                let u = 2.0 * j.to_f32() / steps.to_f32() - 1.0
-                let (x, y) = c.at(t + sector.span * u * 0.18, radius)
-                let power = (1.0 - u * u * 0.94) * glow
-                dial_light(mut vs, x, y, m.glow_radius * c.scale, tint, power * 0.64)
-            }
-            for j: u64 in 0..3 {
-                let half = 2.7 - j.to_f32()
-                let span = sector.span * (0.26 - j.to_f32() * 0.045)
-                let band = DialSector { inner: radius - half, edge: radius + half, start: t - span * 0.5, span }
-                dial_arc(mut vs, c, band, 0.0, half, tint, (0.16 + 0.24 * j.to_f32()) * alpha * m.glow)
-            }
-        }
-    }
+}
+
+/// Fill and shadow travel together in one rounded quad. The live canvas outside
+/// the control stays transparent even if the desktop has a different appearance.
+@budget(max_heap_allocs: 0)
+priv fn dial_surface(mut vs: LauncherViewState, c: DialCanvas, r: ui.Rect, corner: f32, color: ThemeRgba, opacity: f32, lift: f32) {
+    encode_quad(mut vs.buffers, r, DIAL_CLIP, ui.QUAD_RECT, 0, corner, 0.8 * c.scale,
+        color.to_ui(), c.skin.rim.to_ui_alpha(0.13), lift * 2.5 * c.scale, lift * c.scale, 0.16, c.alpha * opacity)
 }
 
 @budget(max_heap_allocs: 0)
@@ -105,7 +100,7 @@ priv fn dial_ticks(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: 
     }
     if g.slot is .Some(i) {
         let r = if g.fan { m.fan_edge } else { dial_sector(p, m, i).edge }
-        dial_tick(mut vs, c, g.turn, r + 4.0, 9.0, 1.7, c.skin.cool, 1.0)
+        dial_tick(mut vs, c, g.turn, r + 4.0, 9.0, 1.7, c.skin.accent, 1.0)
     }
 }
 

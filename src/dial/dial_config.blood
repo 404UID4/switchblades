@@ -21,7 +21,7 @@ pub struct DialSlotConfig {
 pub struct DialConfig {
     pub button: u64 = DIAL_BUTTON_LEFT_HOLD
     pub hold_ms: u64 = DIAL_HOLD_DEFAULT_MS
-    pub skin: DialSkinKind = .Glow
+    pub skin: DialSkinKind = .Arc
     /// Populated on the first edit or when a saved layout is loaded.
     pub slots: Vec<DialSlotConfig> = []
     pub source: Option<str> = .None
@@ -64,7 +64,7 @@ priv fn dial_button_title(button: u64) -> str {
 priv fn dial_encode(cfg: DialConfig) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("$DIAL_CONFIG_HEADER\nbutton\t${cfg.button}\nhold_ms\t${cfg.hold_ms}\n")
-    out.push_str(if cfg.skin is DialSkinKind.Outline { "skin\toutline\n" } else { "skin\tglow\n" })
+    out.push_str("skin\t${dial_pack_id(cfg.skin)}\n")
     for i: u64 in 0..DIAL_SLOT_COUNT {
         let slot = cfg.slot(i)
         out.push_str("slot\t$i\t${slot.builtin}\t")
@@ -110,9 +110,8 @@ priv fn dial_decode(raw: str) -> DialConfig {
             cfg.hold_ms = delay
         } else if cols.len() == 2 && cols[0] == "skin" {
             if seen_skin { return dial_invalid_config() }
+            cfg.skin = dial_parse_pack(cols[1]) ?? return dial_invalid_config()
             seen_skin = true
-            if cols[1] == "outline" { cfg.skin = DialSkinKind.Outline }
-            else if cols[1] != "glow" { return dial_invalid_config() }
         } else if cols.len() == 7 && cols[0] == "slot" {
             let ix = std.num.parse_u64(cols[1]) ?? DIAL_SLOT_COUNT
             let builtin = std.num.parse_u64(cols[2]) ?? DIAL_SLOT_COUNT

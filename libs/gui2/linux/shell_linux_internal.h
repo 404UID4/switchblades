@@ -163,6 +163,7 @@ typedef struct LinuxShell {
     int                                       wl_cursor_theme_size;
     SbWlBackdrop          wl_backdrops[SB_MAX_WL_OUTPUTS];
     struct wl_buffer     *wl_backdrop_buf;
+    struct wl_callback   *wl_dial_backdrop_frame;
     uint32_t              wl_layer_shell_ver;
     uint32_t              wl_frac_scale_120;
     struct xkb_context       *xkb_ctx;

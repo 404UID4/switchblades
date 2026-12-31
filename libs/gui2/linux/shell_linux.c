@@ -462,6 +462,11 @@ uint64_t blood_ui_present_frame(
     if (!s || !s->gpu) return 0;
     s->animating = (flags & 1u) != 0u;
     if (!s->headless && !s->visible && (flags & UI_PRESENT_OFFSCREEN) == 0u) return 0;
+    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->visible && !s->wl_surf && !sb_sh_display_show(s)) {
+        s->visible = false;
+        return 0;
+    }
+    gui2_linux_gpu_set_panel_backing(s->gpu, !s->headless && !s->dial.panel);
     uint64_t us = gui2_linux_gpu_render(
         s->gpu, quads, (uint32_t)quad_count,
         icons, (uint32_t)icon_count,

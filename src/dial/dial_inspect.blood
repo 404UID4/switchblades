@@ -66,7 +66,7 @@ priv fn ma_trace_dial() -> MotionTrace {
     let st = ma_demo_state()
     let vs = LauncherViewState.new()
     st.dial.items = dial_items(st, false, MOTION_NOW_S)
-    let m = dial_skin(.Glow, app_effective_palette(st)).m
+    let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
     let g = DialGesture { phase: .Wheel }
     let p = DialMotion {}
     let report = MotionReport {

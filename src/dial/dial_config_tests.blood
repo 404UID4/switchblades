@@ -25,6 +25,18 @@ test "Mouse Dial settings round-trip reordered groups and escaped catalog keys" 
     assert saved.slot(0).builtin == 7 && dial_encode(saved) == raw
 }
 
+test "Mouse Dial saves each theme pack under a stable ID" {
+    let ids: [str; 8] = ["arc", "orbit", "tiles", "disc", "frost", "chrome", "outline", "prism"]
+    for i: u64 in 0..DIAL_PACKS.len() {
+        let skin = DIAL_PACKS[i]
+        let id = ids[i]
+        let raw = dial_encode(DialConfig { skin })
+        assert raw.contains("\nskin\t$id\n")
+        let loaded = dial_decode(raw)
+        assert !loaded.read_failed && loaded.skin == skin
+    }
+}
+
 test "Mouse Dial migrates v1 button choices and keeps Off explicit" {
     for button: u64 in 0..DIAL_BUTTON_LEFT_HOLD {
         let raw = "$DIAL_CONFIG_HEADER_V1\nbutton\t$button\nskin\toutline\nslot\t2\t2\tcmd:clipboard\t\t\t\n"
@@ -35,8 +47,21 @@ test "Mouse Dial migrates v1 button choices and keeps Off explicit" {
         assert !migrated.read_failed && migrated.button == button && migrated.skin is DialSkinKind.Outline
         assert migrated.slot(2).key == "cmd:clipboard" && migrated.hold_ms == DIAL_HOLD_DEFAULT_MS
     }
-    assert dial_decode("$DIAL_CONFIG_HEADER_V1\nskin\tglow\n").button == 0
-    assert dial_decode("").button == DIAL_BUTTON_LEFT_HOLD
+    let glow = dial_decode("$DIAL_CONFIG_HEADER_V1\nskin\tglow\n")
+    assert !glow.read_failed && glow.button == 0 && glow.skin is DialSkinKind.Arc
+    let missing = dial_decode("")
+    assert missing.button == DIAL_BUTTON_LEFT_HOLD && missing.skin is DialSkinKind.Arc
+}
+
+test "Mouse Dial migrates v2 Glow to Arc and preserves bindings and actions" {
+    let raw = "$DIAL_CONFIG_HEADER\nbutton\t2\nhold_ms\t725\nskin\tglow\nslot\t2\t5\tcmd:clipboard\t\tcmd:quit\t\n"
+    let legacy = dial_decode(raw)
+    assert !legacy.read_failed && legacy.skin is DialSkinKind.Arc && legacy.source is .Some(source) && source == raw
+    let updated = dial_encode(legacy)
+    assert updated.contains("\nskin\tarc\n")
+    let saved = dial_decode(updated)
+    assert !saved.read_failed && saved.skin is DialSkinKind.Arc && saved.button == 2 && saved.hold_ms == 725
+    assert saved.slot(2).builtin == 5 && saved.slot(2).key == "cmd:clipboard" && saved.slot(2).actions[1] == "cmd:quit"
 }
 
 test "Mouse Dial rejects invalid versions, controls, and hold delays" {
@@ -44,6 +69,8 @@ test "Mouse Dial rejects invalid versions, controls, and hold delays" {
     assert dial_decode("$DIAL_CONFIG_HEADER_V1\nbutton\t4\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER_V1\nslot\t0\t8\t\t\t\t\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER\nbutton\t4\nskin\tglow\n").read_failed
+    assert dial_decode("$DIAL_CONFIG_HEADER\nbutton\t4\nhold_ms\t300\nskin\tunknown\n").read_failed
+    assert dial_decode("$DIAL_CONFIG_HEADER\nbutton\t4\nhold_ms\t300\nskin\tarc\nskin\tprism\n").read_failed
     for hold in ["149", "1501", "-300", "fast"] {
         let cfg = dial_decode("$DIAL_CONFIG_HEADER\nbutton\t4\nhold_ms\t$hold\nskin\tglow\n")
         assert cfg.read_failed && cfg.button == 0
@@ -57,7 +84,7 @@ test "Mouse Dial rejects invalid versions, controls, and hold delays" {
 test "Mouse Dial defaults resolve across platforms and timer choices can run through Root" {
     for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
         let st = dial_settings_fixture(platform)
-        assert st.dial_config.button == DIAL_BUTTON_LEFT_HOLD && st.dial_config.hold_ms == 300 && st.dial_config.skin is DialSkinKind.Glow
+        assert st.dial_config.button == DIAL_BUTTON_LEFT_HOLD && st.dial_config.hold_ms == 300 && st.dial_config.skin is DialSkinKind.Arc
         for slot: u64 in 0..DIAL_SLOT_COUNT {
             assert dial_slot_title(st, slot).len() > 0 && dial_slot_symbol(st, slot).len() > 0
             if slot < 7 { assert dial_slot_row(st, slot, 1000) is .Some }
@@ -121,7 +148,7 @@ test "Mouse Dial Settings can assign a file with files excluded from Root, move 
         app_settings_activate(mut st, mut vs, host, 100)
         assert st.panel.settings.page is SettingsPage.MouseLauncher { .. }
         app_dial_editor_activate(mut st, DialSettingsState {}, 1, 101)
-        app_dial_editor_activate(mut st, DialSettingsState {}, DIAL_CONTROL_SKIN + 1, 102)
+        app_dial_editor_activate(mut st, DialSettingsState {}, DIAL_CONTROL_PACK_NEXT, 102)
         app_dial_editor_activate(mut st, DialSettingsState {}, DIAL_CONTROL_DELAY + 1, 103)
         app_dial_editor_activate(mut st, DialSettingsState { slot: 3 }, DIAL_CONTROL_FIELDS, 104)
         app_dial_picker_insert(mut st, "Meeting Notes")
@@ -137,7 +164,42 @@ test "Mouse Dial Settings can assign a file with files excluded from Root, move 
         assert dial_slot_title(st, 4) == "Meeting Notes.txt" && dial_slot_title(st, 3) == "Files"
         app_dial_editor_activate(mut st, DialSettingsState { slot: 4 }, DIAL_CONTROL_RESET, 107)
         assert dial_slot_title(st, 4) == "Files" && dial_slot_title(st, 3) == "Scratchpad"
-        assert st.dial_config.button == 1 && st.dial_config.hold_ms == 325 && st.dial_config.skin is DialSkinKind.Outline
+        assert st.dial_config.button == 1 && st.dial_config.hold_ms == 325 && st.dial_config.skin is DialSkinKind.Orbit
+    }
+}
+
+test "Mouse Dial Settings cycle theme packs by pointer and keyboard" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_settings_fixture(Platform.Linux)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.mode = ViewMode.Settings
+        app_open_dial_settings(mut st)
+        st.dial_config.button = 2
+        st.dial_config.hold_ms = 450
+        dial_assign(mut st.dial_config, 3, 2, "cmd:clipboard")
+
+        let prev = dial_editor_control_rect(DIAL_CONTROL_PACK_PREVIOUS)
+        app_handle_mouse_down(mut st, mut vs, host, prev.x + prev.w * 0.5, prev.y + prev.h * 0.5, 0, 100)
+        assert st.dial_config.skin is DialSkinKind.Glow
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 101)
+        for i: u64 in 0..DIAL_PACKS.len() {
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 102 + i)
+            assert st.dial_config.skin == DIAL_PACKS[i]
+        }
+        assert st.dial_config.button == 2 && st.dial_config.hold_ms == 450
+        assert st.dial_config.slot(3).actions[1] == "cmd:clipboard"
+
+        let els: Vec<UiElement> = []
+        if st.panel.settings.page is SettingsPage.MouseLauncher { editor } {
+            ui_emit_dial_settings(st, vs, editor, false, mut els)
+        } else { assert false }
+        let pack_name = dial_pack_name(st.dial_config.skin)
+        assert els.any(|e: UiElement| -> bool {
+            e.ref_id == "settings:mouse:pack" && e.label == "Theme Pack" && e.value == pack_name
+        })
+        assert els.any(|e: UiElement| -> bool { e.ref_id == "settings:mouse:pack:previous" && e.label == "Previous Theme Pack" })
+        assert els.any(|e: UiElement| -> bool { e.ref_id == "settings:mouse:pack:next" && e.label == "Next Theme Pack" })
     }
 }
 

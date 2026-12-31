@@ -96,13 +96,14 @@ priv fn dial_sector(p: DialMotion, m: DialMetrics, slot: u64) -> DialSector {
     let start = dial_boundary(p, slot)
     let span = dial_boundary(p, slot + 1) - start
     let amount = std.num.clamp((span - DIAL_SLOT_WIDTH) / dial_growth(m), -21.0 / DIAL_MAX_GROWTH_DEG, 1.0)
-    let rise = if amount >= 0.0 { amount * (m.raised - m.edge) } else { amount * 27.0 }
+    let shrink: f32 = if m.shape is DialShape.Wedges { 27.0 } else { 0.0 }
+    let rise = amount * (if amount >= 0.0 { m.raised - m.edge } else { shrink })
     DialSector { start, span, inner: m.inner, edge: m.edge + rise }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn dial_fan(m: DialMetrics, slot: u64, action: u64) -> DialSector {
-    let span = m.span / 360.0
+    let span = m.fan_span / 360.0
     let start = (slot.to_f32() + 0.5) * DIAL_SLOT_WIDTH - 0.5 * span
     DialSector { start: start + action.to_f32() * span / 3.0, span: span / 3.0, inner: m.fan_inner, edge: m.fan_edge }
 }

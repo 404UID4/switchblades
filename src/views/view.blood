@@ -545,7 +545,7 @@ priv fn render_launcher(
     vs.alias_rows.clear()
     vs.actions_open = st.overlay.actions.open
     if !(st.dial.g.phase is DialPhase.Closed) {
-        render_dial(mut vs, st, t_ns)
+        render_dial(mut vs, st)
         return ()
     }
     let t_s = t_ns.to_f64() / 1000000000.0

@@ -50,6 +50,8 @@ priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     }
     st.dial.g = gesture
     st.dial.motion = DialMotion { time_ns: now_ns }
+    // Present the complete ring on the first recognized frame. The candidate stays hidden.
+    if gesture.left_hold { st.dial.motion.opening = ui.motion.rest(0.18) }
     st.dial.items = dial_items(st, false, now_epoch_s())
     st.dirty = true
 }

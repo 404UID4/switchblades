@@ -90,7 +90,7 @@ priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialI
         }
     } else if search {
         value = "Find"
-        detail = "anything, anywhere"
+        detail = "All sources"
     }
     let children: Vec<DialChoice> = []
     for a: u64 in 0..3 {

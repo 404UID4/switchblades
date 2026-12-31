@@ -1,6 +1,6 @@
 # Mouse Dial
 
-**Hold the left mouse button still for 300 ms** while the resident launcher is hidden. When the wheel opens, release in place to leave it open and click a tool. You can also keep holding, aim, and release on a tool. The wheel is the first surface you see.
+**Hold the left mouse button still for 300 ms** while the resident launcher is hidden. When the wheel opens, release in place to leave it open and click a tool. You can also keep holding, aim, and release on a tool. During the wait Switchblade draws nothing. Once the hold qualifies, the whole ring opens around the pointer. Near an edge the center shifts just enough to fit the outer actions inside the work area.
 
 Change the delay in **Settings → General → Mouse Dial → Left Hold Delay**. Use the minus and plus controls for 25 ms steps from 150 to 1,500 ms. New layouts use **Left Hold**. Saved trigger choices, including **Off**, are preserved.
 
@@ -33,6 +33,23 @@ Selecting **Middle**, **Back** or **Forward** reserves that button across applic
 - Type to replace the wedges with the first eight ranked launcher results. Typing disarms a held mouse release. Clear the query to restore your layout. Press Return to choose the first result or the current selection.
 - Use Left and Right or Tab and Shift+Tab to cycle through available choices. Down selects the first available outer action and Up returns to the inner ring. A keyboard selection disarms a held pointer release. Press Return to confirm.
 
+### Theme packs
+
+Under **Settings → General → Mouse Dial → Theme Pack**, use the left and right arrows beside the name. You can also Tab to either arrow and press Return. The preview updates immediately. Select **Try Dial** to see the pack at full size and test your layout without running a command.
+
+| Pack | Appearance |
+| --- | --- |
+| **Arc** (default) | Rounded, separated wedges and an open center. The selected wedge expands and shows its name. |
+| **Orbit** | Separate circular buttons. The active button grows and the center names the tool. |
+| **Tiles** | Colored square shortcuts with rounded corners. The selection gets a contrasting rim. |
+| **Disc** | A dark, continuous wheel with upright labels under the icons and a mint selection. |
+| **Frost** | A pale, translucent plate with narrow separators, an inset hub and a blue selection. |
+| **Chrome** | A silver band with an open center, engraved ticks and a pointer mark on the active sector. |
+| **Outline** | Thin monochrome edges, sparse ticks and a shorter opening animation. |
+| **Glow** | An optional, stationary accent that follows the rounded outline of the current selection. |
+
+The previous blue and orange lighting has been removed. Earlier settings that stored `glow` open in Arc, including files that saved the old default as a side effect of editing a trigger. Explicitly choosing the new Glow saves `prism`. Existing Outline selections, bindings, hold delays, slot order and action assignments are preserved.
+
 ### Make it yours
 
 Click a wedge in the Settings preview. Choose **Primary** or one of its three outer positions, then search for an app, file or command. Pinned Favorites come first in the unfiltered picker. **Use Default** clears the selected override. Changing the primary gives you that item's contextual actions in any unassigned outer positions.
@@ -54,7 +71,7 @@ The launcher saves exact catalog identifiers under `mouse-launcher.tsv` in the S
 
 ## Appearance and extension points
 
-**Glow** uses a dark selection with cyan and amber light along the rim. **Outline** uses contrasting borders, fewer graduations, tighter corners and shorter motion. Both follow Switchblade's light or dark appearance and [theme colors](THEMES.md). Reduced motion snaps the geometry into place.
+All eight packs accept [Switchblade theme colors](THEMES.md). Disc starts dark, Frost and Chrome start light, and the other packs follow the system appearance. Reduced motion snaps the geometry into place. Live use keeps feedback on the wheel. Practice adds instructions inside Settings.
 
 The implementation lives in [src/dial](../src/dial). Keep new skins on the presentation side of these boundaries.
 
@@ -62,12 +79,12 @@ The implementation lives in [src/dial](../src/dial). Keep new skins on the prese
 | --- | --- |
 | `dial_skin` | Resolve a `DialSkinKind` and the active palette into `DialSkin`. Validate the metrics and choose readable foregrounds. |
 | `dial_geometry`, `dial_gesture`, `dial_hold` | Project moving boundaries and action arcs in logical points, hit-test the same sectors, and track ownership of the press. |
-| `dial_paint`, `view_dial` | Encode arcs, glows, ticks, text and icons for the panel and the Settings preview. The native icon atlases cache rotated label masks. |
+| `dial_paint`, `dial_faces`, `view_dial` | Encode arcs, surfaces, ticks, text and icons for the panel and the Settings preview. The native icon atlases cache rotated label masks. |
 | `dial_config`, `dial_catalog`, `dial_model` | Store overrides, resolve stable targets and snapshot labels and available actions when opening or searching. |
 | `dial_input`, `dial_navigation`, `dial_app` | Translate host events, check the selected target again and hand it to Switchblade's existing action and confirmation handlers. |
 | `dial_settings`, `dial_settings_view`, `dial_inspect` | Edit and preview the layout, publish control-socket targets and exercise motion at 120 Hz. |
 
-To add a built-in skin, define a new kind and a resolver branch in [dial_skin.blood](../src/dial/dial_skin.blood). Start with `DialMetrics {}` and override the desired radii, angular span, gutters, corners, typography, icon weight, tick spacing, glow, borders and spring durations. Primary wedges expand to at most 84° so neighbors retain at least 3° of clearance around their resting directions. The outer fan can span up to 90°. Keep the radii ordered and the action ring inside the panel's safe area. Invalid metrics fall back to the defaults. Add a stable serialization key, a Settings option and coverage in the geometry, contrast and persistence tests. A future pack reader can populate this same data structure. This version accepts color overrides in `theme.toml` and ships both layout styles in the binary.
+Packs are compiled into the launcher. To add one, register its kind, display name and stable ID in [dial_skin.blood](../src/dial/dial_skin.blood). The selector and decoder share the same ordered list. Start with `DialMetrics {}` and a palette, then reuse an existing shape or add a drawing primitive in [dial_faces.blood](../src/dial/dial_faces.blood). Keep the primary span separate from the outer fan so compact controls can reveal three readable actions. The primary span is capped at 84° during animation to maintain at least 3° of clearance around every resting bearing. The fan can span up to 90°. Invalid metrics fall back to the defaults. Include the new ID in the persistence tests. Geometry and contrast tests iterate over the registry.
 
 The desktop adapters implement `Input.dial_bind` and `Panel.dial_panel`. Press, movement, release and cancellation carry the gesture generation. Positions arrive as signed logical offsets from the actual center after placement. The final release includes its own point so coalesced movement cannot change the result. A stale release cannot take ownership of a new gesture.
 
@@ -84,4 +101,4 @@ Use the normal build command for the host, then run the following from the check
 ./.build/switchblade --demo --headless-mode settings --settings-page mouse-dial --headless-render /tmp/dial-settings.png
 ```
 
-Other fixtures include `dial`, `dial-tool`, `dial-timer`, `dial-practice`, `dial-actions-dark` and `dial-actions-outline`. The fixtures use synthetic data on an opaque proof background. Live panels use the desktop host's transparent surface.
+Other fixtures include `dial`, `dial-tool`, `dial-timer` and `dial-practice`. Append the lowercase pack name and optionally `-dark` to any fixture, as in `dial-actions-frost` or `dial-tool-orbit-dark`. The fixtures use synthetic data on an opaque proof background. Live panels use the desktop host's transparent surface.

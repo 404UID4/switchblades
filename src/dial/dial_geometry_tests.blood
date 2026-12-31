@@ -19,7 +19,7 @@ priv fn dial_assert_bearings(p: DialMotion, m: DialMetrics, g: DialGesture) {
 }
 
 test "Mouse Dial retains all eight bearings and the selected span in reduced motion" {
-    for kind in [DialSkinKind.Glow, DialSkinKind.Outline] {
+    for kind in DIAL_PACKS {
         let m = dial_skin(kind, Palette { mode: .Light }).m
         let p = DialMotion {}
         let g = DialGesture { phase: .Wheel }
@@ -41,7 +41,7 @@ test "Mouse Dial retains all eight bearings and the selected span in reduced mot
 }
 
 test "Mouse Dial opens on press and expands without moving its bearings" {
-    for kind in [DialSkinKind.Glow, DialSkinKind.Outline] {
+    for kind in DIAL_PACKS {
         let m = dial_skin(kind, Palette { mode: .Light }).m
         let p = DialMotion { time_ns: 1 }
         let g = DialGesture { phase: .Pending }
@@ -66,11 +66,12 @@ test "Mouse Dial opens on press and expands without moving its bearings" {
 }
 
 test "Mouse Dial bearings survive every rapid retarget and the skin span limits" {
-    let glow = dial_skin(.Glow, Palette { mode: .Light }).m
-    let outline = dial_skin(.Outline, Palette { mode: .Light }).m
     let narrow = DialMetrics { span: 66.0, select_s: 0.3 }
     let wide = DialMetrics { span: 90.0, select_s: 0.05 }
-    for m in [glow, outline, narrow, wide] {
+    for i: u64 in 0..(DIAL_PACKS.len() + 2) {
+        let m = if i == DIAL_PACKS.len() { narrow.clone() }
+            else if i > DIAL_PACKS.len() { wide.clone() }
+            else { dial_pack_metrics(DIAL_PACKS[i]) }
         assert dial_valid(m)
         for from: u64 in 0..8 {
             let settled = DialMotion {}

@@ -15,8 +15,8 @@ priv fn dial_test_event(mut st: LauncherState, mut vs: LauncherViewState, kind: 
     app_dispatch_event(mut st, mut vs, HostHandle { raw: 0 }, event, ns)
 }
 
-test "Mouse Dial has eight continuous sectors and three reachable actions in both skins" {
-    for skin in [DialSkinKind.Glow, DialSkinKind.Outline] {
+test "Mouse Dial has eight continuous sectors and three reachable actions in every theme pack" {
+    for skin in DIAL_PACKS {
         let m = dial_skin(skin, Palette { mode: .Light }).m
         assert dial_valid(m)
         assert !dial_valid(DialMetrics { inner: 120.0, ..m.clone() })
@@ -38,6 +38,9 @@ test "Mouse Dial has eight continuous sectors and three reachable actions in bot
             assert (sum - 1.0).abs() < 0.0001
             for a: u64 in 0..3 {
                 let fan = dial_fan(m, i, a)
+                let width = dial_action_width(fan, m)
+                let arc = fan.span * ui.motion.TAU * (fan.inner + fan.edge) * 0.5
+                assert width >= 42.0 && width + 2.0 * (m.gap + m.rim) + 7.0 <= arc
                 let (fx, fy) = dial_point(fan.start + fan.span * 0.5, (fan.inner + fan.edge) * 0.5)
                 g.point(p, m, fx, fy)
                 assert g.slot == .Some(i) && g.fan && g.action == .Some(a)
@@ -201,8 +204,9 @@ test "Mouse Dial refuses a changed assignment and Escape interrupts the closing 
 
 test "Mouse Dial skins meet text contrast and motion retargeting bounds" {
     for appearance in [Theme.Light, Theme.Dark] {
-        for kind in [DialSkinKind.Glow, DialSkinKind.Outline] {
+        for kind in DIAL_PACKS {
             let skin = dial_skin(kind, Palette { mode: appearance })
+            assert (skin.m.glow > 0.0) == (kind is DialSkinKind.Glow)
             for (ink, bg) in [(skin.ink, skin.hub), (skin.inverse, skin.selected), (skin.quiet, skin.hub)] {
                 let a = ink.luminance() + 0.05
                 let b = bg.luminance() + 0.05

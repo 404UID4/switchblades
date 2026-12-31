@@ -262,6 +262,12 @@ static bool sb_sh_wl_backdrop_create_one(
     b->configured = false;
     b->surf = wl_compositor_create_surface(s->wl_comp);
     if (!b->surf) { sb_sh_wl_backdrop_destroy_slot(s, b); return false; }
+    if (s->dial.panel) {
+        struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
+        if (!empty) { sb_sh_wl_backdrop_destroy_slot(s, b); return false; }
+        wl_surface_set_input_region(b->surf, empty);
+        wl_region_destroy(empty);
+    }
     b->viewport = sb_wp_viewporter_get_viewport(s->wl_viewporter, b->surf);
     if (!b->viewport) { sb_sh_wl_backdrop_destroy_slot(s, b); return false; }
     b->layer = sb_zwlr_layer_shell_v1_get_layer_surface(
@@ -332,6 +338,24 @@ static inline bool sb_sh_wl_finish_wait(LinuxShell *s) {
     return true;
 }
 
+static void sb_sh_wl_dial_backdrop_frame(void *d, struct wl_callback *callback, uint32_t time) {
+    (void)time;
+    LinuxShell *s = d;
+    wl_callback_destroy(callback);
+    s->wl_dial_backdrop_frame = NULL;
+    for (uint32_t i = 0u; i < SB_MAX_WL_OUTPUTS; i++) {
+        struct wl_surface *surface = s->wl_backdrops[i].surf;
+        if (!surface) continue;
+        wl_surface_set_input_region(surface, NULL);
+        wl_surface_commit(surface);
+    }
+    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
+}
+
+static const struct wl_callback_listener sb_sh_wl_dial_backdrop_frame_l = {
+    .done = sb_sh_wl_dial_backdrop_frame,
+};
+
 static void sb_sh_wl_layer_cfg(
     void *d, struct sb_zwlr_layer_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h
 ) {
@@ -340,6 +364,13 @@ static void sb_sh_wl_layer_cfg(
     (void)w; (void)h;
     LinuxShell *s = (LinuxShell *)d;
     sb_zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (!s->configured && s->dial.panel && s->wl_backdrop_buf) {
+        // Stack the catchers below the wheel early, then arm click-away dismissal after its first frame.
+        s->wl_dial_backdrop_frame = wl_surface_frame(s->wl_surf);
+        if (s->wl_dial_backdrop_frame) {
+            wl_callback_add_listener(s->wl_dial_backdrop_frame, &sb_sh_wl_dial_backdrop_frame_l, s);
+        }
+    }
     s->configured = true;
 }
 
@@ -467,6 +498,10 @@ static inline void sb_sh_wl_destroy_surface_exts(LinuxShell *s) {
     sb_sh_wl_ime_on_hide(s);
     if (s->wl_ptr_surf && s->wl_ptr_surf == s->wl_surf) s->wl_ptr_surf = NULL;
     s->wl_ptr_down = false;
+    if (s->wl_dial_backdrop_frame) {
+        wl_callback_destroy(s->wl_dial_backdrop_frame);
+        s->wl_dial_backdrop_frame = NULL;
+    }
     if (s->wl_layer_surf) { sb_zwlr_layer_surface_v1_destroy(s->wl_layer_surf); s->wl_layer_surf = NULL; }
     if (s->wl_frac_scale) { sb_wp_fractional_scale_v1_destroy(s->wl_frac_scale); s->wl_frac_scale = NULL; }
     if (s->wl_viewport) { sb_wp_viewport_destroy(s->wl_viewport); s->wl_viewport = NULL; }

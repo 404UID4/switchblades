@@ -164,6 +164,8 @@ bool sb_sh_display_prepare_dial(LinuxShell *s, bool enabled) {
     } else if (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->visible) {
         // A layer's output is immutable. Rebind the same GPU/host to a new surface.
         sb_sh_display_hide(s);
+        // The next present restores the launcher surface if the dial action leaves it visible.
+        if (!enabled) return true;
         if (!sb_sh_display_show(s)) {
             s->dial.panel = false;
             s->h_pt = s->dial.normal_height;
