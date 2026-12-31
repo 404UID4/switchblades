@@ -130,7 +130,8 @@ priv fn settings_page_kind(page: SettingsPage) -> u8 {
         SettingsPage.Currency { .. } => 10
         SettingsPage.FileIgnorePatterns { .. } => 11
         SettingsPage.FileIncludeFolders { .. } => 12
-        SettingsPage.MouseLauncher { .. } => 13
+        SettingsPage.Group { .. } => 13
+        SettingsPage.MouseLauncher { .. } => 14
     }
 }
 

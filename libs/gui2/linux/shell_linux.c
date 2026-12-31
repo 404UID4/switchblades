@@ -154,11 +154,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
     // Single-instance instant summon: if Switchblade daemon is already running, toggle it in <1ms and exit!
     if (s->single_instance && !s->headless) {
-        if (sb_sh_resolve_daemon_sock_path(s->sock_path, sizeof(s->sock_path), true)) {
-            if (sb_sh_send_daemon_cmd(s->sock_path, s->start_hidden ? "ping\n" : "toggle\n")) {
-                _exit(0);
-            }
-            s->daemon_fd = sb_sh_bind_daemon_socket(s->sock_path);
+        if (!sb_sh_claim_daemon_socket(s)) {
+            _exit(0);
         }
     }
 
@@ -325,9 +322,9 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         if (sb_sh_kde_dial_deadline(s) && timeout_ms > 50) timeout_ms = 50;
         if (timeout_ms < 1) timeout_ms = 1;
 
-        struct pollfd pfds[4];
+        struct pollfd pfds[5];
         int nfds = 0;
-        int disp_idx = -1, daemon_idx = -1, wake_idx = -1;
+        int disp_idx = -1, daemon_idx = -1, wake_idx = -1, clip_idx = -1;
         int dfd = sb_sh_display_fd(s);
         if (dfd >= 0) {
             disp_idx = nfds;
@@ -343,6 +340,8 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         }
         int kde_fd = sb_sh_kde_dial_fd(s);
         if (kde_fd >= 0) pfds[nfds++] = (struct pollfd){ .fd = kde_fd, .events = POLLIN };
+        int cfd = s->headless ? -1 : os_lin_clip_watch_prepare(&timeout_ms);
+        if (cfd >= 0) { clip_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = cfd, .events = POLLIN }; }
 
         bool wl_prepared = sb_sh_wayland_prepare_read(s);
 
@@ -368,6 +367,8 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         } else if (r == 0 && s->visible && s->animating) {
             push_ev(s, (HostEvent){ .kind = GUI2_EV_TICK, .a = GUI2_TICK_ANIMATION, .t_ns = sb_sh_mono_ns() });
         }
+        if (!s->headless && os_lin_clip_watch_finish(r > 0 && clip_idx >= 0 ? pfds[clip_idx].revents : 0))
+            push_ev(s, (HostEvent){ .kind = GUI2_EV_TICK, .a = SWITCHBLADE_TICK_CLIPBOARD, .t_ns = sb_sh_mono_ns() });
     }
 
 drain_inbox:;
@@ -683,6 +684,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
 }
 uint64_t switchblade_mac_should_suppress_blur(uint64_t host) { (void)host; return 0; }
 uint64_t switchblade_mac_start_drag(uint64_t host) { (void)host; return 0; }
+uint64_t switchblade_mac_start_file_drag(uint64_t host, const uint8_t *path, uint64_t path_len) { (void)host; (void)path; (void)path_len; return 0; }
 uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return 0;

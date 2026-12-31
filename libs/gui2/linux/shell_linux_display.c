@@ -42,7 +42,7 @@ static void wl_kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl
     // libwayland delivers sf == NULL for an in-flight leave of an already-destroyed surface.
     if (!sf || sf != s->wl_surf) return;
     sb_sh_wl_repeat_stop(&s->wl_rep);
-    sb_sh_xkb_compose_reset(s);
+    sb_sh_xkb_compose_reset(s); sb_sh_wl_clip_on_blur(s);
     sb_sh_focus_on_leave(&s->focus, sb_sh_mono_ns(), s->daemon_mode, s->visible, s->shown_at_ns);
 }
 static void wl_kbd_key(void *data, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
@@ -105,10 +105,10 @@ static void wl_ptr_btn(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     if (sh->wl_ptr_surf != sh->wl_surf) return;
     uint32_t mods = sb_sh_normalize_mods(sb_sh_xkb_mods(sh->xkb_st));
     double inv_ui = (sh->ui_scale > 0.0f) ? (1.0 / (double)sh->ui_scale) : 1.0;
-    if (btn == 272u) {
-        sh->wl_ptr_down = (st == WL_POINTER_BUTTON_STATE_PRESSED);
-        sb_sh_push_ev(sh, (HostEvent){ .kind = (sh->wl_ptr_down ? GUI2_EV_DOWN : GUI2_EV_UP),
-                                       .mods = mods, .a = (int32_t)lround(sh->ptr_x * inv_ui * 16.0), .b = (int32_t)lround(sh->ptr_y * inv_ui * 16.0), .t_ns = sb_sh_mono_ns() });
+    if (btn == 272u || (btn == 273u && st == WL_POINTER_BUTTON_STATE_PRESSED)) {
+        if (btn == 272u) sh->wl_ptr_down = (st == WL_POINTER_BUTTON_STATE_PRESSED);
+        sb_sh_push_ev(sh, (HostEvent){ .kind = (btn == 273u || sh->wl_ptr_down ? GUI2_EV_DOWN : GUI2_EV_UP),
+                                       .mods = mods | (btn == 273u ? UI_MOD_RIGHT_BUTTON : 0u), .a = (int32_t)lround(sh->ptr_x * inv_ui * 16.0), .b = (int32_t)lround(sh->ptr_y * inv_ui * 16.0), .t_ns = sb_sh_mono_ns() });
     }
 }
 static void wl_ptr_flush_scroll(LinuxShell *sh) {
@@ -204,9 +204,9 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     if (strcmp(iface, wl_compositor_interface.name) == 0) s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, ver < 4 ? ver : 4);
     else if (strcmp(iface, xdg_wm_base_interface.name) == 0) { s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2 ? ver : 2); xdg_wm_base_add_listener(s->xdg_base, &xdg_base_l, s); }
 #ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
-    else if (strcmp(iface, wl_seat_interface.name) == 0) { s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 8 ? ver : 8); wl_seat_add_listener(s->wl_seat, &seat_l, s); sb_sh_wl_ime_maybe_create(s); }
+    else if (strcmp(iface, wl_seat_interface.name) == 0) { s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 8 ? ver : 8); wl_seat_add_listener(s->wl_seat, &seat_l, s); sb_sh_wl_ime_maybe_create(s); sb_sh_wl_clip_maybe_create(s); }
 #else
-    else if (strcmp(iface, wl_seat_interface.name) == 0) { s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(s->wl_seat, &seat_l, s); sb_sh_wl_ime_maybe_create(s); }
+    else if (strcmp(iface, wl_seat_interface.name) == 0) { s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(s->wl_seat, &seat_l, s); sb_sh_wl_ime_maybe_create(s); sb_sh_wl_clip_maybe_create(s); }
 #endif
     else if (strcmp(iface, wl_output_interface.name) == 0) sb_sh_wl_output_add(s, reg, name, ver);
     else sb_sh_wl_bind_ext_global(s, reg, name, iface, ver);
@@ -218,6 +218,7 @@ static void wayland_destroy_window(LinuxShell *s) {
     sb_sh_wl_repeat_stop(&s->wl_rep);
     sb_sh_focus_reset(&s->focus);
     sb_sh_wl_scroll_reset(&s->wl_scroll);
+    sb_sh_wl_ime_on_hide(s);
     if (s->gpu) gui2_linux_gpu_rebind_surface(s->gpu, NULL, s->w_pt, s->h_pt, s->scale);
     if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
     s->wl_bounds_w = 0; s->wl_bounds_h = 0;
@@ -297,6 +298,7 @@ static bool wayland_create_window(LinuxShell *s, bool want_backdrop) {
 static void wayland_cleanup(LinuxShell *s) {
     sb_sh_wl_repeat_stop(&s->wl_rep);
     sb_sh_focus_reset(&s->focus);
+    sb_sh_wl_ime_on_hide(s);
     if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
     s->wl_bounds_w = 0; s->wl_bounds_h = 0;
     if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
@@ -305,7 +307,7 @@ static void wayland_cleanup(LinuxShell *s) {
     if (s->wl_kbd) { wl_keyboard_destroy(s->wl_kbd); s->wl_kbd = NULL; }
     sb_sh_wl_cursor_release_ptr(s);
     if (s->wl_ptr) { wl_pointer_destroy(s->wl_ptr); s->wl_ptr = NULL; }
-    sb_sh_wl_ime_destroy(s);
+    sb_sh_wl_ime_destroy(s); sb_sh_wl_clip_destroy(s);
     if (s->wl_seat) { wl_seat_destroy(s->wl_seat); s->wl_seat = NULL; }
     sb_sh_wl_outputs_destroy(s);
     sb_sh_wl_destroy_ext_globals(s);
@@ -618,9 +620,9 @@ static void pump_xcb_events(LinuxShell *s) {
             xcb_button_press_event_t *bp = (xcb_button_press_event_t *)ev;
             if (xcb_dial_button(s, bp, rt == XCB_BUTTON_PRESS)) {
                 // The root grab owns both edges, including release after cancellation.
-            } else if (bp->detail == 1) {
+            } else if (bp->detail == 1 || (bp->detail == 3 && rt == XCB_BUTTON_PRESS)) {
                 sb_sh_push_ev(s, (HostEvent){ .kind = (rt == XCB_BUTTON_PRESS ? GUI2_EV_DOWN : GUI2_EV_UP),
-                                              .mods = sb_sh_normalize_mods(sb_hk_xcb_state_to_mods(bp->state)),
+                                              .mods = sb_sh_normalize_mods(sb_hk_xcb_state_to_mods(bp->state)) | (bp->detail == 3 ? UI_MOD_RIGHT_BUTTON : 0u),
                                               .a = (int32_t)((float)bp->event_x / s->scale * 16.0f),
                                               .b = (int32_t)((float)bp->event_y / s->scale * 16.0f), .t_ns = sb_sh_mono_ns() });
             } else if (rt == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {

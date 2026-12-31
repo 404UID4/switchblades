@@ -9,6 +9,7 @@ pub service Input {
     fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool
     fn unregister_summon_hotkey(host: HostHandle)
     fn read_summon_hotkey(host: HostHandle) -> str
+    fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str
     fn hotkey_recorder(host: HostHandle, enabled: bool)
     fn dial_bind(host: HostHandle, button: u64) -> u64
     fn hyperkey_read_mapping(host: HostHandle) -> str
@@ -36,10 +37,22 @@ pub service Input {
 /// `Input` on the native `ui.WindowHost` and `switchblade_host.DesktopHost` bridges.
 pub layer Input.Live: Input needs { ui.WindowHost, switchblade_host.DesktopHost } {
     fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool {
+        if keycode == SUMMON_KEY_DOUBLE_TAP {
+            if host.raw == 0 || !summon_double_tap_supported(Platform.detect(), mods) { return false }
+            if switchblade_host.DesktopHost.set_double_tap_hotkey(host.raw, hotkey_id, mods.to_u64()) == 0 { return false }
+            let _ = ui.WindowHost.unregister_hotkey(host.raw, hotkey_id)
+            return true
+        }
+        if host.raw != 0 {
+            let _ = switchblade_host.DesktopHost.set_double_tap_hotkey(host.raw, hotkey_id, 0)
+        }
         ui.WindowHost.register_hotkey(host.raw, hotkey_id, keycode, mods.to_u64()) != 0
     }
 
     fn unregister_hotkey(host: HostHandle, hotkey_id: u64) {
+        if host.raw != 0 {
+            let _ = switchblade_host.DesktopHost.set_double_tap_hotkey(host.raw, hotkey_id, 0)
+        }
         let _ = ui.WindowHost.unregister_hotkey(host.raw, hotkey_id)
     }
 
@@ -69,6 +82,11 @@ pub layer Input.Live: Input needs { ui.WindowHost, switchblade_host.DesktopHost 
     fn read_summon_hotkey(host: HostHandle) -> str {
         if host.raw == 0 { return "" }
         HostReadOp.SummonHotkeyTrigger.read(host.raw)
+    }
+
+    fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str {
+        if host.raw == 0 || hotkey_id == 0 { return "" }
+        HostReadOp.HotkeyTrigger { id: hotkey_id }.read(host.raw)
     }
 
     fn hotkey_recorder(host: HostHandle, enabled: bool) {
@@ -191,6 +209,7 @@ pub layer Input.Demo: Input {
     fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool { let _ = host; let _ = keycode; let _ = mods; true }
     fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
     fn read_summon_hotkey(host: HostHandle) -> str { let _ = host; "" }
+    fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str { let _ = host; let _ = hotkey_id; "" }
     fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn dial_bind(host: HostHandle, button: u64) -> u64 { let _ = host; if button == 0 { 1 } else { 0 } }
     fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }

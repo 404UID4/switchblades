@@ -2,6 +2,8 @@
 #include "gui2_linux.h"
 #include "icon_linux_internal.h"
 #include "icon_linux_rsvg.h"
+#include "icon_linux_xpm.h"
+#include "../../ui/dial_label.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,8 +27,28 @@ void sb_icon_cairo_rrect(cairo_t *cr, double x, double y, double w, double h, do
 static bool sym_eq(const char *s, const char *lit) { return strcmp(s, lit) == 0; }
 static bool sym_has(const char *s, const char *sub) { return strstr(s, sub) != NULL; }
 
+static bool draw_dial_label(cairo_t *cr, const char *name, uint32_t px_w, uint32_t px_h, uint8_t weight) {
+    SbDialLabel label;
+    if (!sb_dial_label((const uint8_t *)name, strlen(name), &label)) return false;
+    const char *text = name + 10;
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
+                           weight >= 2u ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, px_h * label.relative_size);
+    cairo_text_extents_t ink;
+    cairo_text_extents(cr, text, &ink);
+    double fit = fmin(1.0, px_w * 0.92 / fmax(ink.width, 1.0));
+    cairo_translate(cr, px_w * 0.5, px_h * 0.5);
+    cairo_rotate(cr, label.radians);
+    cairo_scale(cr, fit, fit);
+    cairo_move_to(cr, -ink.x_bearing - ink.width * 0.5, -ink.y_bearing - ink.height * 0.5);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+    cairo_show_text(cr, text);
+    return true;
+}
+
 // Draw crisp 24x24 Apple-SF-style monochrome vector icons with anti-aliased Cairo strokes (white alpha mask).
 void sb_icon_draw_sf_symbol(cairo_t *cr, const char *name, uint32_t px_w, uint32_t px_h, uint8_t weight) {
+    if (draw_dial_label(cr, name, px_w, px_h, weight)) return;
     double sc = fmin((double)px_w, (double)px_h) / 24.0;
     double ox = ((double)px_w - 24.0 * sc) * 0.5;
     double oy = ((double)px_h - 24.0 * sc) * 0.5;
@@ -547,6 +569,11 @@ void sb_icon_draw_sf_symbol(cairo_t *cr, const char *name, uint32_t px_w, uint32
         cairo_move_to(cr, 4.5, 17.5); cairo_line_to(cr, 7.4, 16.0);
         cairo_move_to(cr, 19.5, 17.5); cairo_line_to(cr, 16.6, 16.0);
         cairo_stroke(cr);
+    } else if (sym_eq(name, "ellipsis") || sym_has(name, "ellipsis.")) {
+        double r = (weight >= 2u) ? 1.85 : ((weight == 1u) ? 1.65 : 1.5);
+        cairo_arc(cr, 6.0, 12.0, r, 0, 2.0 * pi); cairo_fill(cr);
+        cairo_arc(cr, 12.0, 12.0, r, 0, 2.0 * pi); cairo_fill(cr);
+        cairo_arc(cr, 18.0, 12.0, r, 0, 2.0 * pi); cairo_fill(cr);
     } else {
         // Clean rounded diamond fallback for any unmapped symbol
         sb_icon_cairo_rrect(cr, 5.5, 5.5, 13.0, 13.0, 3.5); cairo_stroke(cr);
@@ -669,6 +696,7 @@ static cairo_surface_t *load_capped_png_surface(const char *path) {
 }
 
 bool sb_icon_try_draw_svg_or_png(cairo_t *cr, const char *path, uint32_t px_w, uint32_t px_h) {
+    if (!cr || !path || !path[0] || px_w == 0u || px_h == 0u) return false;
     char resolved[768];
     const char *use_path = path;
     if (gui2_linux_find_desktop_icon(path, resolved, sizeof(resolved))) use_path = resolved;
@@ -711,8 +739,11 @@ bool sb_icon_try_draw_svg_or_png(cairo_t *cr, const char *path, uint32_t px_w, u
         free(rgba);
         return ok;
     }
-    if (len > 4 && strcmp(use_path + len - 4, ".png") == 0) {
-        cairo_surface_t *img = load_capped_png_surface(use_path);
+    if (len > 4 && (strcmp(use_path + len - 4, ".png") == 0 ||
+                    strcmp(use_path + len - 4, ".xpm") == 0)) {
+        cairo_surface_t *img = (use_path[len - 3] == 'p')
+            ? load_capped_png_surface(use_path)
+            : sb_icon_load_xpm_surface(use_path);
         if (!img) return false;
         int iw = cairo_image_surface_get_width(img);
         int ih = cairo_image_surface_get_height(img);

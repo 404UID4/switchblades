@@ -14,7 +14,11 @@
 
 // ---- Minimal shell/GPU stubs required by shell_linux_wayland.h ----
 
-void sb_sh_push_ev(LinuxShell *s, HostEvent ev) { (void)s; (void)ev; }
+static uint32_t g_clip_ticks = 0u;
+void sb_sh_push_ev(LinuxShell *s, HostEvent ev) {
+    (void)s;
+    if (ev.kind == GUI2_EV_TICK && ev.a == SWITCHBLADE_TICK_CLIPBOARD) g_clip_ticks++;
+}
 void sb_sh_display_apply_size(LinuxShell *s, bool recenter, bool defer_commit) {
     (void)s; (void)recenter; (void)defer_commit;
 }
@@ -177,6 +181,13 @@ struct wl_proxy *wl_proxy_marshal_flags(
         }
     } else if (p->iface == &wl_output_interface && opcode == WL_OUTPUT_RELEASE) {
         p->released = true;
+    } else if (p->iface == &wl_data_device_interface && opcode == WL_DATA_DEVICE_RELEASE) {
+        p->released = true;
+    } else if (p->iface == &wl_data_offer_interface && opcode == WL_DATA_OFFER_RECEIVE) {
+        const char *mime = va_arg(ap, const char *);
+        int fd = va_arg(ap, int);
+        snprintf(p->ns, sizeof(p->ns), "%s", mime ? mime : "");
+        p->dest_w = fd;
     }
 
     va_end(ap);
@@ -287,7 +298,19 @@ static void test_multi_output_create_order_and_shared_buffer(void) {
     // Duplicate registry name is ignored.
     sb_sh_wl_output_add(&s, s.wl_reg, 20u, 3u);
     assert(fake_count_alive(&wl_output_interface) == 3u);
-    assert(as_fake(s.wl_outputs[0].proxy)->version == 4u); // The dial uses the connector name.
+    struct wl_output *output = s.wl_outputs[0].proxy;
+    FakeProxy *output_proxy = as_fake(output);
+#ifdef WL_OUTPUT_NAME_SINCE_VERSION
+    assert(output_proxy->version == 4u);
+    const struct wl_output_listener *listener = output_proxy->listener;
+    listener->name(output_proxy->listener_data, output, "DP-1");
+#ifdef WL_OUTPUT_DESCRIPTION_SINCE_VERSION
+    listener->description(output_proxy->listener_data, output, "Demo display");
+#endif
+    assert(strcmp(s.wl_outputs[0].connector, "DP-1") == 0);
+#else
+    assert(output_proxy->version == 3u);
+#endif
     assert(as_fake(s.wl_outputs[2].proxy)->version == 2u);
 
     s.wl_surf = wl_compositor_create_surface(s.wl_comp);
@@ -605,6 +628,136 @@ static void test_dial_placement_on_narrow_output(void) {
     }
 }
 
+static void test_wl_data_device_offer_lifecycle(void) {
+    LinuxShell s;
+    static int dpy_tag = 0;
+    fake_reset();
+    g_clip_ticks = 0u;
+    memset(&s, 0, sizeof(s));
+    s.visible = true;
+    s.wl_dpy = (struct wl_display *)&dpy_tag;
+    s.wl_reg = (struct wl_registry *)fake_alloc(&wl_registry_interface, 1u);
+
+    // Manager advertised before seat; version clamped to 3.
+    sb_sh_wl_bind_ext_global(&s, s.wl_reg, 10u, "wl_data_device_manager", 5u);
+    assert(s.wl_clip != NULL && s.wl_clip->mgr != NULL && s.wl_clip->dev == NULL);
+    assert(as_fake(s.wl_clip->mgr)->version == 3u);
+
+    s.wl_seat = (struct wl_seat *)fake_alloc(&wl_seat_interface, 7u);
+    sb_sh_wl_clip_maybe_create(&s);
+    assert(s.wl_clip->dev != NULL);
+    FakeProxy *dev_fp = as_fake(s.wl_clip->dev);
+    const struct wl_data_device_listener *dl = (const struct wl_data_device_listener *)dev_fp->listener;
+    assert(dl != NULL);
+
+    // 1. Uncommitted pending offer replaced by a second data_offer is destroyed.
+    struct wl_data_offer *o_stale = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    struct wl_data_offer *o1 = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_stale);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o1);
+    assert(!as_fake(o_stale)->alive && as_fake(o1)->alive);
+
+    const struct wl_data_offer_listener *ol = (const struct wl_data_offer_listener *)as_fake(o1)->listener;
+    ol->offer(as_fake(o1)->listener_data, o1, "text/plain;charset=utf-8");
+    ol->offer(as_fake(o1)->listener_data, o1, "image/png");
+    ol->source_actions(as_fake(o1)->listener_data, o1, 1u);
+    ol->action(as_fake(o1)->listener_data, o1, 1u);
+    dl->selection(dev_fp->listener_data, s.wl_clip->dev, o1);
+    assert(g_clip_ticks == 1u);
+
+    OsLinWlOfferSnap snap = { 0 };
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap));
+    assert(snap.gen > 0u && snap.has_offer && !snap.overflow);
+    assert(strcmp(snap.mimes, "text/plain;charset=utf-8\nimage/png\n") == 0);
+    uint64_t gen1 = snap.gen;
+
+    // receive() forwards mime + fd and flushes display; stale gen is rejected.
+    g_flushes = 0u;
+    assert(!kSbWlClipOfferOps.receive(s.wl_clip, gen1 + 99u, "image/png", 1));
+    assert(kSbWlClipOfferOps.receive(s.wl_clip, gen1, "image/png", 1));
+    assert(strcmp(as_fake(o1)->ns, "image/png") == 0 && as_fake(o1)->dest_w == 1 && g_flushes == 1u);
+
+    // 2. Drag-and-drop offer is destroyed on enter without disturbing selection or gen.
+    struct wl_data_offer *o_dnd = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_dnd);
+    ol->offer(as_fake(o_dnd)->listener_data, o_dnd, "text/uri-list");
+    dl->enter(dev_fp->listener_data, s.wl_clip->dev, 1u, NULL, 0, 0, o_dnd);
+    dl->motion(dev_fp->listener_data, s.wl_clip->dev, 2u, 0, 0);
+    dl->drop(dev_fp->listener_data, s.wl_clip->dev);
+    dl->leave(dev_fp->listener_data, s.wl_clip->dev);
+    assert(!as_fake(o_dnd)->alive && as_fake(o1)->alive);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen == gen1 && snap.has_offer);
+
+    // 3. MIME overflow sets overflow=true and refuses receive(); previous selection is destroyed.
+    struct wl_data_offer *o_big = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_big);
+    char long_mime[128];
+    memset(long_mime, 'a', sizeof(long_mime) - 1u);
+    long_mime[sizeof(long_mime) - 1u] = '\0';
+    for (int i = 0; i < 40; i++) ol->offer(as_fake(o_big)->listener_data, o_big, long_mime);
+    dl->selection(dev_fp->listener_data, s.wl_clip->dev, o_big);
+    assert(!as_fake(o1)->alive && as_fake(o_big)->alive);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen > gen1 && snap.overflow);
+    assert(!kSbWlClipOfferOps.receive(s.wl_clip, snap.gen, "text/plain", 1));
+
+    // 4. Compositors advertising data-control do not get extra TICK_CLIPBOARD wakes.
+    sb_sh_wl_bind_ext_global(&s, s.wl_reg, 11u, "ext_data_control_manager_v1", 1u);
+    assert(s.wl_has_data_control);
+    uint32_t ticks_before = g_clip_ticks;
+    dl->selection(dev_fp->listener_data, s.wl_clip->dev, NULL);
+    assert(!as_fake(o_big)->alive && g_clip_ticks == ticks_before);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && !snap.has_offer && !snap.overflow);
+
+    // 4b. Blur after selection(NULL) preserves gen > 0 and !has_offer so explicit clear survives.
+    uint64_t clear_gen = snap.gen;
+    assert(clear_gen > 0u);
+    sb_sh_wl_clip_on_blur(&s);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen == clear_gen && !snap.has_offer);
+
+    // 4c. Blur and hide drop active + pending offers and reset gen to 0 without pushing a tick;
+    //     exact mixed-case MIME spelling is forwarded verbatim on receive().
+    s.wl_has_data_control = false;
+    struct wl_data_offer *o_blur = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    struct wl_data_offer *o_bpend = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_blur);
+    ol->offer(as_fake(o_blur)->listener_data, o_blur, "image/PNG");
+    dl->selection(dev_fp->listener_data, s.wl_clip->dev, o_blur);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_bpend);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen > clear_gen && snap.has_offer);
+    uint64_t blur_gen = snap.gen;
+    g_flushes = 0u;
+    assert(kSbWlClipOfferOps.receive(s.wl_clip, blur_gen, "image/PNG", 2));
+    assert(strcmp(as_fake(o_blur)->ns, "image/PNG") == 0 && as_fake(o_blur)->dest_w == 2 && g_flushes == 1u);
+    ticks_before = g_clip_ticks;
+    sb_sh_wl_clip_on_blur(&s);
+    assert(!as_fake(o_blur)->alive && !as_fake(o_bpend)->alive && g_clip_ticks == ticks_before);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen == 0u && !snap.has_offer &&
+           !snap.overflow && snap.mimes[0] == '\0');
+    assert(!kSbWlClipOfferOps.receive(s.wl_clip, blur_gen, "image/PNG", 2) && g_flushes == 1u);
+
+    // Re-focus selection gets a strictly monotonic gen; hide (destroy_surface_exts) also drops it.
+    struct wl_data_offer *o_hide = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_hide);
+    ol->offer(as_fake(o_hide)->listener_data, o_hide, "text/plain");
+    dl->selection(dev_fp->listener_data, s.wl_clip->dev, o_hide);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen > blur_gen && snap.has_offer);
+    sb_sh_wl_destroy_surface_exts(&s);
+    assert(!as_fake(o_hide)->alive);
+    assert(kSbWlClipOfferOps.snapshot(s.wl_clip, &snap) && snap.gen == 0u && !snap.has_offer);
+
+    // 5. Teardown destroys any remaining pending/selection offer, releases dev (v3), destroys mgr.
+    struct wl_data_offer *o_sel = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    struct wl_data_offer *o_pend = (struct wl_data_offer *)fake_alloc(&wl_data_offer_interface, 3u);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_sel);
+    dl->selection(dev_fp->listener_data, s.wl_clip->dev, o_sel);
+    dl->data_offer(dev_fp->listener_data, s.wl_clip->dev, o_pend);
+    sb_sh_wl_clip_destroy(&s);
+    assert(s.wl_clip == NULL && dev_fp->released);
+    assert(fake_count_alive(&wl_data_offer_interface) == 0u);
+    assert(fake_count_alive(&wl_data_device_interface) == 0u);
+    assert(fake_count_alive(&wl_data_device_manager_interface) == 0u);
+}
+
 int main(void) {
     test_zero_outputs_fallback();
     test_multi_output_create_order_and_shared_buffer();
@@ -615,6 +768,7 @@ int main(void) {
     test_dial_layer(true, false);
     test_dial_layer(false, false);
     test_dial_placement_on_narrow_output();
+    test_wl_data_device_offer_lifecycle();
     printf("wayland_backdrop_linux_test: ok\n");
     return 0;
 }

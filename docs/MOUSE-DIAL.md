@@ -2,7 +2,7 @@
 
 **Hold the left mouse button still for 300 ms** while the resident launcher is hidden. When the wheel opens, release in place to leave it open and click a tool. You can also keep holding, aim, and release on a tool. During the wait Switchblade draws nothing. Once the hold qualifies, the whole ring opens around the pointer. Near an edge the center shifts just enough to fit the outer actions inside the work area.
 
-Change the delay in **Settings → General → Mouse Dial → Left Hold Delay**. Use the minus and plus controls for 25 ms steps from 150 to 1,500 ms. New layouts use **Left Hold**. Saved trigger choices, including **Off**, are preserved.
+Change the delay in **Settings → General → More → Mouse Dial → Left Hold Delay**. Use the minus and plus controls for 25 ms steps from 150 to 1,500 ms. New layouts use **Left Hold**. Saved trigger choices, including **Off**, are preserved.
 
 - Each logical point of pointer travel adds 5 ms during the first 100 ms and 20 ms thereafter. The extra wait is capped at 200 ms. A one-point nudge on each axis at 60 ms makes a 300 ms hold take 310 ms.
 - Moving eight points from the press cancels the candidate until the next press. Travel and displacement both use the sum of absolute horizontal and vertical distances. Quick releases never bring up the launcher.
@@ -10,7 +10,7 @@ Change the delay in **Settings → General → Mouse Dial → Left Hold Delay**.
 
 You can also run **Open Mouse Dial**, assign it a shortcut in **Settings → Hotkeys**, or run `switchblade ctl dial`. These paths work with mouse activation off. Press the same shortcut again to dismiss the wheel.
 
-Use **Settings → General → Mouse Dial → Try Dial** to rehearse selection with your layout and appearance. Practice starts immediately, ignores search input and reports the choice in the editor without executing it. Escape returns to the editor. See the [interaction specification and design references](MOUSE-DIAL-SPEC.md).
+Use **Settings → General → More → Mouse Dial → Try Dial** to rehearse selection with your layout and appearance. Practice starts immediately, ignores search input and reports the choice in the editor without executing it. Escape returns to the editor. See the [interaction specification and design references](MOUSE-DIAL-SPEC.md).
 
 ## Desktop support
 
@@ -35,7 +35,7 @@ Selecting **Middle**, **Back** or **Forward** reserves that button across applic
 
 ### Theme packs
 
-Under **Settings → General → Mouse Dial → Theme Pack**, use the left and right arrows beside the name. You can also Tab to either arrow and press Return. The preview updates immediately. Select **Try Dial** to see the pack at full size and test your layout without running a command.
+Under **Settings → General → More → Mouse Dial → Theme Pack**, use the left and right arrows beside the name. You can also Tab to either arrow and press Return. The preview updates immediately. Select **Try Dial** to see the pack at full size and test your layout without running a command.
 
 | Pack | Appearance |
 | --- | --- |

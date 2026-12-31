@@ -44,6 +44,7 @@ priv fn settings_page_list(page: SettingsPage) -> Option<(ListViewport, f32)> {
         SettingsPage.Applications { items, scroll, .. } => .Some((apps_page_viewport(items.len()), scroll))
         SettingsPage.Currency { query, scroll, extra, .. } => .Some((currency_page_viewport(currency_matches(query, extra).len()), scroll))
         SettingsPage.MouseLauncher { editor } => if editor.picker is .Some(p) { .Some((dial_picker_viewport(p.items.len()), p.scroll)) } else { .None }
+        SettingsPage.Group { group, scroll, platform, .. } => .Some((settings_group_viewport(settings_group_rows(group, platform).len()), scroll))
         SettingsPage.None | SettingsPage.OpenCodeUrl { .. } | SettingsPage.OpenCodePassword { .. } | SettingsPage.Hyperkey { .. } => .None
     }
 }
@@ -80,6 +81,7 @@ priv fn settings_page_scrolled(move page: SettingsPage, y: f32) -> SettingsPage 
             }
             SettingsPage.MouseLauncher { editor: ed }
         }
+        SettingsPage.Group { group, sel, scroll: _, platform } => SettingsPage.Group { group, sel, scroll: y, platform }
         other => other
     }
 }

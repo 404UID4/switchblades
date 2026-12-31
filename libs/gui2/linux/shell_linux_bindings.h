@@ -17,9 +17,10 @@ static void on_portal_dial_edge(void *ctx, uint32_t id, bool pressed) {
 }
 static void on_portal_hotkey_status(void *ctx, uint32_t id, bool bound) {
     LinuxShell *s = (LinuxShell *)ctx;
-    if (!s || (id != 1u && id != SB_HK_DIAL_ID)) return;
+    if (!s || id == 0u || id > (uint32_t)INT32_MAX) return;
     int32_t event = id == SB_HK_DIAL_ID ? SB_LINUX_DIAL_BOUND : SWITCHBLADE_MENU_HOTKEY_STATUS;
-    push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = event, .b = bound, .t_ns = sb_sh_mono_ns() });
+    int32_t status = id == 1u || id == SB_HK_DIAL_ID ? (int32_t)bound : (bound ? (int32_t)id : -(int32_t)id);
+    push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = event, .b = status, .t_ns = sb_sh_mono_ns() });
     sb_sh_wake(s);
 }
 
@@ -155,8 +156,12 @@ uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
     return 1uLL;
 }
 
-uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) {
+uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t *buf, uint64_t cap) {
     BORROW_SHELL(s, host);
-    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk) return 0uLL;
-    return sb_hk_portal_read_summon_trigger(s->hk, buf, cap);
+    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk || id > UINT32_MAX) return 0uLL;
+    return sb_hk_portal_read_trigger(s->hk, (uint32_t)id, buf, cap);
+}
+
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) {
+    return switchblade_mac_read_hotkey_trigger(host, 1u, buf, cap);
 }
