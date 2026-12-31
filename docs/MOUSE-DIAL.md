@@ -10,7 +10,7 @@ Change the delay in **Settings → General → More → Mouse Dial → Left Hold
 
 You can also run **Open Mouse Dial**, assign it a shortcut in **Settings → Hotkeys**, or run `switchblade ctl dial`. These paths work with mouse activation off. Press the same shortcut again to dismiss the wheel.
 
-Use **Settings → General → More → Mouse Dial → Try Dial** to rehearse selection with your layout and appearance. Practice starts immediately, ignores search input and reports the choice in the editor without executing it. Escape returns to the editor. See the [interaction specification and design references](MOUSE-DIAL-SPEC.md).
+Use **Settings → General → More → Mouse Dial → Try Dial** to rehearse selection with your layout and appearance. Practice starts immediately, ignores search input and reports the choice in the editor without executing it. Escape returns to the editor.
 
 ## Desktop support
 
