@@ -37,16 +37,18 @@ Selecting **Middle**, **Back** or **Forward** reserves that button across applic
 
 Under **Settings → General → More → Mouse Dial → Theme Pack**, use the left and right arrows beside the name. You can also Tab to either arrow and press Return. The preview updates immediately. Select **Try Dial** to see the pack at full size and test your layout without running a command.
 
-| Pack | Appearance |
-| --- | --- |
-| **Arc** (default) | Rounded, separated wedges and an open center. The selected wedge expands and shows its name. |
-| **Orbit** | Separate circular buttons. The active button grows and the center names the tool. |
-| **Tiles** | Colored square shortcuts with rounded corners. The selection gets a contrasting rim. |
-| **Disc** | A dark, continuous wheel with upright labels under the icons and a mint selection. |
-| **Frost** | A pale, translucent plate with narrow separators, an inset hub and a blue selection. |
-| **Chrome** | A silver band with an open center, engraved ticks and a pointer mark on the active sector. |
-| **Outline** | Thin monochrome edges, sparse ticks and a shorter opening animation. |
-| **Glow** | An optional, stationary accent that follows the rounded outline of the current selection. |
+Each screenshot shows **Windows → Maximize** with the outer actions open. Disc stays dark, while Frost and Chrome stay light. The other packs follow the system appearance.
+
+| Pack | Light background | Dark background |
+| --- | :---: | :---: |
+| **Arc** (default)<br>Rounded wedges expand to show the selected tool’s name. | ![Arc with a dark Windows wedge on a light background](images/mouse-dial/arc-light.png) | ![Arc with a white Windows wedge on a dark background](images/mouse-dial/arc-dark.png) |
+| **Orbit**<br>Separate circular buttons grow when selected. The center names the tool. | ![Orbit with a purple Windows button among white circles](images/mouse-dial/orbit-light.png) | ![Orbit with a purple Windows button among dark circles](images/mouse-dial/orbit-dark.png) |
+| **Tiles**<br>A contrasting rim marks the selected shortcut among colored tiles. | ![Tiles with a dark rim around the blue Windows tile](images/mouse-dial/tiles-light.png) | ![Tiles with a white rim around the blue Windows tile](images/mouse-dial/tiles-dark.png) |
+| **Disc**<br>Upright labels sit under each icon. Mint highlights the selection. | ![Disc with mint highlights on a light background](images/mouse-dial/disc-light.png) | ![Disc with mint highlights on a dark background](images/mouse-dial/disc-dark.png) |
+| **Frost**<br>A pale, translucent wheel has narrow separators, an inset center and a blue selection. | ![Frost with blue highlights on a light background](images/mouse-dial/frost-light.png) | ![Frost with blue highlights on a dark background](images/mouse-dial/frost-dark.png) |
+| **Chrome**<br>A pointer on the silver ring’s tick marks identifies the active sector. | ![Chrome with a copper pointer on a light background](images/mouse-dial/chrome-light.png) | ![Chrome with a copper pointer on a dark background](images/mouse-dial/chrome-dark.png) |
+| **Outline**<br>Thin monochrome edges, sparse ticks and a shorter opening animation. | ![Outline with dark strokes on a light background](images/mouse-dial/outline-light.png) | ![Outline with light strokes on a dark background](images/mouse-dial/outline-dark.png) |
+| **Glow**<br>A stationary accent traces the rounded edge of the selected action. | ![Glow with a blue rim around Maximize on a light background](images/mouse-dial/glow-light.png) | ![Glow with a blue rim around Maximize on a dark background](images/mouse-dial/glow-dark.png) |
 
 The previous blue and orange lighting has been removed. Earlier settings that stored `glow` open in Arc, including files that saved the old default as a side effect of editing a trigger. Explicitly choosing the new Glow saves `prism`. Existing Outline selections, bindings, hold delays, slot order and action assignments are preserved.
 
@@ -71,7 +73,7 @@ The launcher saves exact catalog identifiers under `mouse-launcher.tsv` in the S
 
 ## Appearance and extension points
 
-All eight packs accept [Switchblade theme colors](THEMES.md). Disc starts dark, Frost and Chrome start light, and the other packs follow the system appearance. Reduced motion snaps the geometry into place. Live use keeps feedback on the wheel. Practice adds instructions inside Settings.
+All eight packs accept [Switchblade theme colors](THEMES.md). Reduced motion snaps the geometry into place. Live use keeps feedback on the wheel. Practice adds instructions inside Settings.
 
 The implementation lives in [src/dial](../src/dial). Keep new skins on the presentation side of these boundaries.
 
@@ -102,3 +104,5 @@ Use the normal build command for the host, then run the following from the check
 ```
 
 Other fixtures include `dial`, `dial-tool`, `dial-timer` and `dial-practice`. Append the lowercase pack name and optionally `-dark` to any fixture, as in `dial-actions-frost` or `dial-tool-orbit-dark`. The fixtures use synthetic data on an opaque proof background. Live panels use the desktop host's transparent surface.
+
+To refresh the [theme gallery](#theme-packs), render `--light --headless-card dial-actions-<pack>` and `--dark --headless-card dial-actions-<pack>-dark`. From each 1500 × 920 frame, capture the 720 × 680 region starting at (440, 92). Save the pair in [images/mouse-dial](images/mouse-dial/) as `<pack>-light.png` and `<pack>-dark.png`.
