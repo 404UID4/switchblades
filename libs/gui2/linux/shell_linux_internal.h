@@ -284,6 +284,7 @@ void sb_sh_kde_dial_bound(LinuxShell *s, bool bound);
 int sb_sh_kde_dial_fd(const LinuxShell *s);
 void sb_sh_kde_dial_poll(LinuxShell *s);
 void sb_sh_kde_dial_cancel(LinuxShell *s);
+void sb_sh_kde_dial_shown(LinuxShell *s);
 void sb_sh_kde_dial_panel_closed(LinuxShell *s);
 bool sb_sh_kde_dial_deadline(const LinuxShell *s);
 uint64_t sb_sh_kde_dial_window_metrics(const LinuxShell *s, uint8_t *buf, uint64_t cap);

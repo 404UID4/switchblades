@@ -1,5 +1,5 @@
 Name:           switchblade-kwin-left-hold
-Version:        1.0
+Version:        1.1
 Release:        1%{?dist}
 Summary:        Primary button hold support for Switchblade on Plasma Wayland
 License:        MIT
@@ -25,8 +25,9 @@ BuildRequires:  vulkan-loader-devel
 BuildRequires:  vulkan-headers
 
 %description
-An on-demand KWin effect for Switchblade Mouse Dial. KWin keeps normal
-pointer delivery and reports primary button transitions to Switchblade.
+An on-demand KWin effect for Switchblade Mouse Dial. It observes primary
+button transitions and supports opt-in click cancellation for native
+Wayland clients after the wheel opens.
 Rebuild against the installed KWin after a change to its effect API.
 
 %prep
@@ -34,11 +35,14 @@ Rebuild against the installed KWin after a change to its effect API.
 
 %build
 kwin_version=$(rpm -q --queryformat '%%{VERSION}' kwin-devel)
-%cmake -DKDE_INSTALL_PLUGINDIR=%{_qt6_plugindir} -DSWITCHBLADE_KWIN_VERSION="$kwin_version"
+%cmake -DBUILD_TESTING=ON -DKDE_INSTALL_PLUGINDIR=%{_qt6_plugindir} -DSWITCHBLADE_KWIN_VERSION="$kwin_version"
 %cmake_build
 
 %install
 %cmake_install
+
+%check
+%ctest
 
 %files
 %license LICENSE

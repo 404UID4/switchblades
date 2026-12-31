@@ -224,6 +224,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     if (want && !s->visible) {
         if (!sb_sh_display_show(s)) return 0;
         s->visible = true;
+        if (s->dial.panel) sb_sh_kde_dial_shown(s);
         s->shown_at_ns = sb_sh_mono_ns();
         // app_present encoded frame 0 while s->visible was still false (before host_set_visible), so no
         // buffer was presented onto the new surface yet. Push an immediate redraw + wake so Wayland maps

@@ -1,4 +1,4 @@
-// A passive KWin effect reports primary-button edges. Dedicated buttons use Plasma
+// A KWin effect reports primary-button edges. Dedicated buttons use Plasma
 // ButtonRebinds and the shortcut portal. A temporary QML script supplies position for both.
 #define _GNU_SOURCE
 #include "shell_linux_internal.h"
@@ -44,6 +44,7 @@ typedef struct SbDialKde {
     bool shortcut_bound;
     bool mapped;
     bool watching_left;
+    bool handoff_enabled;
     bool loaded_effect;
     bool calibrated;
     bool pressed;
@@ -65,6 +66,7 @@ typedef struct SbDialKde {
     SbDialBounds window;
     SbDialBounds work;
     int frame_ack;
+    char handoff_id[21]; // Opaque decimal press id from the effect.
     char temp[PATH_MAX];
     char plugin[80];
     char owner[64];
@@ -204,13 +206,31 @@ static bool bool_reply(SbDialKde *k, SbDBusMsg *reply) {
     return value != 0;
 }
 
+// Limit the subscription to an explicit list of desktop IDs. Keep malformed
+// environment strings out of libdbus, which expects UTF-8.
+static bool valid_handoff_apps(const char *apps) {
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.,";
+    size_t len = strnlen(apps, 1025u);
+    return len && len <= 1024u && apps[0] != ',' && apps[len - 1] != ',' &&
+           !strstr(apps, ",,") && strspn(apps, allowed) == len;
+}
+
 // Only load the installed, version-matched effect. Left Hold never writes KConfig.
 static bool watch_left(SbDialKde *k) {
     if (!bool_reply(k, call(k, k->owner, "/Effects", "org.kde.kwin.Effects", "isEffectLoaded", DIAL_LEFT_EFFECT, NULL))) {
         k->loaded_effect = bool_reply(k, call(k, k->owner, "/Effects", "org.kde.kwin.Effects", "loadEffect", DIAL_LEFT_EFFECT, NULL));
         if (!k->loaded_effect) return false;
     }
-    k->watching_left = bool_reply(k, call(k, k->owner, DIAL_LEFT_PATH, DIAL_LEFT_IFACE, "Watch", NULL, NULL));
+    const char *apps = getenv("SWITCHBLADE_KDE_CANCEL_CLICK_APPS");
+    if (apps && *apps) {
+        k->handoff_enabled = valid_handoff_apps(apps) && bool_reply(k, call(k, k->owner,
+            DIAL_LEFT_PATH, DIAL_LEFT_IFACE, "WatchWithHandoff", apps, NULL));
+        if (!k->handoff_enabled) {
+            fprintf(stderr, "switchblade: KDE Dial: click cancellation unavailable, trying passive Left Hold\n");
+        }
+    }
+    k->watching_left = k->handoff_enabled ||
+        bool_reply(k, call(k, k->owner, DIAL_LEFT_PATH, DIAL_LEFT_IFACE, "Watch", NULL, NULL));
     return k->watching_left;
 }
 
@@ -389,10 +409,32 @@ void sb_sh_kde_dial_cancel(LinuxShell *s) {
     if (k->presented_press && k->calibrated) {
         sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_CANCEL, (SbDialPoint){0}, sb_sh_mono_ns());
     }
+    k->handoff_id[0] = '\0';
     k->pressed = k->finishing = k->presented_press = false;
     if (k->window_deadline <= sb_sh_mono_ns()) k->window_token = 0;
     if (k->mapped || k->watching_left) k->deadline = 0;
     if (k->loaded) (void)signal_helper(k, "Cancel", NULL);
+}
+
+// Blood has recognized the hold and the Wayland panel has a usable GPU surface.
+// Never wait for a reply. A release racing this request wins at the compositor.
+void sb_sh_kde_dial_shown(LinuxShell *s) {
+    SbDialKde *k = s->dial.kde;
+    if (!k || !k->handoff_id[0] || !k->pressed || !k->presented_press ||
+        !s->dial.anchored || !s->dial.panel || !s->visible) return;
+
+    const char *id = k->handoff_id;
+    SbDBusMsg *msg = k->bus.msg_new_method_call(k->owner, DIAL_LEFT_PATH, DIAL_LEFT_IFACE, "Handoff");
+    if (msg) {
+        SbDBusMessageIter iter;
+        k->bus.msg_set_no_reply(msg, 1u);
+        k->bus.iter_init_append(msg, &iter);
+        if (k->bus.iter_append_basic(&iter, SB_DBUS_TYPE_STRING, &id)) {
+            (void)k->bus.conn_send(k->conn, msg, NULL);
+        }
+        k->bus.msg_unref(msg);
+    }
+    k->handoff_id[0] = '\0';
 }
 
 void sb_sh_kde_dial_panel_closed(LinuxShell *s) {
@@ -515,11 +557,20 @@ static void report_sample(LinuxShell *s, const char *payload) {
         return;
     }
     if (k->watching_left && k->helper_ready) {
-        if (strcmp(payload, "left-down") == 0) {
-            if (!s->visible && !s->dial.panel) button_edge(s, true, sb_sh_mono_ns());
+        static const char prefix[] = "left-down\t";
+        bool tagged = k->handoff_enabled && strncmp(payload, prefix, sizeof(prefix) - 1) == 0;
+        if (tagged || strcmp(payload, "left-down") == 0) {
+            if (s->visible || s->dial.panel || k->pressed || k->finishing) return;
+            button_edge(s, true, sb_sh_mono_ns());
+            if (tagged && k->pressed) {
+                const char *id = payload + sizeof(prefix) - 1;
+                size_t n = strspn(id, "0123456789");
+                if (n && !id[n] && n < sizeof(k->handoff_id)) memcpy(k->handoff_id, id, n + 1);
+            }
             return;
         }
         if (strcmp(payload, "left-up") == 0) {
+            k->handoff_id[0] = '\0';
             // Don't let a slow final cursor sample turn an ordinary click into a hold.
             if (!s->dial.panel) sb_sh_kde_dial_cancel(s);
             else button_edge(s, false, sb_sh_mono_ns());

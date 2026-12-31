@@ -2,7 +2,7 @@
 
 ## Left Hold on Fedora KDE Wayland
 
-With Switchblade running in the background, hold the primary button still for 300 ms. Release in place to keep the wheel open, or aim at a tool after it appears and release to choose it. An ordinary click or a drag begun before activation leaves the launcher hidden. The original application still receives pointer events, including on a recognized hold. Avoid holding over an item whose own click or drag would cause an unwanted action.
+With Switchblade running in the background, hold the primary button still for 300 ms. Release in place to keep the wheel open, or aim at a tool after it appears and release to choose it. An ordinary click or a drag begun before activation leaves the launcher hidden. By default the foreground app receives the press and release. You can [opt in to click cancellation](#cancel-a-click-in-selected-apps) for specific native Wayland apps.
 
 **Left Hold** is the default for new layouts. Set the delay under **Settings → General → Mouse Dial → Left Hold Delay**. Saved button selections, including **Off**, stay in effect until you change them.
 
@@ -14,12 +14,34 @@ Run these commands in the directory containing both packages. The [builddep comm
 
 ```sh
 sudo dnf install rpm-build dnf5-plugins
-sudo dnf builddep ./switchblade-kwin-left-hold-1.0-1.src.rpm
-rpmbuild --rebuild --define "_rpmdir $PWD/rpms" ./switchblade-kwin-left-hold-1.0-1.src.rpm
-sudo dnf install ./switchblade-0.1.0-linux-x64.rpm ./rpms/x86_64/switchblade-kwin-left-hold-1.0-1*.x86_64.rpm
+sudo dnf builddep ./switchblade-kwin-left-hold-1.1-1.src.rpm
+rpmbuild --rebuild --define "_rpmdir $PWD/rpms" ./switchblade-kwin-left-hold-1.1-1.src.rpm
+sudo dnf install ./switchblade-0.1.0-linux-x64.rpm ./rpms/x86_64/switchblade-kwin-left-hold-1.1-1*.x86_64.rpm
 ```
 
 If an earlier local build already has the same version and release, use `sudo dnf reinstall ./switchblade-0.1.0-linux-x64.rpm` to replace it. Start a fresh Plasma session and run `switchblade --background`. Select **Left Hold** if your previous configuration used another trigger. If KWin cannot load the effect, use **Open Mouse Dial**, your configured shortcut or `switchblade ctl dial`. After an incompatible KWin upgrade, rebuild the companion with updated headers and reinstall it.
+
+### Cancel a click in selected apps
+
+**Experimental, off by default.** KWin delivers the press immediately. Once Switchblade recognizes the hold and creates the wheel surface, it asks KWin to end pointer focus for that press. A cooperating app cancels its click. KWin processes the real release and restores pointer focus. Ordinary clicks and drags never wait for a decision, and Switchblade never replays a click.
+
+1. Use the 1.1 effect and the matching launcher. With the target app open, run the following command, click its window and find `resourceClass` in [KWin's response](https://github.com/KDE/kwin/blob/v6.8.4/src/dbusinterface.cpp).
+
+   ```sh
+   busctl --user call org.kde.KWin /KWin org.kde.KWin queryWindowInfo
+   ```
+
+2. Quit the running Switchblade instance. Replace the example below with the exact, case-sensitive value and start a fresh instance. For several apps, separate IDs with commas and no spaces. IDs can contain ASCII letters, digits, dots, underscores and hyphens. There is no wildcard.
+
+   ```sh
+   SWITCHBLADE_KDE_CANCEL_CLICK_APPS=org.example.TestApp switchblade --background
+   ```
+
+3. Test on a harmless button that takes effect on release. Click it once, drag away, then hold still until the wheel appears. Release in the center and press Escape. The button should stay unpressed, and the next click should work once. Remove the app from the list if it activates or stays pressed. To turn off cancellation, quit Switchblade and restart it with `env -u SWITCHBLADE_KDE_CANCEL_CLICK_APPS switchblade --background`.
+
+The [Wayland pointer protocol](https://github.com/wayland-mirror/wayland/blob/main/protocol/wayland.xml#L2212-L2224) describes clearing button state without activation on a standalone leave. Clients vary. Some [generate their own release](https://github.com/libsdl-org/SDL/blob/main/src/video/wayland/SDL_waylandevents.c#L890-L907). Actions already taken on press or during a long press cannot be undone. A release that reaches KWin before the request still goes through. While focus is clear, the original app also stops receiving motion, scrolling and additional button events.
+
+Only the original top-level surface of a listed native Wayland app is eligible. XWayland windows, subsurfaces, popups, decorations, pointer constraints and active drag-and-drop operations keep normal delivery. An older effect falls back to passive Left Hold. Use a dedicated button or a shortcut where accidental activation could matter.
 
 ### Check the gesture
 

@@ -25,6 +25,21 @@ static const char press_sample[] =
 
 // Exercise KWin's directed button edges with a synthetic cursor helper, without a bus or grab.
 static const char *last_signal;
+static int handoffs;
+static bool no_reply;
+
+static SbDBusMsg *mock_handoff(const char *peer, const char *path, const char *iface, const char *method) {
+    assert(strcmp(peer, ":1.99") == 0 && strcmp(path, DIAL_LEFT_PATH) == 0);
+    assert(strcmp(iface, DIAL_LEFT_IFACE) == 0 && strcmp(method, "Handoff") == 0);
+    last_signal = method;
+    no_reply = false;
+    return (SbDBusMsg *)&last_signal;
+}
+
+static void mock_no_reply(SbDBusMsg *msg, SbDBusBool value) {
+    assert(msg && value == 1u);
+    no_reply = true;
+}
 
 static SbDBusMsg *mock_signal(const char *path, const char *iface, const char *name) {
     assert(strcmp(path, DIAL_PATH) == 0 && strcmp(iface, DIAL_IFACE) == 0);
@@ -40,20 +55,31 @@ static SbDBusBool mock_peer(SbDBusMsg *msg, const char *peer) {
 static void mock_begin(SbDBusMsg *msg, SbDBusMessageIter *iter) { (void)msg; (void)iter; }
 static SbDBusBool mock_append(SbDBusMessageIter *iter, int type, const void *value) {
     (void)iter;
+    if (strcmp(last_signal, "Handoff") == 0) {
+        assert(strcmp(*(const char *const *)value, "123") == 0);
+    }
     return value && type == SB_DBUS_TYPE_STRING;
 }
 static SbDBusBool mock_send(SbDBusConn *conn, SbDBusMsg *msg, uint32_t *serial) {
     (void)conn; (void)serial;
+    if (strcmp(last_signal, "Handoff") == 0) {
+        assert(no_reply);
+        ++handoffs;
+    }
     return msg != NULL;
 }
 static void mock_flush(SbDBusConn *conn) { (void)conn; }
 static void mock_unref(SbDBusMsg *msg) { (void)msg; }
 
 static void test_left_hold(void) {
+    assert(valid_handoff_apps("org.example.A,com.example.app-2"));
+    assert(!valid_handoff_apps("") && !valid_handoff_apps("*") && !valid_handoff_apps("foo,,bar"));
+    assert(!valid_handoff_apps("org.example.App,") && !valid_handoff_apps("bad\xff"));
     SbDialKde k = {
         .owner = ":1.99", .button = SWITCHBLADE_DIAL_BUTTON_LEFT_HOLD, .request = 6,
         .loaded = true, .watching_left = true, .new_signal = mock_signal, .set_destination = mock_peer,
-        .bus = { .iter_init_append = mock_begin, .iter_append_basic = mock_append, .conn_send = mock_send,
+        .bus = { .msg_new_method_call = mock_handoff, .msg_set_no_reply = mock_no_reply,
+                 .iter_init_append = mock_begin, .iter_append_basic = mock_append, .conn_send = mock_send,
                  .conn_flush = mock_flush, .msg_unref = mock_unref },
     };
     LinuxShell s = { .ui_scale = 1.0, .dial.kde = &k };
@@ -84,6 +110,8 @@ static void test_left_hold(void) {
     report_sample(&s, press_sample);
     s.dial.panel = true;
     s.visible = true;
+    sb_sh_kde_dial_shown(&s);
+    assert(!handoffs); // Legacy passive subscription.
     report_sample(&s, "left-up");
     assert(k.finishing && strcmp(last_signal, "Finish") == 0);
     report_sample(&s, "release\t7\t-1910\t50");
@@ -94,6 +122,29 @@ static void test_left_hold(void) {
     report_sample(&s, "left-down");
     report_sample(&s, "left-cancel");
     assert(!k.pressed && !k.finishing && s.tail == 5);
+
+    k.handoff_enabled = true;
+    report_sample(&s, "left-down\t121");
+    report_sample(&s, "left-up");
+    assert(!k.handoff_id[0] && !k.pressed && !handoffs);
+    report_sample(&s, "left-down\t122");
+    report_sample(&s, "left-cancel");
+    assert(!k.handoff_id[0] && !k.pressed && !handoffs);
+
+    k.request = 6;
+    report_sample(&s, "left-down\t123");
+    report_sample(&s, "left-down\t124"); // Duplicate edge cannot replace a pending press.
+    report_sample(&s, press_sample);
+    sb_sh_kde_dial_shown(&s);
+    assert(!handoffs);
+    s.visible = s.dial.panel = true;
+    sb_sh_kde_dial_shown(&s);
+    sb_sh_kde_dial_shown(&s);
+    assert(handoffs == 1 && !k.handoff_id[0]);
+    report_sample(&s, "left-up");
+    assert(k.finishing && strcmp(last_signal, "Finish") == 0);
+    report_sample(&s, "release\t7\t-1910\t50");
+    assert(!k.finishing && s.inbox[s.tail - 1].a == SWITCHBLADE_MENU_DIAL_RELEASE);
 }
 
 static void test_samples(void) {

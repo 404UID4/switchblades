@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile and run standalone headless C11 unit tests for libs/gui2/linux/ and bookmarks_sqlite.
+# Compile and run standalone headless native unit tests for libs/gui2/linux/ and bookmarks_sqlite.
 # Zero visible windows, zero real clipboard/display, zero external network.
 #
 # Live-display modes are intentionally excluded from headless runs (they require a fresh Xvfb):
@@ -152,6 +152,16 @@ run_suite dict_linux_test \
 printf 'static const char sb_dial_kwin_qml[] = "";\n' > "$WORK/dial_kwin_qml.h"
 run_suite dial_linux_test -I"$WORK" tests/dial_linux_test.c \
   "${XKB_WL_XCB_FLAGS[@]}" -lpthread -ldl -lm
+
+# The KWin effect's press matching can be tested without a compositor or Qt SDK.
+if command -v "${CXX:-c++}" >/dev/null 2>&1; then
+  echo "=== dial_handoff_test ==="
+  "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror tests/dial_handoff_test.cpp -o "$WORK/dial_handoff_test"
+  "$WORK/dial_handoff_test"
+  passed=$((passed + 1))
+else
+  skip_suite dial_handoff_test "requires a C++17 compiler"
+fi
 
 if [ "$HAS_WGPU" = "1" ]; then
   run_suite frost_linux_test \

@@ -3,7 +3,16 @@
 #include <core/session.h>
 #include <effect/effect.h>
 #include <effect/effecthandler.h>
+#include <effect/effectwindow.h>
+#include <input.h>
 #include <main.h>
+#include <pointer_input.h>
+#include <wayland/pointer.h>
+#include <wayland/seat.h>
+#include <wayland_server.h>
+#include <window.h>
+
+#include "hold_handoff.h"
 
 #include <QDBusConnection>
 #include <QDBusContext>
@@ -95,6 +104,46 @@ public:
 public Q_SLOTS:
     Q_SCRIPTABLE bool Watch()
     {
+        return watch({});
+    }
+
+    Q_SCRIPTABLE bool WatchWithHandoff(const QString &appIds)
+    {
+        if (appIds.isEmpty() || appIds.size() > 1024) {
+            return false;
+        }
+        return watch(appIds.split(QLatin1Char(','), Qt::SkipEmptyParts));
+    }
+
+    Q_SCRIPTABLE void Handoff(const QString &press)
+    {
+        if (!calledFromDBus() || message().service() != m_peer || !m_leftDown || !canObserve()) {
+            return;
+        }
+        auto *seat = eligibleSeat();
+        if (!seat) {
+            return;
+        }
+        const auto serial = seat->pointerButtonSerial(Qt::LeftButton);
+        if (m_handoff.take(press.toULongLong(), seat->pointer()->focusedSerial(), serial)
+            && seat->isPointerButtonPressed(Qt::LeftButton) && seat->hasImplicitPointerGrab(serial)) {
+            // A standalone wl_pointer.leave lets cooperating clients cancel.
+            // KWin still processes the real release and restores focus afterwards.
+            KWin::input()->pointer()->setFocus(nullptr);
+        }
+    }
+
+    Q_SCRIPTABLE void Unwatch()
+    {
+        if (calledFromDBus() && message().service() == m_peer) {
+            cancelHold();
+            detach();
+        }
+    }
+
+private:
+    bool watch(const QStringList &appIds)
+    {
         if (!calledFromDBus()) {
             return false;
         }
@@ -104,10 +153,11 @@ public Q_SLOTS:
             return false;
         }
         if (!m_peer.isEmpty()) {
-            return peer == m_peer && !m_pending;
+            return peer == m_peer && !m_pending && appIds == m_appIds;
         }
 
         m_peer = peer;
+        m_appIds = appIds;
         m_peerWatcher.setWatchedServices({peer});
         QDBusMessage credentials = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
@@ -134,15 +184,6 @@ public Q_SLOTS:
         return false; // The credentials callback replies to the caller.
     }
 
-    Q_SCRIPTABLE void Unwatch()
-    {
-        if (calledFromDBus() && message().service() == m_peer) {
-            cancelHold();
-            detach();
-        }
-    }
-
-private:
     bool canObserve() const
     {
         return m_session && m_session->isActive() && !m_screenLocking && !KWin::effects->isScreenLocked()
@@ -156,18 +197,64 @@ private:
         }
     }
 
-    void mouseChanged(const QPointF &, const QPointF &, Qt::MouseButtons buttons, Qt::MouseButtons oldButtons,
+    KWin::SeatInterface *eligibleSeat() const
+    {
+        if (m_appIds.isEmpty() || !KWin::waylandServer() || !KWin::input()) {
+            return nullptr;
+        }
+        auto *pointer = KWin::input()->pointer();
+        auto *seat = KWin::waylandServer()->seat();
+        auto *window = pointer ? pointer->focus() : nullptr;
+        if (!window || !seat || !seat->pointer() || !window->isNormalWindow() || window->isDeleted()
+            || window->isPopupWindow() || window->isLockScreen() || window->isInternal()
+            || !window->effectWindow() || !window->effectWindow()->isWaylandClient()
+            || !window->surface() || window->surface() != seat->focusedPointerSurface()
+            || window->surface() != seat->pointer()->focusedSurface() || !m_appIds.contains(window->resourceClass())) {
+            return nullptr;
+        }
+        if (pointer->buttons() != Qt::LeftButton || KWin::input()->keyboardModifiers() != Qt::NoModifier
+            || pointer->isConstrained() || pointer->isAutoScroll() || pointer->decoration()
+            || seat->isDrag() || seat->isTouchSequence() || window->isInteractiveMove() || window->isInteractiveResize()
+            || KWin::input()->isSelectingWindow() || KWin::effects->isMouseInterception()
+            || KWin::effects->hasActiveFullScreenEffect()) {
+            return nullptr;
+        }
+        return seat;
+    }
+
+    void beginHold(const QPointF &pos)
+    {
+        m_leftDown = true;
+        auto *seat = eligibleSeat();
+        if (!seat || seat->isPointerButtonPressed(Qt::LeftButton)) {
+            report(QStringLiteral("left-down"));
+            return;
+        }
+        const auto id = m_handoff.begin(seat->pointer()->focusedSerial(), pos.x(), pos.y());
+        // mouseChanged runs before KWin's filters forward the press. Observe
+        // the resulting seat serial on the next turn, without pausing input.
+        QMetaObject::invokeMethod(this, [this, id] {
+            auto *seat = eligibleSeat();
+            if (seat && seat->isPointerButtonPressed(Qt::LeftButton)) {
+                m_handoff.forwarded(id, seat->pointer()->focusedSerial(), seat->pointerButtonSerial(Qt::LeftButton));
+            }
+        }, Qt::QueuedConnection);
+        report(QStringLiteral("left-down\t%1").arg(id));
+    }
+
+    void mouseChanged(const QPointF &pos, const QPointF &, Qt::MouseButtons buttons, Qt::MouseButtons oldButtons,
                       Qt::KeyboardModifiers modifiers, Qt::KeyboardModifiers oldModifiers)
     {
         if (buttons == oldButtons && modifiers == oldModifiers) {
+            m_handoff.motion(pos.x(), pos.y());
             return;
         }
         if (!canObserve() || modifiers != Qt::NoModifier || (buttons != Qt::NoButton && buttons != Qt::LeftButton)) {
             cancelHold();
         } else if (buttons == Qt::LeftButton && oldButtons == Qt::NoButton) {
-            m_leftDown = true;
-            report(QStringLiteral("left-down"));
+            beginHold(pos);
         } else if (m_leftDown && buttons == Qt::NoButton && oldButtons == Qt::LeftButton) {
+            m_handoff.cancel();
             m_leftDown = false;
             report(QStringLiteral("left-up"));
         }
@@ -184,6 +271,7 @@ private:
     void cancelHold()
     {
         if (m_leftDown) {
+            m_handoff.cancel();
             m_leftDown = false;
             report(QStringLiteral("left-cancel"));
         }
@@ -196,6 +284,8 @@ private:
         m_pending = nullptr;
         m_peerWatcher.setWatchedServices({});
         m_peer.clear();
+        m_appIds.clear();
+        m_handoff.cancel();
         m_leftDown = false;
     }
 
@@ -203,6 +293,8 @@ private:
     QDBusServiceWatcher m_peerWatcher;
     QPointer<KWin::Session> m_session;
     QString m_peer;
+    QStringList m_appIds;
+    HoldHandoff m_handoff;
     QDBusPendingCallWatcher *m_pending = nullptr;
     QMetaObject::Connection m_mouseConnection;
     bool m_registered = false;

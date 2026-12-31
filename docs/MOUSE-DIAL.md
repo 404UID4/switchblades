@@ -6,7 +6,7 @@ Change the delay in **Settings → General → Mouse Dial → Left Hold Delay**.
 
 - Each logical point of pointer travel adds 5 ms during the first 100 ms and 20 ms thereafter. The extra wait is capped at 200 ms. A one-point nudge on each axis at 60 ms makes a 300 ms hold take 310 ms.
 - Moving eight points from the press cancels the candidate until the next press. Travel and displacement both use the sum of absolute horizontal and vertical distances. Quick releases never bring up the launcher.
-- The primary button remains with the application underneath. Its own long-press or drag behavior can still occur. Choose a dedicated button if this conflicts with the apps you use.
+- The app underneath receives the primary press immediately. On KDE Wayland you can [request click cancellation in selected apps](DIAL-KDE.md#cancel-a-click-in-selected-apps) once the wheel opens. A dedicated button avoids conflicts with apps that act on press or long press.
 
 You can also run **Open Mouse Dial**, assign it a shortcut in **Settings → Hotkeys**, or run `switchblade ctl dial`. These paths work with mouse activation off. Press the same shortcut again to dismiss the wheel.
 
