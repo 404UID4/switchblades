@@ -351,7 +351,7 @@ priv fn gif_restore_item_selection(g: GifState, prev_sel: u64, prev_item: Option
 priv fn app_gif_finish_online_action(mut st: LauncherState, host: HostHandle, kind: GifPendingActionKind, it: GifItem, query: str, cached_path: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     match kind {
         GifPendingActionKind.Paste => {
-            if !app_paste_back_file(mut st, host, cached_path, it.name, now_ns) {
+            if !app_paste_back_file(mut st, host, cached_path, it.name, true, now_ns) {
                 app_set_toast(mut st, "Couldn’t paste ${it.name}", now_ns)
             }
         }
