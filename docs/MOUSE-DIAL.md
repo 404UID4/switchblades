@@ -1,6 +1,8 @@
 # Mouse Dial
 
-Mouse Dial puts eight shortcuts in Switchblade’s usual panel. Open **Mouse Dial** from search or run `switchblade ctl dial`. Press **F1** to practice without running an action.
+Run **Open Mouse Dial** or `switchblade ctl dial` to see eight shortcuts in the launcher. Press **F1** to practice a selection without running it.
+
+[Watch the keyboard and pointer demo](images/mouse-dial/mouse-dial.mp4?raw=true) · [Browse the eight themes](#theme-packs)
 
 ## Hold a shortcut
 
@@ -14,9 +16,9 @@ Switchblade uses its regular global shortcut registration and panel placement. O
 
 ## Search and customize
 
-Type to see up to eight Root results. Use **Tab**, **Shift+Tab** or **←/→** to cycle through available items, **↓** to enter related actions, **↑** to go back and **Return** to choose. Clear the query to return to your layout.
+Type to see up to eight launcher results. Press **Space** before typing to search files even when they’re excluded from general search. Use **Tab**, **Shift+Tab** or **←/→** to cycle through available items, **↓** to enter related actions, **↑** to go back and **Return** to choose. Clear the query to return to your layout.
 
-Use **Cmd** in place of **Ctrl** on macOS.
+Use **Shift+arrow** to reach empty or unavailable slots. On macOS, substitute **Cmd** for **Ctrl** below.
 
 | Action | Shortcut |
 | --- | --- |
@@ -25,7 +27,7 @@ Use **Cmd** in place of **Ctrl** on macOS.
 | Move a whole group | Highlight a tool and press **Ctrl+←/→**. |
 | Change theme | Press **Page Up** or **Page Down**. |
 
-[`mouse-launcher.tsv`](SYNC.md) retains the theme, order and targets. Unavailable targets keep their places. Existing layouts load without their old mouse triggers. The launcher checks for external edits before saving. Close and reopen the dial to reload the file.
+Your theme and shortcuts live in [`mouse-launcher.tsv`](SYNC.md). Copy that file to another Switchblade config directory to transfer the layout. Unavailable targets keep their places. Older layouts load without the old mouse bindings. If another program edits the file, reopen the dial before saving.
 
 ## Theme packs
 
@@ -33,14 +35,14 @@ Arc is the default. Disc stays dark, Frost and Chrome stay light, and the other 
 
 | Pack | Light background | Dark background |
 | --- | :---: | :---: |
-| **Arc**<br>Rounded wedges (default) | ![Arc, dark Windows wedge on light](images/mouse-dial/arc-light.png) | ![Arc, light Windows wedge on dark](images/mouse-dial/arc-dark.png) |
-| **Orbit**<br>Circular buttons | ![Orbit, violet Windows button on light](images/mouse-dial/orbit-light.png) | ![Orbit, violet Windows button on dark](images/mouse-dial/orbit-dark.png) |
-| **Tiles**<br>Color-coded shortcuts | ![Tiles, dark selection ring on light](images/mouse-dial/tiles-light.png) | ![Tiles, light selection ring on dark](images/mouse-dial/tiles-dark.png) |
-| **Disc**<br>Labeled sectors | ![Disc, mint selection on light](images/mouse-dial/disc-light.png) | ![Disc, mint selection on dark](images/mouse-dial/disc-dark.png) |
-| **Frost**<br>Translucent ring | ![Frost, blue selection on light](images/mouse-dial/frost-light.png) | ![Frost, blue selection on dark](images/mouse-dial/frost-dark.png) |
-| **Chrome**<br>Graduated bezel | ![Chrome, copper pointer on light](images/mouse-dial/chrome-light.png) | ![Chrome, copper pointer on dark](images/mouse-dial/chrome-dark.png) |
-| **Outline**<br>Thin borders | ![Outline, dark strokes on light](images/mouse-dial/outline-light.png) | ![Outline, light strokes on dark](images/mouse-dial/outline-dark.png) |
-| **Glow**<br>Illuminated selection | ![Glow, blue rim on light](images/mouse-dial/glow-light.png) | ![Glow, blue rim on dark](images/mouse-dial/glow-dark.png) |
+| **Arc**<br>Rounded wedges (default) | ![Arc, dark Windows wedge on light](images/mouse-dial/arc-light.webp) | ![Arc, light Windows wedge on dark](images/mouse-dial/arc-dark.webp) |
+| **Orbit**<br>Circular buttons | ![Orbit, violet Windows button on light](images/mouse-dial/orbit-light.webp) | ![Orbit, violet Windows button on dark](images/mouse-dial/orbit-dark.webp) |
+| **Tiles**<br>Color-coded shortcuts | ![Tiles, dark selection ring on light](images/mouse-dial/tiles-light.webp) | ![Tiles, light selection ring on dark](images/mouse-dial/tiles-dark.webp) |
+| **Disc**<br>Labeled sectors | ![Disc, mint selection on light](images/mouse-dial/disc-light.webp) | ![Disc, mint selection on dark](images/mouse-dial/disc-dark.webp) |
+| **Frost**<br>Translucent ring | ![Frost, blue selection on light](images/mouse-dial/frost-light.webp) | ![Frost, blue selection on dark](images/mouse-dial/frost-dark.webp) |
+| **Chrome**<br>Graduated bezel | ![Chrome, copper pointer on light](images/mouse-dial/chrome-light.webp) | ![Chrome, copper pointer on dark](images/mouse-dial/chrome-dark.webp) |
+| **Outline**<br>Thin borders | ![Outline, dark strokes on light](images/mouse-dial/outline-light.webp) | ![Outline, light strokes on dark](images/mouse-dial/outline-dark.webp) |
+| **Glow**<br>Illuminated selection | ![Glow, blue rim on light](images/mouse-dial/glow-light.webp) | ![Glow, blue rim on dark](images/mouse-dial/glow-dark.webp) |
 
 ## Appearance and extension points
 
@@ -57,4 +59,4 @@ After a Linux build, run these checks from the checkout.
 ./.build/switchblade --demo --light --headless-card dial-actions-arc --headless-render .build/arc-light.png
 ```
 
-For the [gallery](#theme-packs), substitute the lowercase pack name. Use `--dark --headless-card dial-actions-arc-dark` for the dark variant.
+For the [gallery](#theme-packs), substitute the lowercase pack name. Use `--dark --headless-card dial-actions-arc-dark` for the dark variant. Save each capture as lossless WebP.
