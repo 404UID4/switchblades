@@ -1,5 +1,5 @@
 /// Regression tests for the nested 7-tab Settings layout: platform tab/row counts, 9-row fold cap,
-/// reachability of all settings rows, drill-in/Escape selection restoration (including two-level
+/// reachability of all 55 macOS leaf rows, drill-in/Escape selection restoration (including two-level
 /// leaf editors), paging keys, Server URL's CLI row, legacy deep links, IME caret, and deferred
 /// clipboard-limit pruning inside `Limits & Ignore Rules`.
 namespace switchblade
@@ -11,9 +11,9 @@ priv fn sn_has(rows: Vec<SettingRow>, want: SettingRow) -> bool {
 
 test "nested Settings keeps 7 tabs, every tab at or below the 9-row fold, and every leaf row reachable" {
     let cases: Vec<(Platform, Vec<u64>, u64, u64, u64, u64)> = [
-        (Platform.MacOS, [9, 7, 8, 5, 7, 1, 4], 41, 34, 67, 75),
-        (Platform.Windows, [9, 7, 8, 3, 7, 1, 4], 39, 23, 55, 62),
-        (Platform.Linux, [3, 7, 6, 1, 7, 1, 4], 29, 21, 44, 50),
+        (Platform.MacOS, [9, 7, 8, 5, 7, 1, 4], 41, 33, 66, 74),
+        (Platform.Windows, [9, 7, 8, 3, 7, 1, 4], 39, 22, 54, 61),
+        (Platform.Linux, [3, 7, 6, 1, 7, 1, 4], 29, 20, 43, 49),
     ]
     for (p, want_counts, want_top, want_nested, want_leaf, want_total) in cases {
         let tabs = settings_sections_for(p)
@@ -59,9 +59,9 @@ test "nested Settings keeps 7 tabs, every tab at or below the 9-row fold, and ev
     assert !SettingsGroup.Permissions.support().supports(Platform.Linux)
     assert settings_group_rows(SettingsGroup.Permissions, Platform.MacOS).len() == 5
     assert settings_group_rows(SettingsGroup.Permissions, Platform.Windows).len() == 2
-    assert settings_group_rows(SettingsGroup.More, Platform.MacOS).len() == 6
-    assert settings_group_rows(SettingsGroup.More, Platform.Windows).len() == 4
-    assert settings_group_rows(SettingsGroup.More, Platform.Linux).len() == 4
+    assert settings_group_rows(SettingsGroup.More, Platform.MacOS).len() == 5
+    assert settings_group_rows(SettingsGroup.More, Platform.Windows).len() == 3
+    assert settings_group_rows(SettingsGroup.More, Platform.Linux).len() == 3
     assert settings_group_rows(SettingsGroup.GlassMotion, Platform.MacOS) == [SettingRow.GlassKnobs, SettingRow.LabsExpandMotion]
     assert settings_group_rows(SettingsGroup.GlassMotion, Platform.Linux) == [SettingRow.LabsExpandMotion]
     assert settings_group_rows(SettingsGroup.Indexing, Platform.MacOS) == [SettingRow.FileIncludeFolders, SettingRow.FileIgnorePatterns, SettingRow.LabsHideRowTypes, SettingRow.LabsInlineGhost]
@@ -145,7 +145,6 @@ test "two-level leaf editors return to their parent group row on Esc and clear c
         let st = tabs_state(Platform.MacOS)
         let pairs: Vec<(SettingsGroup, SettingRow)> = [
             (SettingsGroup.More, SettingRow.DefaultCurrency),
-            (SettingsGroup.More, SettingRow.MouseLauncher),
             (SettingsGroup.Indexing, SettingRow.FileIncludeFolders),
             (SettingsGroup.Indexing, SettingRow.FileIgnorePatterns),
             (SettingsGroup.Limits, SettingRow.ClipIgnoredPatterns),
@@ -157,7 +156,7 @@ test "two-level leaf editors return to their parent group row on Esc and clear c
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
             assert settings_has_page(st) && !(st.panel.settings.page is SettingsPage.Group { .. })
             let ime = provide { TextMeasure.Fixed } { app_ime_cursor_for(st) }
-            assert (ime.active != 0) == !(leaf is SettingRow.MouseLauncher)
+            assert ime.active != 0
             app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 20)
             assert st.panel.settings.page is SettingsPage.Group { group: back_g, .. } && back_g == group
             assert settings_selected_row(st) == Option<SettingRow>.Some(leaf)
@@ -373,7 +372,6 @@ pub layer KnobsHostStore(): KnobsHost {
 
 /// Models macOS `knobs_want_open`: hiding the launcher hides Glass Studio temporarily and restores it on show.
 priv layer KnobsSpyPanel: Panel needs { KnobsHost } {
-    fn dial_panel(host: HostHandle, enabled: bool) -> bool { let _ = host; !enabled }
     fn set_visible(host: HostHandle, visible: bool) { let _ = host; KnobsHost.set_visible(visible) }
     fn set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool { let _ = host; let _ = level; false }
     fn set_height(host: HostHandle, h_pt: u64, sync_tx: bool) { let _ = host; let _ = h_pt; let _ = sync_tx }

@@ -14,13 +14,6 @@ XDG_XML="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/
 wayland-scanner client-header "$XDG_XML" "$OUT/xdg-shell-client-protocol.h"
 wayland-scanner private-code  "$XDG_XML" "$OUT/xdg-shell-client-protocol.c"
 
-# Embed the transient KWin script so bare executables, packages and AppImages use the same helper.
-{
-    echo 'static const char sb_dial_kwin_qml[] = {'
-    od -An -v -tu1 "$DIR/../../../assets/linux/kwin/Dial.qml" | awk '{ for (i = 1; i <= NF; ++i) printf "%s,", $i; print ""; }'
-    echo '0};'
-} > "$OUT/dial_kwin_qml.h"
-
 CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -I"$WGPU_PREFIX/include" -I"$DIR" -I"$DIR/../../ui/mac" -I"$DIR/../../switchblade_host/mac" -I"$OUT" $(pkg-config --cflags freetype2 harfbuzz fontconfig libpng cairo wayland-client xkbcommon xcb))
 
 "$CC" "${CFLAGS[@]}" -c "$OUT/xdg-shell-client-protocol.c" -o "$OUT/xdg-shell.o"
@@ -32,7 +25,6 @@ CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -I"$WGPU_PREFIX/include" -I"$DIR" -I"
 "$CC" "${CFLAGS[@]}" -c "$DIR/wgpu_linux.c" -o "$OUT/wgpu_linux.o"
 "$CC" "${CFLAGS[@]}" -c "$DIR/wgpu_linux_draw.c" -o "$OUT/wgpu_linux_draw.o"
 "$CC" "${CFLAGS[@]}" -c "$DIR/shell_linux.c" -o "$OUT/shell_linux.o"
-"$CC" "${CFLAGS[@]}" -c "$DIR/shell_linux_dial_kde.c" -o "$OUT/shell_linux_dial_kde.o"
 "$CC" "${CFLAGS[@]}" -c "$DIR/shell_linux_display.c" -o "$OUT/shell_linux_display.o"
 "$CC" "${CFLAGS[@]}" -c "$DIR/shell_linux_xkb.c" -o "$OUT/shell_linux_xkb.o"
 "$CC" "${CFLAGS[@]}" -c "$DIR/shell_linux_daemon.c" -o "$OUT/shell_linux_daemon.o"
@@ -64,5 +56,4 @@ CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -I"$WGPU_PREFIX/include" -I"$DIR" -I"
 "$CC" -std=c11 -O2 -I"$DIR" -c "$DIR/svg_linux.c" -o "$OUT/svg_linux.o"
 rm -f "$OUT/libgui2linux.a"
 ar rcs "$OUT/libgui2linux.a" "$OUT/xdg-shell.o" "$OUT/text_linux.o" "$OUT/text_linux_fallback.o" "$OUT/icon_linux.o" "$OUT/icon_linux_render.o" "$OUT/image_linux.o" "$OUT/wgpu_linux.o" "$OUT/wgpu_linux_draw.o" "$OUT/shell_linux.o" "$OUT/shell_linux_display.o" "$OUT/shell_linux_xkb.o" "$OUT/shell_linux_daemon.o" "$OUT/window_host_linux.o" "$OUT/os_linux.o" "$OUT/os_linux_clip.o" "$OUT/os_linux_apps.o" "$OUT/os_linux_procs.o" "$OUT/os_linux_scripts.o" "$OUT/os_linux_scripts_tools.o" "$OUT/os_linux_updater.o" "$OUT/os_linux_updater_verify.o" "$OUT/os_linux_http_parse.o" "$OUT/os_linux_http_curl.o" "$OUT/os_linux_http.o" "$OUT/os_linux_image.o" "$OUT/os_linux_sysmon.o" "$OUT/os_linux_wm.o" "$OUT/watch_linux.o" "$OUT/watch_linux_scan.o" "$OUT/dict_linux.o" "$OUT/notify_linux.o" "$OUT/tabs_linux.o" "$OUT/bookmarks_linux.o" "$OUT/media_linux.o" "$OUT/os_linux_secret.o" "$OUT/clip_blob_mem.o" "$OUT/svg_linux.o" "$OUT/hot_linux.o"
-ar rcs "$OUT/libgui2linux.a" "$OUT/shell_linux_dial_kde.o"
 ls -lh "$OUT/libgui2linux.a"

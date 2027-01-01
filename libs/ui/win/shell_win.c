@@ -638,7 +638,6 @@ typedef struct WinShell {
     bool              activating;
     bool              ignores_mouse;
     bool              wants_glass;
-    bool              panel_backdrop_hidden;
     bool              glass_dark;
     bool              dwm_glass_applied;
     bool              uses_dcomp;
@@ -1466,7 +1465,6 @@ static void apply_dwm_border(WinShell *s) {
 
 static bool apply_dwm_attributes(WinShell *s, bool force_panel_backdrop) {
     if (!s || s->headless || !s->hwnd) return false;
-    bool glass = s->wants_glass && !s->panel_backdrop_hidden;
     BOOL dark = s->wants_glass
         ? (s->glass_dark ? TRUE : FALSE)
         : (s->theme_light ? FALSE : TRUE);
@@ -1480,12 +1478,11 @@ static bool apply_dwm_attributes(WinShell *s, bool force_panel_backdrop) {
     bool update_backdrop = !s->is_panel || !s->dwm_panel_initialized || force_panel_backdrop;
     if (update_backdrop) {
         int default_backdrop = (s->is_overlay || s->is_panel) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
-        int backdrop = (!s->is_overlay && glass) ? DWMSBT_TRANSIENTWINDOW : default_backdrop;
+        int backdrop = (!s->is_overlay && s->wants_glass) ? DWMSBT_TRANSIENTWINDOW : default_backdrop;
         HRESULT hr_bd = DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-        if ((glass || s->dwm_glass_applied || s->panel_backdrop_hidden) && FAILED(hr_bd)) return false;
+        if ((s->wants_glass || s->dwm_glass_applied) && FAILED(hr_bd)) return false;
 
-        bool panel_glass = !s->is_overlay && s->is_panel &&
-                           (glass || s->dwm_glass_applied || s->panel_backdrop_hidden);
+        bool panel_glass = !s->is_overlay && s->is_panel && (s->wants_glass || s->dwm_glass_applied);
         if (std_chrome || panel_glass) {
             // On unified_toolbar windows (WS_CAPTION kept for exact rcWork maximize and Snap Layouts),
             // extending cyTopHeight (including {-1,-1,-1,-1}) causes DWM to paint its own shifted
@@ -1495,7 +1492,7 @@ static bool apply_dwm_attributes(WinShell *s, bool force_panel_backdrop) {
             // Non-overlay floating panels extend the frame only while Acrylic is active and restore {0} when off.
             MARGINS margins = std_chrome
                 ? (s->unified_toolbar ? (MARGINS){ 0, 0, 0, 1 } : (MARGINS){ -1, -1, -1, -1 })
-                : (glass ? (MARGINS){ -1, -1, -1, -1 } : (MARGINS){ 0, 0, 0, 0 });
+                : (s->wants_glass ? (MARGINS){ -1, -1, -1, -1 } : (MARGINS){ 0, 0, 0, 0 });
             HRESULT hr_m;
 #ifdef UI_WIN_TEST
             if (g_test_fail_extend_frame) {
@@ -1507,14 +1504,14 @@ static bool apply_dwm_attributes(WinShell *s, bool force_panel_backdrop) {
 #else
             hr_m = DwmExtendFrameIntoClientArea(s->hwnd, &margins);
 #endif
-            if (FAILED(hr_m) && (glass || s->dwm_glass_applied || s->panel_backdrop_hidden)) {
-                if (glass != s->dwm_glass_applied) {
+            if (FAILED(hr_m) && (s->wants_glass || s->dwm_glass_applied)) {
+                if (s->wants_glass != s->dwm_glass_applied) {
                     int prev_backdrop = s->dwm_glass_applied ? DWMSBT_TRANSIENTWINDOW : default_backdrop;
                     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &prev_backdrop, sizeof(prev_backdrop));
                 }
                 return false;
             }
-            s->dwm_glass_applied = glass;
+            s->dwm_glass_applied = s->wants_glass;
         }
 
         int corner = (s->is_overlay || s->fullscreen || (s->is_panel && backdrop == DWMSBT_NONE))
@@ -6622,17 +6619,6 @@ uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t cou
     return win_shell_alive(s) ? 1uLL : 0uLL;
 }
 
-uint64_t blood_win_set_panel_backdrop_hidden(uint64_t host, bool hidden) {
-    BORROW_SHELL(s, host);
-    if (!win_shell_alive(s) || s->headless || !s->is_panel || !s->uses_dcomp || !s->hwnd) return 0u;
-    if (s->panel_backdrop_hidden == hidden) return 1u;
-    s->panel_backdrop_hidden = hidden;
-    if (apply_dwm_attributes(s, true)) return 1u;
-    s->panel_backdrop_hidden = !hidden;
-    (void)apply_dwm_attributes(s, true);
-    return 0u;
-}
-
 // 26. blood_ui_upload_external_pixels
 uint64_t blood_ui_upload_external_pixels(
     uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
@@ -6721,49 +6707,6 @@ uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
 }
 
 // 34. blood_ui_set_panel_origin
-static bool win_place_resized_panel(WinShell *s, int x, int y, int w, int h,
-                                    float target_scale, uint32_t logical_w, uint32_t logical_h) {
-    // Suppress the WM_DPICHANGED suggested rect while positioning at target DPI.
-    bool prev_suppress = s->suppress_dpi_suggested;
-    float prev_pending_scale = s->pending_dpi_scale;
-    s->suppress_dpi_suggested = true;
-    s->pending_dpi_scale = target_scale;
-    s->resizing_programmatic_depth++;
-    bool moved = SetWindowPos(s->hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) != 0;
-    if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
-    s->pending_dpi_scale = prev_pending_scale;
-    s->suppress_dpi_suggested = prev_suppress;
-    if (!moved || !win_shell_alive(s)) return false;
-    UINT dpi_after = GetDpiForWindow(s->hwnd);
-    if (dpi_after >= 48u) s->scale = (float)dpi_after / 96.0f;
-    s->w_pt = logical_w;
-    s->h_pt = logical_h;
-    AcquireSRWLockShared(&s->a11y_mu);
-    if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
-    ReleaseSRWLockShared(&s->a11y_mu);
-    resize_gpu_for_shell(s);
-    return true;
-}
-
-// Position a borderless panel at physical desktop coordinates. The dial's
-// transparent margins can extend beyond the monitor's work area.
-uint64_t blood_win_place_panel_frame(uint64_t host, int32_t x, int32_t y,
-                                     uint32_t w_pt, uint32_t h_pt, float dpi_scale) {
-    BORROW_SHELL(s, host);
-    if (!win_shell_alive(s) || s->headless || !s->is_panel || !s->hwnd || !(dpi_scale > 0.0f)) return 0u;
-    double scale = (double)dpi_scale * ui_scale_of(s);
-    int w = (int)lround(w_pt * scale);
-    int h = (int)lround(h_pt * scale);
-    if (!win_place_resized_panel(s, x, y, w, h, dpi_scale, w_pt, h_pt)) return 0u;
-    (void)push_event_shell(s, (HostEvent){
-        .kind = EV_RESIZE,
-        .a = (int32_t)(w_pt * 16u),
-        .b = (int32_t)(h_pt * 16u),
-        .t_ns = mono_ns(),
-    });
-    return fabsf(s->scale - dpi_scale) < 0.001f ? 1u : 0u;
-}
-
 uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
     BORROW_SHELL(s, host);
     if (!s || !isfinite(x) || !isfinite(y)) return 0uLL;
@@ -6825,7 +6768,26 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
     if (MonitorFromRect(&want, MONITOR_DEFAULTTONULL) == NULL) return 0uLL;
 
     if (dpi_diff) {
-        if (!win_place_resized_panel(s, (int)px, (int)py, tw, th, target_sc, orig_w, orig_h)) return 0uLL;
+        // Move and resize to the target monitor's DPI in one SetWindowPos without letting
+        // WM_DPICHANGED double-scale the already-scaled rect via its suggested bounds.
+        bool prev_suppress = s->suppress_dpi_suggested;
+        float prev_pending_scale = s->pending_dpi_scale;
+        s->suppress_dpi_suggested = true;
+        s->pending_dpi_scale = target_sc;
+        s->resizing_programmatic_depth++;
+        (void)SetWindowPos(s->hwnd, NULL, (int)px, (int)py, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
+        s->pending_dpi_scale = prev_pending_scale;
+        s->suppress_dpi_suggested = prev_suppress;
+        if (!win_shell_alive(s)) return 0uLL;
+        UINT dpi_after = GetDpiForWindow(s->hwnd);
+        if (dpi_after >= 48u) s->scale = (float)dpi_after / 96.0f;
+        s->w_pt = orig_w;
+        s->h_pt = orig_h;
+        AcquireSRWLockShared(&s->a11y_mu);
+        if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
+        ReleaseSRWLockShared(&s->a11y_mu);
+        resize_gpu_for_shell(s);
         if (fabsf(s->scale - cur_sc) > 0.001f) {
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_RESIZE,

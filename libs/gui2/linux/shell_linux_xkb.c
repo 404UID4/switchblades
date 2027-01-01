@@ -28,14 +28,18 @@
 
 static xcb_extension_t g_xkb_ext = { "XKEYBOARD", 0 };
 
-uint32_t sb_sh_xkb_mods(struct xkb_state *st) {
+static uint32_t xkb_mods(struct xkb_state *st, enum xkb_state_component component) {
     if (!st) return 0;
     uint32_t m = 0;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 1u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 2u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 4u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 8u;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_LOGO, component) > 0)  m |= UI_MOD_CMD;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, component) > 0) m |= UI_MOD_SHIFT;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_ALT, component) > 0)   m |= UI_MOD_OPT;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, component) > 0)  m |= UI_MOD_CTRL;
     return m;
+}
+
+uint32_t sb_sh_xkb_mods(struct xkb_state *st) {
+    return xkb_mods(st, XKB_STATE_MODS_EFFECTIVE);
 }
 
 // On Linux, map physical Ctrl -> UI_MOD_CMD (1u, drawn as "Ctrl") and physical Super/Logo ->
@@ -46,6 +50,22 @@ uint32_t sb_sh_normalize_mods(uint32_t m) {
     if ((m & UI_MOD_CTRL) != 0u) out |= UI_MOD_CMD;
     if ((m & UI_MOD_CMD) != 0u)  out |= UI_MOD_CTRL;
     return out;
+}
+
+static void report_mods(LinuxShell *s) {
+    if (!s->visible || !s->focus.has_focus || !s->xkb_st) return;
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && !s->xcb_mods_focused) return;
+    // Modifier edges represent held keys. Text and shortcuts still use the effective mask.
+    uint32_t mods = sb_sh_normalize_mods(xkb_mods(s->xkb_st, XKB_STATE_MODS_DEPRESSED));
+    if (mods == s->reported_mods) return;
+    s->reported_mods = mods;
+    sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MODS, .mods = mods, .t_ns = sb_sh_mono_ns() });
+}
+
+void sb_sh_xkb_update_mods(LinuxShell *s, uint32_t held, uint32_t latched, uint32_t locked, uint32_t group) {
+    if (!s->xkb_st) return;
+    xkb_state_update_mask(s->xkb_st, held, latched, locked, 0, 0, group);
+    report_mods(s);
 }
 
 void sb_sh_xkb_compose_init(LinuxShell *s) {
@@ -449,6 +469,7 @@ void sb_sh_xcb_xkb_reload(LinuxShell *s, bool force) {
 void sb_sh_xcb_xkb_init(LinuxShell *s) {
     s->xcb_xkb_event_base = 0u;
     s->xcb_xkb_group = 0u;
+    s->xcb_mods_focused = false;
     s->xcb_xkb_rules_len = UINT16_MAX;
     s->xcb_xkb_rules_atom = XCB_ATOM_NONE;
     s->xcb_rep.detectable = false;
@@ -572,6 +593,22 @@ void sb_sh_xcb_xkb_init(LinuxShell *s) {
     sb_sh_xcb_xkb_reload(s, true);
 }
 
+void sb_sh_xcb_xkb_focus_in(LinuxShell *s, const xcb_focus_in_event_t *ev) {
+    bool non_ptr = ev->detail != XCB_NOTIFY_DETAIL_INFERIOR && ev->detail != XCB_NOTIFY_DETAIL_POINTER;
+    if (non_ptr) {
+        sb_sh_xcb_repeat_reset(&s->xcb_rep);
+        sb_sh_focus_on_enter(&s->focus);
+    }
+    sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_FOCUS, .t_ns = sb_sh_mono_ns() });
+
+    // Transient focus events during a key grab are used by blur handling but cannot enable modifier reporting.
+    if (!non_ptr || ev->event != s->xcb_win || s->xcb_xkb_event_base == 0u ||
+        (ev->mode != XCB_NOTIFY_MODE_NORMAL && ev->mode != XCB_NOTIFY_MODE_WHILE_GRABBED)) return;
+    if (!s->xcb_mods_focused) s->reported_mods = UINT32_MAX;
+    s->xcb_mods_focused = true;
+    report_mods(s);
+}
+
 void sb_sh_xcb_xkb_handle_event(LinuxShell *s, const xcb_generic_event_t *ev) {
     const uint8_t *raw = (const uint8_t *)ev;
     uint8_t xkb_type = raw[1];
@@ -585,8 +622,6 @@ void sb_sh_xcb_xkb_handle_event(LinuxShell *s, const xcb_generic_event_t *ev) {
         uint8_t locked_mods = raw[12];
         uint8_t group = raw[13] & 3u;
         s->xcb_xkb_group = group;
-        if (s->xkb_st) {
-            xkb_state_update_mask(s->xkb_st, base_mods, latched_mods, locked_mods, 0, 0, group);
-        }
+        sb_sh_xkb_update_mods(s, base_mods, latched_mods, locked_mods, group);
     }
 }

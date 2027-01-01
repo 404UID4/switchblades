@@ -618,7 +618,6 @@ test "all 48 WindowHost symbols are declared once for the Mac and gui2 Linux ada
         assert !wh_block.contains("set_external_texture") && !wh_block.contains("nswindow") && !wh_block.contains("post_pass")
 
         let extra = std.sys.Fs.read_text("libs/gui2/linux/window_host_linux.c")?
-        let bindings = std.sys.Fs.read_text("libs/gui2/linux/shell_linux_bindings.h")?
         let os = std.sys.Fs.read_text("libs/gui2/linux/os_linux.c")?
         for sym: str in syms {
             let quoted: str = "\""
@@ -629,7 +628,7 @@ test "all 48 WindowHost symbols are declared once for the Mac and gui2 Linux ada
             call_sig.push("(")
             assert host_h.contains(call_sig)
             assert mac_m.contains(call_sig)
-            assert lin_c.contains(call_sig) || bindings.contains(call_sig) || extra.contains(call_sig) || os.contains(call_sig)
+            assert lin_c.contains(call_sig) || extra.contains(call_sig) || os.contains(call_sig)
         }
     }
 
@@ -749,7 +748,6 @@ test "Retina backing-scale sync_next_present, same-size live_relayout_cb Paint, 
         // Compile and run the real sb_sh_inbox_push_locked body extracted from shell_linux_internal.h + 16384.0f clamp under C23.
         provide { std.sys.SystemEnv, std.sys.SystemProcess } {
             let c_src: str = "#include <limits.h>\n#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include \"libs/ui/mac/ui_types.h\"\n#define INBOX_CAP 256u\n#define EV_TICK 1u\n#define EV_RESIZE 2u\n#define GUI2_EV_RESIZE EV_RESIZE\n#define EV_MOVE 3u\n#define GUI2_EV_MOVE EV_MOVE\n#define EV_KEY 7u\ntypedef struct { HostEvent inbox[INBOX_CAP]; uint32_t head, tail; float min_w_pt, min_h_pt; uint32_t w_pt, h_pt; } LinuxShell;\n"
-            c_src.push("#include \"libs/switchblade_host/mac/switchblade_abi.h\"\n#define GUI2_EV_MENU SWITCHBLADE_EV_MENU\n")
             c_src.push(p_body)
             c_src.push("\nstatic HostEvent clamp_resize(LinuxShell *s, HostEvent ev) { float rw = (float)ev.a / 16.0f, rh = (float)ev.b / 16.0f; if (rw < 10.0f) rw = 10.0f; if (rh < 10.0f) rh = 10.0f; if (s->min_w_pt > rw) rw = s->min_w_pt; if (s->min_h_pt > rh) rh = s->min_h_pt; if (rw > 16384.0f) rw = 16384.0f; if (rh > 16384.0f) rh = 16384.0f; s->w_pt = (uint32_t)lroundf(rw); s->h_pt = (uint32_t)lroundf(rh); ev.a = (int32_t)lroundf(rw * 16.0f); ev.b = (int32_t)lroundf(rh * 16.0f); return ev; }\nint main(void) { LinuxShell s = { 0 }; (void)sb_sh_inbox_push_locked(&s, (HostEvent){ .kind = EV_RESIZE, .a = 200 * 16, .b = 100 * 16, .t_ns = 1 }); (void)sb_sh_inbox_push_locked(&s, (HostEvent){ .kind = EV_RESIZE, .a = 320 * 16, .b = 210 * 16, .t_ns = 2 }); if (s.tail != 1u || s.inbox[0].a != 320 * 16 || s.inbox[0].b != 210 * 16 || s.inbox[0].t_ns != 2u) return 1; (void)sb_sh_inbox_push_locked(&s, (HostEvent){ .kind = EV_KEY, .a = 13, .b = 36, .t_ns = 3 }); (void)sb_sh_inbox_push_locked(&s, (HostEvent){ .kind = EV_RESIZE, .a = INT32_MAX, .b = INT32_MAX, .t_ns = 4 }); if (s.tail != 3u) return 2; HostEvent hi = clamp_resize(&s, s.inbox[2]); if (s.w_pt != 16384u || s.h_pt != 16384u || hi.a != 16384 * 16 || hi.b != 16384 * 16) return 3;\n")
             c_src.push("    (void)sb_sh_inbox_push_locked(&s, (HostEvent){ .kind = EV_MOVE, .a = 1 });\n")
@@ -757,10 +755,6 @@ test "Retina backing-scale sync_next_present, same-size live_relayout_cb Paint, 
             c_src.push("    if (s.tail != 4u || s.inbox[3].a != 2 || s.inbox[2].kind != EV_RESIZE) return 4;\n")
             c_src.push("    (void)sb_sh_inbox_push_locked(&s, (HostEvent){ .kind = EV_MOVE, .mods = 1, .a = 3 });\n")
             c_src.push("    if (s.tail != 5u || s.inbox[3].a != 2 || s.inbox[4].a != 3) return 5;\n")
-            c_src.push("    HostEvent dial = { .kind = GUI2_EV_MENU, .mods = 9, .a = SWITCHBLADE_MENU_DIAL_PRESS };\n")
-            c_src.push("    (void)sb_sh_inbox_push_locked(&s, dial); dial.a = SWITCHBLADE_MENU_DIAL_MOVE; (void)sb_sh_inbox_push_locked(&s, dial);\n")
-            c_src.push("    dial.b = 42; (void)sb_sh_inbox_push_locked(&s, dial); ++dial.mods; (void)sb_sh_inbox_push_locked(&s, dial);\n")
-            c_src.push("    if (s.tail != 8u || s.inbox[5].a != SWITCHBLADE_MENU_DIAL_PRESS || s.inbox[6].b != 42 || s.inbox[7].mods != 10) return 6;\n")
             c_src.push("    return 0;\n}\n")
             let td = std.r#test.TempDir.with_prefix("ui_resize_coalesce")?
             defer std.r#test.TempDir.close_quiet(move td)

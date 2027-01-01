@@ -4,8 +4,6 @@ namespace switchblade
 priv const WIN_ALMOST_MAX_DEFAULT_PCT: u64 = 90
 priv const WIN_ALMOST_MAX_PRESETS: [u64; 4] = [60, 70, 80, 90]
 priv const WIN_ALMOST_MAX_PRESET_COUNT: u64 = 4
-/// Reserve a usable strip for client-drawn title bars of varying heights.
-priv const WIN_TITLE_STRIP_PT: f32 = 40.0
 
 /// What repeating a half-window command does (Center Half honors Sizes and stays fixed otherwise).
 @derive(Eq, Copy)
@@ -67,68 +65,6 @@ priv fn win_move_to_edge(cur: ui.Rect, vis: ui.Rect, cmd: WinCommand, gap: f32) 
         WinCommand.MoveToTopEdge => ui.Rect { x: cur.x, y: work.y, w: cur.w, h: cur.h }
         _ => ui.Rect { x: cur.x, y: std.num.max(work.y, work.bottom() - cur.h), w: cur.w, h: cur.h }
     }
-}
-
-/// Walk contiguous visible intervals across the title strip. A bounding box alone
-/// also includes empty corners between staggered outputs.
-@budget(max_heap_allocs: 0)
-priv fn win_title_visible(displays: Vec<WinDisplay>, rect: ui.Rect, strip_h: f32) -> bool {
-    let bottom = std.num.min(rect.bottom(), rect.y + strip_h)
-    let y = rect.y
-    while y < bottom {
-        let next_y = bottom
-        let x = rect.x
-        while x < rect.right() {
-            let end = x
-            for d in displays {
-                let v = d.visible
-                if v.y <= y && v.bottom() > y && v.x <= x && v.right() > end {
-                    end = v.right()
-                    next_y = std.num.min(next_y, v.bottom())
-                }
-            }
-            if end <= x { return false }
-            x = end
-        }
-        y = next_y
-    }
-    true
-}
-
-/// Only consider the assigned display if the normal edge move would resize.
-/// Try the requested gap first, then smaller whole-point gaps down to flush.
-/// Recheck the span at each position because the neighboring output may change.
-priv fn win_edge_alternative(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect, cmd: WinCommand, opts: WinPlanOptions) -> Option<ui.Rect> {
-    let display = displays[idx]
-    let scale = win_units_scale(display, opts.physical)
-    let vis = display.visible
-    let gap = win_effective_gap(vis, win_pt_as_units(std.num.min(opts.gap, WIN_GAP_MAX_PT.to_f32()), scale)).round()
-    let strip = win_pt_as_units(WIN_TITLE_STRIP_PT, scale)
-    let horizontal = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
-    let leading = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToTopEdge
-    let flush = match cmd {
-        .MoveToLeftEdge => vis.x
-        .MoveToRightEdge => vis.right() - cur.w
-        .MoveToTopEdge => vis.y
-        _ => vis.bottom() - cur.h
-    }
-    let attempts = gap.to_u64() + 1
-    for trim: u64 in 0..attempts {
-        let inset = gap - trim.to_f32()
-        let edge = if leading { flush + inset } else { flush - inset }
-        let candidate = cur
-        if horizontal { candidate.x = edge } else { candidate.y = edge }
-        let bounds = win_span_bounds(displays, idx, candidate)
-        if cur.w.round() > bounds.w.round() || cur.h.round() > bounds.h.round() { continue }
-        // Keep the other axis in place where possible, then align to the actual work area.
-        let areas: [ui.Rect; 2] = [bounds, vis]
-        for area in areas {
-            let placed = win_clamp_fixed(candidate, cur.w, cur.h, area)
-            let origin = if horizontal { placed.x } else { placed.y }
-            if origin == edge.round() && win_title_visible(displays, placed, strip) { return .Some(placed) }
-        }
-    }
-    .None
 }
 
 /// Shared visible rect on the movement axis for an edge move of `cur` anchored on `displays[idx]`.
@@ -283,42 +219,6 @@ priv fn win_span_bounds(displays: Vec<WinDisplay>, idx: u64, r: ui.Rect) -> ui.R
         }
     }
     ui.Rect { x: x_lo, y: y_lo, w: ui.nonneg_f32(x_hi - x_lo), h: ui.nonneg_f32(y_hi - y_lo) }
-}
-
-/// The display whose frame most intersects r, using squared center distance to break ties.
-priv fn win_display_index_for(displays: Vec<WinDisplay>, r: ui.Rect) -> u64 {
-    win_display_for_window(displays, r, 0)
-}
-
-/// Prefer a compositor assignment for wid, falling back to the frame's overlap and center distance.
-priv fn win_display_for_window(displays: Vec<WinDisplay>, r: ui.Rect, wid: u64) -> u64 {
-    let cx = r.x + r.w * 0.5
-    let cy = r.y + r.h * 0.5
-    let best: u64 = 0
-    let best_area: f32 = 0.0
-    let best_dist2: f32 = -1.0
-    for i: u64 in 0..displays.len() {
-        if wid != 0 && displays[i].assigned_wid == wid { return i }
-        let d = displays[i].frame
-        let iw = std.num.min(r.right(), d.right()) - std.num.max(r.x, d.x)
-        let ih = std.num.min(r.bottom(), d.bottom()) - std.num.max(r.y, d.y)
-        let area = if iw > 0.0 && ih > 0.0 { iw * ih } else { 0.0 }
-        let v = displays[i].visible
-        let dx = cx - (v.x + v.w * 0.5)
-        let dy = cy - (v.y + v.h * 0.5)
-        let dist2 = dx * dx + dy * dy
-        let better: bool = if area > best_area {
-            true
-        } else if area == best_area && area > 0.0 && dist2 < best_dist2 {
-            true
-        } else if best_area == 0.0 && (best_dist2 < 0.0 || dist2 < best_dist2) {
-            true
-        } else {
-            false
-        }
-        if better { best = i; best_area = area; best_dist2 = dist2 }
-    }
-    best
 }
 
 @budget(max_heap_allocs: 0)

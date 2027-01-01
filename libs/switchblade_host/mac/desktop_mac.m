@@ -1,4 +1,5 @@
-// Switchblade macOS panel lifecycle, screen placement, headless stepper & transient pasteboard transaction.
+// Switchblade macOS panel lifecycle, screen placement, headless stepper & transient pasteboard transaction
+// (libs/switchblade_host/mac/desktop_mac.m).
 #include "desktop_internal.h"
 #include "panel_placement.h"
 #include "launcher_import.h"
@@ -93,13 +94,14 @@ static void desktop_schedule_focus_check(SwitchbladeDesktop *d) {
 
 void desktop_position_panel_on_active_screen(SwitchbladeDesktop *d) {
     NSWindow *win = desktop_window(d);
-    if (!win || d->dial_panel) return;
+    if (!win) return;
     NSPoint mouse = [NSEvent mouseLocation];
     NSScreen *target = [NSScreen mainScreen];
     for (NSScreen *scr in [NSScreen screens]) {
-        if (!panel_screen_contains_mouse(mouse, scr.frame)) continue;
-        target = scr;
-        break;
+        if (panel_screen_contains_mouse(mouse, scr.frame)) {
+            target = scr;
+            break;
+        }
     }
     if (!target) return;
     NSRect frame = desktop_resolve_panel_frame(d, target.frame, target.visibleFrame,
@@ -109,6 +111,10 @@ void desktop_position_panel_on_active_screen(SwitchbladeDesktop *d) {
     CGFloat sc = win.backingScaleFactor;
     if (sc >= 1.0) d->scale = (float)sc;
 }
+
+// ============================================================================
+// Panel Lifecycle, Blur Guards, Drag, Headless Step & Frame Sync
+// ============================================================================
 
 uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, uint64_t start_hidden) {
     if (host == 0) return 0;
@@ -177,7 +183,6 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
                                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             if (desktop_current() != d || d->headless || !atomic_load(&d->visible)) return;
-            if (d->dial_panel) desktop_dial_cancel_input(d->host);
             desktop_position_panel_on_active_screen(d);
             if (d->knobs_want_open && d->knobs_ctrl) {
                 gui2_knobs_set_visible(d->knobs_ctrl, true, launcher_card_screen_rect(d));
@@ -202,9 +207,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
                                             queue:[NSOperationQueue mainQueue]
                                        usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
-            if (desktop_current() != d) return;
-            desktop_dial_cancel_input(d->host);
-            switchblade_desktop_notify_host(d->host, SWITCHBLADE_MENU_SYSTEM_WAKE);
+            if (desktop_current() == d) switchblade_desktop_notify_host(d->host, SWITCHBLADE_MENU_SYSTEM_WAKE);
         }];
         d->ws_app_obs = [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                           object:nil
@@ -271,7 +274,7 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
             atomic_store(&d->last_show_ns, desktop_now_ns(d));
             if (win) {
                 if (!launcher_import_panel_active() && !gui2_knobs_prompt_active()) win.level = NSStatusWindowLevel;
-                if ((!was_vis || !win.isVisible) && !d->dial_panel) {
+                if (!was_vis || !win.isVisible) {
                     desktop_position_panel_on_active_screen(d);
                     desktop_begin_summon_lift(d, win);
                 } else {
@@ -288,7 +291,6 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
             desktop_schedule_focus_check(d);
         } else {
             d->focus_check_gen++;
-            if (d->dial_panel) (void)switchblade_mac_dial_panel(host, 0u);
             switchblade_summon_keys_on_visible(false);
             uint64_t gen = ++d->summon_gen;
             if (win) {
@@ -330,7 +332,6 @@ uint64_t switchblade_mac_set_panel_height(uint64_t host, uint64_t h_pt, uint64_t
     if (h_pt < 56uLL) h_pt = 56uLL;
     if (h_pt > 460uLL) h_pt = 460uLL;
     uint32_t next_h = (uint32_t)h_pt;
-    if (d->dial_panel) return 1uLL;
     float ui_sc = blood_ui_ui_scale(host);
     CGFloat phys_w = round((CGFloat)d->w_pt * (CGFloat)ui_sc);
     CGFloat phys_h = round((CGFloat)next_h * (CGFloat)ui_sc);
@@ -368,12 +369,11 @@ uint64_t switchblade_mac_set_panel_height(uint64_t host, uint64_t h_pt, uint64_t
     return 1uLL;
 }
 
+DESKTOP_INTERNAL void ax_open_dialog_shutdown(SwitchbladeDesktop *d);
 uint64_t switchblade_mac_detach_panel(uint64_t host) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d) return 0;
     atomic_store(&d->visible, false);
-    (void)switchblade_mac_dial_bind(host, 0u);
-    if (d->dial_panel) (void)switchblade_mac_dial_panel(host, 0u);
     switchblade_hide_trim_cancel();
     atomic_store(&d->camera_active, false);
     if (atomic_load(&g_active_host) == d->host) atomic_store(&g_active_host, 0uLL);

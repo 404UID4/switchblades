@@ -1,6 +1,9 @@
-// WINFRAME_LINUX_V1 carries X11 or captured KWin window facts as TSV and Hyprland or sway
-// replies as length-prefixed JSON. src/windows/window_frames_linux.blood parses the snapshot.
-// The shared planner chooses the frame and window_set_frame applies it via the same backend.
+// Window management for Linux (libs/gui2/linux/os_linux_wm.c). window_metrics_read streams the raw
+// facts the commands plan against as WINFRAME_LINUX_V1: X11 EWMH/RandR facts as TSV, and the
+// Hyprland or sway IPC replies as length-prefixed JSON; src/window_frames_linux.blood parses them and
+// the shared frame math in src/window_frames.blood picks the rect. window_set_frame then applies it
+// with _NET_MOVERESIZE_WINDOW on X11, or a Hyprland/sway IPC command. Other Wayland sessions report
+// an unsupported backend so Switchblade can say so instead of failing silently.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
 #include "os_linux_wm_extents.h"
@@ -63,7 +66,8 @@ static bool wm_env_set(const char *k) {
     return v && v[0];
 }
 
-// Never use XWayland's DISPLAY for native windows. The dial handles a captured KWin target separately.
+// Hyprland and sway each export their IPC socket; any other Wayland session can't move another
+// client's window, and XWayland's DISPLAY there only sees X clients, so it counts as unsupported.
 static WmBackend wm_backend(void) {
     if (wm_env_set("HYPRLAND_INSTANCE_SIGNATURE")) return WM_HYPRLAND;
     if (wm_env_set("SWAYSOCK")) return WM_SWAY;
@@ -418,7 +422,7 @@ static bool wm_has_atom(const uint32_t *list, uint32_t n, xcb_atom_t a) {
     return false;
 }
 
-static void wm_x11_metrics(WmOut *o, uint32_t active) {
+static void wm_x11_metrics(WmOut *o) {
     int scr_num = 0;
     xcb_connection_t *c = xcb_connect(NULL, &scr_num);
     if (!c || xcb_connection_has_error(c)) {
@@ -509,8 +513,10 @@ static void wm_x11_metrics(WmOut *o, uint32_t active) {
         }
     }
 
-    if (!active) (void)wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1);
-    if (active) wm_put(o, "ACTIVE\t%u\n", active);
+    uint32_t active = 0;
+    if (wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1) == 1 && active != 0) {
+        wm_put(o, "ACTIVE\t%u\n", active);
+    }
     uint32_t emitted = 0;
     // Stacking order is bottom to top; walk it top down so the window under Switchblade comes first.
     for (uint32_t k = ncl; k > 0 && emitted < WM_MAX_WINDOWS; k--) {
@@ -750,25 +756,15 @@ static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float 
     return wm_sway_reply_ok(reply, rlen) ? 1u : 0u;
 }
 
-// Weak references let standalone window manager tests link without the dial host.
-extern uint64_t gui2_linux_kde_dial_window_metrics(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
-extern uint64_t gui2_linux_kde_dial_window_frame(uint64_t, uint64_t, uint64_t,
-                                                float, float, float, float, uint64_t) __attribute__((weak));
-extern uint32_t gui2_linux_xcb_dial_window_target(uint64_t) __attribute__((weak));
-
 uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8_t *buf, uint64_t cap) {
     (void)scan;
     if (gui2_linux_shell_is_headless(host) || !buf || cap == 0) return 0;
     WmOut o = { .buf = (char *)buf, .cap = (size_t)cap, .len = 0, .full = false };
     WmBackend be = wm_backend();
-    if (be == WM_NONE && gui2_linux_kde_dial_window_metrics) {
-        uint64_t n = gui2_linux_kde_dial_window_metrics(host, buf, cap);
-        if (n) return n;
-    }
     static const char *names[] = { "unsupported", "x11", "hyprland", "sway" };
     wm_put(&o, "WINFRAME_LINUX_V1\nBACKEND\t%s\nSELF\t%d\n", names[be], (int)getpid());
     if (be == WM_X11) {
-        wm_x11_metrics(&o, gui2_linux_xcb_dial_window_target ? gui2_linux_xcb_dial_window_target(host) : 0);
+        wm_x11_metrics(&o);
     } else if (be == WM_HYPRLAND || be == WM_SWAY) {
         size_t tcap = (size_t)cap;
         char *tmp = (char *)malloc(tcap);
@@ -793,8 +789,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
         case WM_X11: return wm_x11_apply(wid, x, y, w, h, op);
         case WM_HYPRLAND: return wm_hypr_apply(wid, x, y, w, h, op);
         case WM_SWAY: return wm_sway_apply(wid, x, y, w, h, op);
-        case WM_NONE: return gui2_linux_kde_dial_window_frame
-            ? gui2_linux_kde_dial_window_frame(host, wid, pid, x, y, w, h, op) : 0;
+        case WM_NONE: break;
     }
     return 0;
 }

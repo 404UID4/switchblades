@@ -69,7 +69,6 @@ pub layer CtlRevealSpyStore(): CtlRevealSpyControl {
 }
 
 pub layer CtlRevealPanelSpy: Panel needs { CtlRevealSpyControl } {
-    fn dial_panel(host: HostHandle, enabled: bool) -> bool { let _ = host; !enabled }
     fn set_visible(host: HostHandle, visible: bool) {
         let _ = host
         CtlRevealSpyControl.push_event(if visible { "show" } else { "hide" })

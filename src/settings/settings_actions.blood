@@ -206,10 +206,6 @@ priv fn app_settings_activate(mut st: LauncherState, mut vs: LauncherViewState, 
         SettingRow.Widgets => app_enter_mode_from_settings(mut st, mut vs, host, ViewMode.Widgets, SettingRow.Widgets)
         SettingRow.GlassKnobs => if st.platform.is_windows() { app_settings_step_backdrop(mut st, host, true, now_ns) } else { st.panel.knobs_open = host_toggle_knobs(host, 2); st.dirty = true }
         SettingRow.SummonHotkey => app_open_summon_recorder(mut st, host)
-        SettingRow.MouseLauncher => {
-            app_settings_remember_group(mut st)
-            app_open_dial_settings(mut st)
-        }
         SettingRow.CmdTabSwitcher => app_toggle_cmd_tab_switcher(mut st, host, now_ns)
         SettingRow.CmdGraveSwitcher => app_toggle_cmd_grave_switcher(mut st, host, now_ns)
         SettingRow.Hyperkey => app_open_hyperkey_page(mut st)

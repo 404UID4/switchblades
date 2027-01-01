@@ -52,10 +52,6 @@ typedef struct FakeProxy {
     int32_t                    dest_h;
     uint32_t                   kbd_mode;
     uint32_t                   kbd_set_count;
-    uint32_t                   anchor;
-    int32_t                    margin_left, margin_top;
-    struct FakeProxy           *input_region;
-    uint32_t                   input_region_adds;
     uint32_t                   acked_serial;
 } FakeProxy;
 
@@ -154,14 +150,10 @@ struct wl_proxy *wl_proxy_marshal_flags(
     } else if (p->iface == &wl_surface_interface) {
         if (opcode == WL_SURFACE_ATTACH) {
             p->attached_buf = va_arg(ap, void *);
-        } else if (opcode == WL_SURFACE_SET_INPUT_REGION) {
-            p->input_region = va_arg(ap, void *);
         } else if (opcode == WL_SURFACE_COMMIT) {
             p->commits++;
             if (p->first_commit_seq == 0u) p->first_commit_seq = ++g_seq;
         }
-    } else if (p->iface == &wl_region_interface && opcode == WL_REGION_ADD) {
-        p->input_region_adds++;
     } else if (p->iface == &sb_wp_viewport_interface && opcode == SB_WP_VIEWPORT_SET_DEST) {
         p->dest_w = va_arg(ap, int32_t);
         p->dest_h = va_arg(ap, int32_t);
@@ -171,13 +163,6 @@ struct wl_proxy *wl_proxy_marshal_flags(
             p->kbd_set_count++;
         } else if (opcode == SB_WLR_LAYER_SURFACE_ACK_CONFIGURE) {
             p->acked_serial = va_arg(ap, uint32_t);
-        } else if (opcode == SB_WLR_LAYER_SURFACE_SET_ANCHOR) {
-            p->anchor = va_arg(ap, uint32_t);
-        } else if (opcode == SB_WLR_LAYER_SURFACE_SET_MARGIN) {
-            p->margin_top = va_arg(ap, int32_t);
-            (void)va_arg(ap, int32_t);
-            (void)va_arg(ap, int32_t);
-            p->margin_left = va_arg(ap, int32_t);
         }
     } else if (p->iface == &wl_output_interface && opcode == WL_OUTPUT_RELEASE) {
         p->released = true;
@@ -298,19 +283,7 @@ static void test_multi_output_create_order_and_shared_buffer(void) {
     // Duplicate registry name is ignored.
     sb_sh_wl_output_add(&s, s.wl_reg, 20u, 3u);
     assert(fake_count_alive(&wl_output_interface) == 3u);
-    struct wl_output *output = s.wl_outputs[0].proxy;
-    FakeProxy *output_proxy = as_fake(output);
-#ifdef WL_OUTPUT_NAME_SINCE_VERSION
-    assert(output_proxy->version == 4u);
-    const struct wl_output_listener *listener = output_proxy->listener;
-    listener->name(output_proxy->listener_data, output, "DP-1");
-#ifdef WL_OUTPUT_DESCRIPTION_SINCE_VERSION
-    listener->description(output_proxy->listener_data, output, "Demo display");
-#endif
-    assert(strcmp(s.wl_outputs[0].connector, "DP-1") == 0);
-#else
-    assert(output_proxy->version == 3u);
-#endif
+    assert(as_fake(s.wl_outputs[0].proxy)->version == 3u);
     assert(as_fake(s.wl_outputs[2].proxy)->version == 2u);
 
     s.wl_surf = wl_compositor_create_surface(s.wl_comp);
@@ -542,92 +515,6 @@ static void test_output_cap_and_partial_create_failure(void) {
     assert(fake_count_alive(&sb_wp_viewport_interface) == 0u);
 }
 
-static void test_dial_layer(bool with_backdrops, bool present_frame) {
-    LinuxShell s;
-    init_shell(&s, 4u);
-    sb_sh_wl_output_add(&s, s.wl_reg, 10u, 4u);
-    sb_sh_wl_output_add(&s, s.wl_reg, 20u, 4u);
-    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
-    s.ui_scale = 1.0f;
-    s.dial.panel = true;
-    s.dial.output_name = 20u;
-    s.dial.output = (SbDialBounds){ -1920, 0, 1920, 1080 };
-    s.dial.frame = sb_dial_frame(-1910, 45, -1920, 32, 0, 1080, s.ui_scale);
-    assert(sb_sh_wl_attach_layer_role(&s, 750, 460, with_backdrops));
-    FakeProxy *layer = as_fake(s.wl_layer_surf);
-    assert(layer->output_arg == s.wl_outputs[1].proxy);
-    assert(layer->anchor == (SB_WLR_ANCHOR_TOP | SB_WLR_ANCHOR_LEFT));
-    assert(layer->margin_left == -187 && layer->margin_top == -10);
-    assert(layer->kbd_mode == SB_WLR_KBD_EXCLUSIVE); // Search and Escape work immediately.
-    FakeProxy *wheel = as_fake(s.wl_surf);
-    assert(wheel->input_region && wheel->input_region->input_region_adds == 1u);
-    assert(count_active_backdrops(&s) == (with_backdrops ? 2u : 0u));
-    const struct sb_zwlr_layer_surface_v1_listener *layer_listener = layer->listener;
-    layer_listener->configure(layer->listener_data, s.wl_layer_surf, 90u, 750u, 460u);
-    FakeProxy *frame = NULL;
-    if (with_backdrops) {
-        frame = as_fake(s.wl_dial_backdrop_frame);
-        assert(frame->iface == &wl_callback_interface);
-        const struct wl_callback_listener *frame_listener = frame->listener;
-        for (uint32_t i = 0u; i < 2u; i++) {
-            SbWlBackdrop *backdrop = &s.wl_backdrops[i];
-            send_backdrop_cfg(backdrop, 91u + i, 1920u, 1080u);
-            FakeProxy *surface = as_fake(backdrop->surf);
-            assert(surface->attached_buf == s.wl_backdrop_buf);
-            assert(surface->input_region && surface->input_region->input_region_adds == 0u);
-        }
-        if (present_frame) {
-            frame_listener->done(frame->listener_data, s.wl_dial_backdrop_frame, 1u);
-            for (uint32_t i = 0u; i < 2u; i++) {
-                FakeProxy *surface = as_fake(s.wl_backdrops[i].surf);
-                assert(!surface->input_region && surface->commits == 3u);
-            }
-            assert(!frame->alive && !s.wl_dial_backdrop_frame);
-            assert(wheel->input_region && wheel->input_region->input_region_adds == 1u);
-        }
-    } else {
-        assert(!s.wl_dial_backdrop_frame);
-    }
-    sb_sh_wl_destroy_surface_exts(&s);
-    assert(!frame || !frame->alive);
-    assert(!s.wl_dial_backdrop_frame);
-    wl_surface_destroy(s.wl_surf);
-    sb_sh_wl_outputs_destroy(&s);
-}
-
-static void test_dial_placement_on_narrow_output(void) {
-    const struct {
-        int32_t cursor_x;
-        int32_t margin_left;
-        int32_t cursor_offset;
-    } cases[] = {
-        { -639, -187, -187 },
-        { -420, -155,    0 },
-        { -220,   45,    0 },
-        {   -1,   77,  187 },
-    };
-    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        LinuxShell s;
-        init_shell(&s, 4u);
-        sb_sh_wl_output_add(&s, s.wl_reg, 10u, 4u);
-        sb_sh_wl_output_add(&s, s.wl_reg, 20u, 4u);
-        s.wl_surf = wl_compositor_create_surface(s.wl_comp);
-        s.ui_scale = 1.0f;
-        s.dial.panel = true;
-        s.dial.output_name = 20u;
-        s.dial.output = (SbDialBounds){ -640, 0, 640, 800 };
-        s.dial.frame = sb_dial_frame(cases[i].cursor_x, 400, -640, 0, 0, 800, s.ui_scale);
-        assert(sb_sh_wl_attach_layer_role(&s, 750, 460, false));
-        FakeProxy *layer = as_fake(s.wl_layer_surf);
-        assert(layer->output_arg == s.wl_outputs[1].proxy);
-        assert(layer->margin_left == cases[i].margin_left && layer->margin_top == 170);
-        assert(sb_dial_offset(s.dial.frame, cases[i].cursor_x, 400) == sb_dial_pack(cases[i].cursor_offset, 0));
-        sb_sh_wl_destroy_surface_exts(&s);
-        wl_surface_destroy(s.wl_surf);
-        sb_sh_wl_outputs_destroy(&s);
-    }
-}
-
 static void test_wl_data_device_offer_lifecycle(void) {
     LinuxShell s;
     static int dpy_tag = 0;
@@ -826,10 +713,6 @@ int main(void) {
     test_partial_and_total_timeout();
     test_closed_and_global_remove_and_hotplug();
     test_output_cap_and_partial_create_failure();
-    test_dial_layer(true, true);
-    test_dial_layer(true, false);
-    test_dial_layer(false, false);
-    test_dial_placement_on_narrow_output();
     test_wl_data_device_offer_lifecycle();
     printf("wayland_backdrop_linux_test: ok\n");
     return 0;

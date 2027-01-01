@@ -127,36 +127,11 @@ static void sb_sh_wl_out_scale(void *d, struct wl_output *o, int32_t factor) {
         }
     }
 }
-
-#ifdef WL_OUTPUT_NAME_SINCE_VERSION
-static void sb_sh_wl_out_name(void *d, struct wl_output *o, const char *name) {
-    LinuxShell *s = d;
-    for (uint32_t i = 0; i < SB_MAX_WL_OUTPUTS; ++i) {
-        if (s->wl_outputs[i].proxy == o) {
-            snprintf(s->wl_outputs[i].connector, sizeof(s->wl_outputs[i].connector), "%s", name);
-            return;
-        }
-    }
-}
-#endif
-
-#ifdef WL_OUTPUT_DESCRIPTION_SINCE_VERSION
-static void sb_sh_wl_out_description(void *d, struct wl_output *o, const char *description) {
-    (void)d; (void)o; (void)description;
-}
-#endif
-
 static const struct wl_output_listener sb_sh_wl_out_l = {
     .geometry = sb_sh_wl_out_geom,
     .mode     = sb_sh_wl_out_mode,
     .done     = sb_sh_wl_out_done,
     .scale    = sb_sh_wl_out_scale,
-#ifdef WL_OUTPUT_NAME_SINCE_VERSION
-    .name     = sb_sh_wl_out_name,
-#endif
-#ifdef WL_OUTPUT_DESCRIPTION_SINCE_VERSION
-    .description = sb_sh_wl_out_description,
-#endif
 };
 
 static void sb_sh_wl_output_release_proxy(struct wl_output *o) {
@@ -176,16 +151,11 @@ static void sb_sh_wl_output_add(LinuxShell *s, struct wl_registry *reg, uint32_t
         }
     }
     if (free_idx < 0) return;
-    uint32_t want = 3u;
-#ifdef WL_OUTPUT_NAME_SINCE_VERSION
-    want = WL_OUTPUT_NAME_SINCE_VERSION;
-#endif
-    struct wl_output *o = wl_registry_bind(reg, name, &wl_output_interface, ver < want ? ver : want);
+    struct wl_output *o = wl_registry_bind(reg, name, &wl_output_interface, ver < 3u ? ver : 3u);
     if (!o) return;
     s->wl_outputs[free_idx].name = name;
     s->wl_outputs[free_idx].proxy = o;
     s->wl_outputs[free_idx].scale = 1;
-    s->wl_outputs[free_idx].connector[0] = '\0';
     wl_output_add_listener(o, &sb_sh_wl_out_l, s);
 }
 
@@ -204,10 +174,6 @@ static void sb_sh_wl_output_remove(LinuxShell *s, uint32_t name) {
             s->wl_outputs[i].proxy = NULL;
             s->wl_outputs[i].name = 0u;
             s->wl_outputs[i].scale = 0;
-            if (s->dial.output_name == name) {
-                s->dial.anchored = false;
-                if (s->dial.panel) sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_BLUR, .t_ns = sb_sh_mono_ns() });
-            }
             sb_sh_wl_recompute_out_scale(s);
         }
     }
@@ -279,12 +245,6 @@ static bool sb_sh_wl_backdrop_create_one(
     b->configured = false;
     b->surf = wl_compositor_create_surface(s->wl_comp);
     if (!b->surf) { sb_sh_wl_backdrop_destroy_slot(s, b); return false; }
-    if (s->dial.panel) {
-        struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
-        if (!empty) { sb_sh_wl_backdrop_destroy_slot(s, b); return false; }
-        wl_surface_set_input_region(b->surf, empty);
-        wl_region_destroy(empty);
-    }
     b->viewport = sb_wp_viewporter_get_viewport(s->wl_viewporter, b->surf);
     if (!b->viewport) { sb_sh_wl_backdrop_destroy_slot(s, b); return false; }
     b->layer = sb_zwlr_layer_shell_v1_get_layer_surface(
@@ -348,30 +308,12 @@ static inline bool sb_sh_wl_finish_wait(LinuxShell *s) {
     }
     if (dropped) {
         sb_sh_wl_backdrop_maybe_free_buf(s);
-        if (s->wl_layer_surf && !s->dial.panel && s->wl_layer_shell_ver >= 4u) {
+        if (s->wl_layer_surf && s->wl_layer_shell_ver >= 4u) {
             sb_zwlr_layer_surface_v1_set_keyboard_interactivity(s->wl_layer_surf, SB_WLR_KBD_ON_DEMAND);
         }
     }
     return true;
 }
-
-static void sb_sh_wl_dial_backdrop_frame(void *d, struct wl_callback *callback, uint32_t time) {
-    (void)time;
-    LinuxShell *s = d;
-    wl_callback_destroy(callback);
-    s->wl_dial_backdrop_frame = NULL;
-    for (uint32_t i = 0u; i < SB_MAX_WL_OUTPUTS; i++) {
-        struct wl_surface *surface = s->wl_backdrops[i].surf;
-        if (!surface) continue;
-        wl_surface_set_input_region(surface, NULL);
-        wl_surface_commit(surface);
-    }
-    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
-}
-
-static const struct wl_callback_listener sb_sh_wl_dial_backdrop_frame_l = {
-    .done = sb_sh_wl_dial_backdrop_frame,
-};
 
 static void sb_sh_wl_layer_cfg(
     void *d, struct sb_zwlr_layer_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h
@@ -381,13 +323,6 @@ static void sb_sh_wl_layer_cfg(
     (void)w; (void)h;
     LinuxShell *s = (LinuxShell *)d;
     sb_zwlr_layer_surface_v1_ack_configure(ls, serial);
-    if (!s->configured && s->dial.panel && s->wl_backdrop_buf) {
-        // Stack the catchers below the wheel early, then arm click-away dismissal after its first frame.
-        s->wl_dial_backdrop_frame = wl_surface_frame(s->wl_surf);
-        if (s->wl_dial_backdrop_frame) {
-            wl_callback_add_listener(s->wl_dial_backdrop_frame, &sb_sh_wl_dial_backdrop_frame_l, s);
-        }
-    }
     s->configured = true;
 }
 
@@ -409,41 +344,13 @@ static const struct sb_zwlr_layer_surface_v1_listener sb_sh_wl_layer_l = {
 
 static bool sb_sh_wl_attach_layer_role(LinuxShell *s, int32_t lw, int32_t lh, bool want_backdrop) {
     bool has_backdrop = (want_backdrop && s->daemon_mode) ? sb_sh_wl_backdrop_create(s) : false;
-    struct wl_output *output = NULL;
-    if (s->dial.panel && s->dial.output_name) {
-        for (uint32_t i = 0; i < SB_MAX_WL_OUTPUTS; ++i) {
-            if (s->wl_outputs[i].name == s->dial.output_name) {
-                output = s->wl_outputs[i].proxy;
-                break;
-            }
-        }
-        if (!output) return false;
-    }
     s->wl_layer_surf = sb_zwlr_layer_shell_v1_get_layer_surface(
-        s->wl_layer_shell, s->wl_surf, output, SB_WLR_LAYER_OVERLAY, "switchblade");
+        s->wl_layer_shell, s->wl_surf, NULL, SB_WLR_LAYER_OVERLAY, "switchblade");
     if (!s->wl_layer_surf) {
         sb_sh_wl_backdrop_destroy(s);
         return false;
     }
     sb_zwlr_layer_surface_v1_add_listener(s->wl_layer_surf, &sb_sh_wl_layer_l, s);
-    if (s->dial.panel) {
-        sb_zwlr_layer_surface_v1_set_anchor(s->wl_layer_surf, SB_WLR_ANCHOR_TOP | SB_WLR_ANCHOR_LEFT);
-        // The anchor is relative to the full output. The cursor sample already accounts for struts.
-        sb_zwlr_layer_surface_v1_set_exclusive_zone(s->wl_layer_surf, -1);
-        sb_zwlr_layer_surface_v1_set_margin(s->wl_layer_surf,
-            (int32_t)lround(s->dial.frame.y - s->dial.output.y), 0, 0,
-            (int32_t)lround(s->dial.frame.x - s->dial.output.x));
-        sb_zwlr_layer_surface_v1_set_size(s->wl_layer_surf, (uint32_t)lw, (uint32_t)lh);
-        sb_zwlr_layer_surface_v1_set_keyboard_interactivity(s->wl_layer_surf, SB_WLR_KBD_EXCLUSIVE);
-        struct wl_region *input = wl_compositor_create_region(s->wl_comp);
-        if (input) {
-            int32_t r = (int32_t)ceil((double)SWITCHBLADE_DIAL_RADIUS * s->ui_scale);
-            wl_region_add(input, lw / 2 - r, lh / 2 - r, 2 * r, 2 * r);
-            wl_surface_set_input_region(s->wl_surf, input);
-            wl_region_destroy(input);
-        }
-        return true;
-    }
     sb_zwlr_layer_surface_v1_set_anchor(s->wl_layer_surf, 0u);
     sb_zwlr_layer_surface_v1_set_exclusive_zone(s->wl_layer_surf, 0);
     sb_zwlr_layer_surface_v1_set_margin(s->wl_layer_surf, 0, 0, 0, 0);
@@ -516,10 +423,6 @@ static inline void sb_sh_wl_destroy_surface_exts(LinuxShell *s) {
     sb_sh_wl_clip_on_blur(s);
     if (s->wl_ptr_surf && s->wl_ptr_surf == s->wl_surf) s->wl_ptr_surf = NULL;
     s->wl_ptr_down = false;
-    if (s->wl_dial_backdrop_frame) {
-        wl_callback_destroy(s->wl_dial_backdrop_frame);
-        s->wl_dial_backdrop_frame = NULL;
-    }
     // Destroy non-focusable LAYER_OVERLAY backdrops before unmapping the panel so compositors
     // like Hyprland do not hit-test a lingering backdrop during refocus and jump workspaces.
     sb_sh_wl_backdrop_destroy(s);

@@ -565,13 +565,11 @@ priv fn render_launcher(
     vs.settings_tabs.clear()
     vs.alias_rows.clear()
     vs.actions_open = st.overlay.actions.open
-    if !(st.dial.g.phase is DialPhase.Closed) {
-        render_dial(mut vs, st)
-        return ()
-    }
+    let dial_open = !(st.dial.g.phase is DialPhase.Closed)
     let t_s = t_ns.to_f64() / 1000000000.0
     let overlay_sheet = template_form_open(st) || script_output_open(st) || whats_new_open(st)
-    let (cur_w, cur_h, panel_moving) = if options.mode is ViewMode.Camera && !overlay_sheet {
+    let camera = options.mode is ViewMode.Camera && !dial_open
+    let (cur_w, cur_h, panel_moving) = if camera && !overlay_sheet {
         let (cw, ch) = app_panel_size(st)
         vs.frame_snap = options.headless || options.reduced_motion || t_s <= 0.0
         vs.any_active = false
@@ -581,12 +579,13 @@ priv fn render_launcher(
         vs.panel_h_t0_s = t_s
         (cw, ch, false)
     } else {
-        let (h, m) = view_drive_panel_height(mut vs, if overlay_sheet { PANEL_H } else { app_target_panel_height(st) }, options.expand_spring, options, t_s)
+        let target_h = if overlay_sheet || dial_open { PANEL_H } else { app_target_panel_height(st) }
+        let (h, m) = view_drive_panel_height(mut vs, target_h, options.expand_spring && !dial_open, options, t_s)
         (PANEL_W, h, m)
     }
     let full_clip = ui.Rect { x: 0.0, y: 0.0, w: cur_w, h: cur_h }
-    let eff_glass = if options.mode is ViewMode.Camera { st.panel.glass } else { st.panel.custom_theme.apply_glass(st.panel.glass) }
-    vs.th = if options.mode is ViewMode.Camera { Palette { mode: Theme.Dark, accent: st.overrides.accent } } else { app_effective_palette(st) }
+    let eff_glass = if camera { st.panel.glass } else { st.panel.custom_theme.apply_glass(st.panel.glass) }
+    vs.th = if camera { Palette { mode: Theme.Dark, accent: st.overrides.accent } } else { app_effective_palette(st) }
     vs.fade = 1.0
     vs.query_caret_x = st.input.query_caret_x
     vs.query_sel_x0 = st.input.query_sel_x0
@@ -598,6 +597,11 @@ priv fn render_launcher(
     let active_backdrop = panel_effective_backdrop(st.platform, st.panel.glass.backdrop, st.panel.glass_backdrop_applied)
     let backed = options.headless || (st.platform.is_windows() && (active_backdrop is GlassBackdrop.Auto | GlassBackdrop.None))
     view_emit_glass_card(mut vs, eff_glass, backed, panel_corner_radius(st.platform, active_backdrop), full_clip)
+    if dial_open {
+        vs.mode_search = .None
+        render_dial(mut vs, st)
+        return ()
+    }
     let (mode_a, _, mode_moving) = view_drive_mode_fade(mut vs, vs.frame_snap, t_s)
     if focused_compact(st) {
         if vs.widget_motion.ready { vs.widget_motion = WidgetMotion {} }
@@ -755,9 +759,7 @@ priv fn render_launcher(
             false
         }
         ViewMode.Settings => {
-            if st.panel.settings.page is SettingsPage.MouseLauncher { editor } {
-                render_dial_settings(mut vs, st, editor, full_clip)
-            } else if st.panel.settings.page is SettingsPage.Group { group, sel, scroll, .. } {
+            if st.panel.settings.page is SettingsPage.Group { group, sel, scroll, .. } {
                 render_settings_group_page(mut vs, settings_snapshot(st), group, sel, scroll, st.overlay.toast, full_clip, st.panel.glass)
             } else if settings_has_page(st) {
                 render_settings_page_view(mut vs, st.panel.settings.page, st.overlay.toast, full_clip, st.panel.glass)

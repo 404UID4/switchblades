@@ -567,8 +567,8 @@ static void test_portal_restart_and_session_closed(void) {
     pthread_mutex_destroy(&cl.mu);
 }
 
-static DBusMessage *make_shortcuts_changed(const char *session, const char *sid,
-                                             const char *trigger, bool include_trigger) {
+static void emit_shortcuts_changed(DBusConnection *c, const char *session,
+                                   const char *sid, const char *trigger, bool include_trigger) {
     DBusMessage *sig = dbus_message_new_signal(SB_PORTAL_OBJ_PATH, SB_PORTAL_GS_IFACE, "ShortcutsChanged");
     assert(sig != NULL);
     DBusMessageIter it, arr, st, sdict, sent, svar;
@@ -590,12 +590,6 @@ static DBusMessage *make_shortcuts_changed(const char *session, const char *sid,
     dbus_message_iter_close_container(&st, &sdict);
     dbus_message_iter_close_container(&arr, &st);
     dbus_message_iter_close_container(&it, &arr);
-    return sig;
-}
-
-static void emit_shortcuts_changed(DBusConnection *c, const char *session,
-                                   const char *sid, const char *trigger, bool include_trigger) {
-    DBusMessage *sig = make_shortcuts_changed(session, sid, trigger, include_trigger);
     dbus_connection_send(c, sig, NULL);
     dbus_connection_flush(c);
     dbus_message_unref(sig);
@@ -603,7 +597,7 @@ static void emit_shortcuts_changed(DBusConnection *c, const char *session,
 
 static void assert_trigger_eq(SbHotkeyMgr *mgr, const char *want) {
     uint8_t buf[256] = { 0 };
-    uint64_t n = sb_hk_portal_read_trigger(mgr, 1u, buf, sizeof(buf) - 1u);
+    uint64_t n = sb_hk_portal_read_summon_trigger(mgr, buf, sizeof(buf) - 1u);
     buf[n] = '\0';
     assert(n == strlen(want) && strcmp((const char *)buf, want) == 0);
 }
@@ -777,14 +771,12 @@ static void test_hyprland_portal_bind(void) {
 }
 
 #include "hotkeys_portal_custom_test_cases.h"
-#include "hotkeys_portal_dial_test_cases.h"
 
 int main(void) {
     assert(unsetenv("HYPRLAND_INSTANCE_SIGNATURE") == 0);
     assert(unsetenv("XDG_CURRENT_DESKTOP") == 0);
     test_stale_gen_suppressed();
     dbus_threads_init_default();
-    test_dial_portal_edges();
     test_bind_responses();
     test_portal_restart_and_session_closed();
     test_assigned_trigger_and_shortcuts_changed();

@@ -301,12 +301,6 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
             AbiCode { name: "SWITCHBLADE_MENU_AUDIO_READY", code: MENU_AUDIO_READY },
             AbiCode { name: "SWITCHBLADE_MENU_HOTKEY_STATUS", code: MENU_HOTKEY_STATUS },
             AbiCode { name: "SWITCHBLADE_MENU_EJECT_FAILED", code: MENU_EJECT_FAILED },
-            AbiCode { name: "SWITCHBLADE_MENU_DIAL_PRESS", code: DIAL_PRESS },
-            AbiCode { name: "SWITCHBLADE_MENU_DIAL_MOVE", code: DIAL_MOVE },
-            AbiCode { name: "SWITCHBLADE_MENU_DIAL_RELEASE", code: DIAL_RELEASE },
-            AbiCode { name: "SWITCHBLADE_MENU_DIAL_CANCEL", code: DIAL_CANCEL },
-            AbiCode { name: "SWITCHBLADE_MENU_DIAL_CALIBRATED", code: DIAL_CALIBRATED },
-            AbiCode { name: "SWITCHBLADE_MENU_DIAL_CALIBRATION_FAILED", code: DIAL_BIND_FAILED },
             AbiCode { name: "SWITCHBLADE_MENU_STORAGE_READY", code: MENU_STORAGE_READY },
             AbiCode { name: "SWITCHBLADE_MENU_PASTE_DISPATCHED", code: MENU_PASTE_DISPATCHED },
             AbiCode { name: "SWITCHBLADE_MENU_PASTE_PARTIAL", code: MENU_PASTE_PARTIAL },
@@ -361,6 +355,16 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
     }
 }
 
+test "switchblade_abi.h declares every switchblade_mac symbol the DesktopHost service binds" {
+    provide { std.sys.Host } {
+        let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        let host: str = std.sys.Fs.read_text("libs/switchblade_host/host.blood")?
+        let ops: Vec<AbiSignature> = abi_blood_signatures(host)
+        assert ops.len() == 197
+        for op in ops { assert abi.contains(" ${op.symbol}(") }
+    }
+}
+
 test "every switchblade_mac op agrees with its C prototype on arity and return kind" {
     provide { std.sys.Host } {
         let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
@@ -372,11 +376,10 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         let desktop_m: str = abi_read_host_mac("desktop", true)?
         let c_ops: Vec<AbiSignature> = abi_c_signatures(abi, "switchblade_mac_")
         let blood_ops: Vec<AbiSignature> = abi_blood_signatures(host)
-        assert blood_ops.len() == 199
+        assert blood_ops.len() == 197
         assert std.text.count(host, "= \"switchblade_mac_") == blood_ops.len()
         assert c_ops.len() == blood_ops.len()
         for i in 0..blood_ops.len() {
-            assert abi.contains(" ${blood_ops[i].symbol}(")
             assert all_mac_m.contains(" ${blood_ops[i].symbol}(")
         }
         assert abi_wire(c_ops) == abi_wire(blood_ops)
@@ -464,8 +467,6 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         assert desktop_m.contains("[NSApp setApplicationIconImage:img];")
         assert !desktop_m.contains("setIcon:")
         let shell_lin: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux.c")?
-        let bindings: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux_bindings.h")?
-        assert bindings.contains(" switchblade_mac_dial_bind(") && bindings.contains(" switchblade_mac_dial_panel(")
         let win_panel: str = std.sys.Fs.read_text("libs/switchblade_host/win/panel_win.c")?
         assert shell_lin.contains(" switchblade_mac_reset_panel_position(") && shell_lin.contains(" switchblade_mac_start_file_drag(")
         assert win_panel.contains(" switchblade_mac_reset_panel_position(") && win_panel.contains(" switchblade_mac_start_file_drag(") && win_panel.contains(" switchblade_mac_set_panel_resizable(")
@@ -500,7 +501,7 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
                 let rest = line[(at + 3)..line.len()]
                 let end = (try std.text.find(rest, "\"")).ok() ?? rest.len()
                 let sym = rest[0..end]
-                assert wh_lin.contains(" ${sym}(") || shell_lin.contains(" ${sym}(") || bindings.contains(" ${sym}(") || linux_c.contains(" ${sym}(")
+                assert wh_lin.contains(" ${sym}(") || shell_lin.contains(" ${sym}(") || linux_c.contains(" ${sym}(")
                 n_syms = n_syms + 1
             }
         }

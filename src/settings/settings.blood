@@ -4,9 +4,9 @@
 namespace switchblade
 
 @derive(Eq, Copy)
-pub enum SettingRow { LoginItem, MenuBarIcon, DockIcon, MeetingNotifications, MenuBarMeeting, MenuBarMeetingLead, MenuBarMeetingHideAfter, MenuBarMeetingHideTitles, MenuBarMeetingLinksOnly, SnippetsAutoExpand, RecordCalcHistory, DefaultCurrency, EmojiSkinTone, WindowGaps, AlmostMaximizeSize, WindowCycling, ScreenShare, ImportLauncher, FilesInSearch, FileIncludeFolders, FileIgnorePatterns, ScriptsScanPath, ClipInSearch, LabsHideRowTypes, LabsInlineGhost, Applications, Commands, Aliases, FallbackCommands, Appearance, Glass, Accent, UiScale, LabsFocusedSearch, Widgets, AppIcon, SummonHotkey, CmdTabSwitcher, CmdGraveSwitcher, Hyperkey, HotkeyToggleVisibility, ClipboardHistory, ClipEnterAction, LinkPreviews, ClipRetention, ClipMaxItems, ClipMaxBytes, ClipIgnoredApps, ClipIgnoredPatterns, ClipIgnoreSecrets, ClipEncrypt, ExtensionsFolder, OpenCodeEnabled, AiCommandsModel, OpenCodeUrl, OpenCodePassword, OpenCodeCliHint, Accessibility, Camera, Calendar, Contacts, NowPlaying, AutoUpdates, CheckUpdates, SendFeedback, LabsExpandMotion, GlassKnobs, GroupMeetings, GroupWindowManagement, GroupPermissions, GroupUpdates, GroupMore, GroupIndexing, GroupLimits, GroupGlassMotion, MouseLauncher }
+pub enum SettingRow { LoginItem, MenuBarIcon, DockIcon, MeetingNotifications, MenuBarMeeting, MenuBarMeetingLead, MenuBarMeetingHideAfter, MenuBarMeetingHideTitles, MenuBarMeetingLinksOnly, SnippetsAutoExpand, RecordCalcHistory, DefaultCurrency, EmojiSkinTone, WindowGaps, AlmostMaximizeSize, WindowCycling, ScreenShare, ImportLauncher, FilesInSearch, FileIncludeFolders, FileIgnorePatterns, ScriptsScanPath, ClipInSearch, LabsHideRowTypes, LabsInlineGhost, Applications, Commands, Aliases, FallbackCommands, Appearance, Glass, Accent, UiScale, LabsFocusedSearch, Widgets, AppIcon, SummonHotkey, CmdTabSwitcher, CmdGraveSwitcher, Hyperkey, HotkeyToggleVisibility, ClipboardHistory, ClipEnterAction, LinkPreviews, ClipRetention, ClipMaxItems, ClipMaxBytes, ClipIgnoredApps, ClipIgnoredPatterns, ClipIgnoreSecrets, ClipEncrypt, ExtensionsFolder, OpenCodeEnabled, AiCommandsModel, OpenCodeUrl, OpenCodePassword, OpenCodeCliHint, Accessibility, Camera, Calendar, Contacts, NowPlaying, AutoUpdates, CheckUpdates, SendFeedback, LabsExpandMotion, GlassKnobs, GroupMeetings, GroupWindowManagement, GroupPermissions, GroupUpdates, GroupMore, GroupIndexing, GroupLimits, GroupGlassMotion }
 
-priv const SETTING_ROW_COUNT: u64 = 76
+priv const SETTING_ROW_COUNT: u64 = 75
 
 pub struct SettingMeta {
     pub row: SettingRow
@@ -45,7 +45,6 @@ pub fn SettingRow.meta(r: SettingRow) -> SettingMeta {
         .CmdGraveSwitcher => SettingMeta { row: SettingRow.CmdGraveSwitcher, support: PlatformSupport.MacOnly, slug: "cmd_grave_switcher", title: "Also Replace ⌘` Switcher", symbol: "macwindow.on.rectangle", section: SettingsSection.Hotkeys, keywords: "cmd grave backtick tilde command window switcher same app next window replace hotkeys", linux_keywords: "", cycles: false }
         .Hyperkey => SettingMeta { row: SettingRow.Hyperkey, support: PlatformSupport.MacAndWindows, slug: "hyperkey", title: "Hyperkey", symbol: "capslock", section: SettingsSection.Hotkeys, keywords: "hyper key caps lock capslock control option command modifier remap chord escape hotkeys", linux_keywords: "", cycles: false }
         .HotkeyToggleVisibility => SettingMeta { row: SettingRow.HotkeyToggleVisibility, support: PlatformSupport.MacOnly, slug: "hotkey_toggle_visibility", title: "Toggle App Visibility", symbol: "eye.slash", section: SettingsSection.Hotkeys, keywords: "toggle visibility hide app hotkey shortcut frontmost again press show peek raycast hotkeys", linux_keywords: "", cycles: false }
-        .MouseLauncher => SettingMeta { row: SettingRow.MouseLauncher, support: PlatformSupport.All, slug: "mouse_launcher", title: "Mouse Dial", symbol: "cursorarrow.rays", section: SettingsSection.General, keywords: "mouse launcher radial dial wheel gesture middle side button favorites skin", linux_keywords: "", cycles: false }
         .WindowGaps => SettingMeta { row: SettingRow.WindowGaps, support: PlatformSupport.All, slug: "window_gaps", title: "Window Gaps", symbol: "rectangle.split.2x1", section: SettingsSection.General, keywords: "window gaps tile tiling snap margin padding spacing border general", linux_keywords: "", cycles: true }
         .AlmostMaximizeSize => SettingMeta { row: SettingRow.AlmostMaximizeSize, support: PlatformSupport.All, slug: "almost_maximize_size", title: "Almost Maximize Size", symbol: "rectangle.inset.filled", section: SettingsSection.General, keywords: "window almost maximize size percent percentage 60 70 80 90 resize tile snap general", linux_keywords: "", cycles: true }
         .WindowCycling => SettingMeta { row: SettingRow.WindowCycling, support: PlatformSupport.All, slug: "window_cycling", title: "Half-Window Cycling", symbol: "arrow.left.arrow.right", section: SettingsSection.General, keywords: "window cycling cycle half halves displays monitors sizes repeat tile tiling snap general", linux_keywords: "", cycles: true }
@@ -102,7 +101,7 @@ pub fn SettingRow.meta(r: SettingRow) -> SettingMeta {
 }
 
 /// Every row in list order: grouped by tab, and within a tab the everyday choices first.
-priv const SETTING_ROWS: [SettingRow; 76] = [
+priv const SETTING_ROWS: [SettingRow; 75] = [
     SettingRow.LoginItem, SettingRow.MenuBarIcon, SettingRow.GroupMeetings, SettingRow.MeetingNotifications,
     SettingRow.MenuBarMeeting, SettingRow.MenuBarMeetingLead, SettingRow.MenuBarMeetingHideAfter,
     SettingRow.MenuBarMeetingHideTitles, SettingRow.MenuBarMeetingLinksOnly, SettingRow.SnippetsAutoExpand,
@@ -111,7 +110,6 @@ priv const SETTING_ROWS: [SettingRow; 76] = [
     SettingRow.Accessibility, SettingRow.Camera, SettingRow.Calendar, SettingRow.Contacts, SettingRow.NowPlaying,
     SettingRow.AutoUpdates, SettingRow.CheckUpdates, SettingRow.SendFeedback, SettingRow.DockIcon,
     SettingRow.RecordCalcHistory, SettingRow.DefaultCurrency, SettingRow.EmojiSkinTone, SettingRow.ImportLauncher,
-    SettingRow.MouseLauncher,
     SettingRow.FilesInSearch, SettingRow.ClipInSearch, SettingRow.Applications, SettingRow.Commands, SettingRow.Aliases,
     SettingRow.FallbackCommands, SettingRow.GroupIndexing, SettingRow.FileIncludeFolders, SettingRow.FileIgnorePatterns,
     SettingRow.ScriptsScanPath, SettingRow.LabsHideRowTypes, SettingRow.LabsInlineGhost,
@@ -349,7 +347,6 @@ pub struct SettingsSnapshot {
     pub glass_backdrop: str = ""
     pub knobs_open: bool
     pub summon_hotkey: str = "⌘ Space"
-    pub mouse_launcher: str = "Off"
     pub summon_registered: bool = true
     pub summon_hyprland: bool = false
     pub login_item: bool = false
@@ -458,7 +455,6 @@ priv fn settings_snapshot(st: LauncherState) -> SettingsSnapshot {
         glass_backdrop: if st.platform.is_windows() { glass_backdrop_name(st.panel.glass.backdrop) } else { "" },
         knobs_open: st.panel.knobs_open,
         summon_hotkey: summon_hotkey_settings_label(st),
-        mouse_launcher: dial_button_title(st.dial_config.button),
         summon_registered: st.panel.active_hotkey_registered,
         summon_hyprland: st.panel.summon_hyprland,
         login_item: st.panel.login_item_enabled,
@@ -789,3 +785,4 @@ priv fn app_settings_request_perm(mut st: LauncherState, host: HostHandle, kind:
         st.dirty = true
     }
 }
+

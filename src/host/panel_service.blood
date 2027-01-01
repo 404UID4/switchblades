@@ -15,7 +15,6 @@ pub service Panel {
     fn start_drag(host: HostHandle) -> bool
     fn start_file_drag(host: HostHandle, path: str) -> bool
     fn reset_position(host: HostHandle) -> bool
-    fn dial_panel(host: HostHandle, enabled: bool) -> bool
     fn present_icons(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, flags: u64)
     fn present_diag(host: HostHandle) -> str
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool
@@ -92,10 +91,6 @@ pub layer Panel.Live: Panel needs { ui.WindowHost, switchblade_host.DesktopHost 
 
     fn reset_position(host: HostHandle) -> bool {
         host.raw != 0 && switchblade_host.DesktopHost.reset_panel_position(host.raw) != 0
-    }
-
-    fn dial_panel(host: HostHandle, enabled: bool) -> bool {
-        host.raw != 0 && switchblade_host.DesktopHost.dial_panel(host.raw, if enabled { 1 } else { 0 }) != 0
     }
 
     fn present_icons(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, flags: u64) {

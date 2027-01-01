@@ -254,9 +254,9 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
     let was_actions = st.overlay.actions.open
     let was_card_none = st.overlay.card is PanelCard.None
     let kind = host_event_kind(ev)
-    if dial_event(mut st, mut vs, host, ev, kind, latest_t) { return () }
     if st.rt.stale_actions_in_batch && (kind is HostEventKind.Key | HostEventKind.Text |
         HostEventKind.Down | HostEventKind.Scroll | HostEventKind.Move) { return () }
+    if !(st.dial.g.phase is DialPhase.Closed) && dial_event(mut st, mut vs, host, ev, kind, latest_t) { return () }
     if !st.rt.stale_actions_in_batch && (kind is HostEventKind.Down | HostEventKind.Blur | HostEventKind.Key | HostEventKind.Text | HostEventKind.Commit) {
         vs.audio_scrub = .None
         vs.file_drag = .None
@@ -555,13 +555,9 @@ priv fn app_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewSta
 
 priv fn app_next_wait_ms(st: LauncherState, vs: LauncherViewState) -> u64 needs { std.sys.Clock } {
     let has_toast = st.overlay.toast_until_ns > 0 && st.overlay.toast.len() > 0
-    if st.dial.g.phase is DialPhase.Pending | DialPhase.Closing { return 8 }
-    let now_ns = std.sys.Clock.now()
     let wall_ns = std.sys.Clock.wall().ns
     let activity = WaitActivity { any_active: vs.any_active, has_toast, wall_subsec_ms: wall_subsec_ms(wall_ns) }
-    let wait_ms = app_wait_ms_for(st, activity, wall_ns / 1_000_000_000, now_ns)
-    if st.dial.hold is .Some(h) { return std.num.min(wait_ms, std.num.max(1, h.remaining_ms(st.dial_config.hold_ms, now_ns))) }
-    wait_ms
+    app_wait_ms_for(st, activity, wall_ns / 1_000_000_000, std.sys.Clock.now())
 }
 
 /// Keep one owner of scan scheduling across the normal and resident dev loops.
@@ -604,7 +600,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
         if st.headless && !st.rt.headless_daemon && ev.t_ns > 0 { latest_t = ev.t_ns }
         app_dispatch_event(mut st, mut vs, host, ev, latest_t)
     }
-    dial_update(mut st, mut vs, host, latest_t)
+    if !(st.dial.g.phase is DialPhase.Closed) { dial_update(mut st, mut vs, host, latest_t) }
     if st.mode is ViewMode.Onboarding {
         if st.visible { app_onboarding_tick(mut st, host, latest_t) }
     } else if app_wants_ax_watch(st) && app_sync_ax_trust(mut st, host, latest_t) && st.panel.ax_trusted {
@@ -662,8 +658,6 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
 
 /// Release application resources; a schema reset retains the native panel and control socket.
 pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc } {
-    if st.dial.bound != 0 { let _ = Input.dial_bind(host, 0) }
-    dial_detach(mut st, host)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     if st.mode is ViewMode.Scratchpad || st.live.scratchpad.dirty { app_scratchpad_leave(mut st, host) }
     app_plugin_hooks_close_all(mut st, host)

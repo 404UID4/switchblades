@@ -329,7 +329,7 @@ static inline bool sbw_dw_render_utf16(const WCHAR *text, uint32_t tlen, const W
     props.min_level = SBW_D2D_FEATURE_DEFAULT;
     if (FAILED(SBW_DW_CALL(d2d, 13, SbwDwCreateWicTargetFn, bmp, &props, &rt)) || !rt) goto done;
     SBW_DW_CALL(rt, 34, SbwDwSetTextAaFn, SBW_D2D_TEXT_AA_GRAYSCALE);
-    ((SbwDwBeginDrawFn)SBW_DW_VT(rt)[48])(rt);
+    SBW_DW_CALL(rt, 48, SbwDwBeginDrawFn);
     SbwD2DColorF clear = { 0.0f, 0.0f, 0.0f, 0.0f };
     SBW_DW_CALL(rt, 47, SbwDwClearFn, &clear);
     SbwD2DColorF white = { 1.0f, 1.0f, 1.0f, 1.0f };

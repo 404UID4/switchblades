@@ -74,7 +74,6 @@ priv layer CountingBytesStore: Store needs { std.sys.Fs, switchblade_host.Deskto
 }
 
 priv layer PeekThumbPanel: Panel needs { PeekTestCtl } {
-    fn dial_panel(_host: HostHandle, enabled: bool) -> bool { !enabled }
     fn set_visible(_host: HostHandle, _visible: bool) {}
     fn set_window_level(_host: HostHandle, _level: ui.WindowLevel) -> bool { false }
     fn set_height(_host: HostHandle, _h_pt: u64, _sync_tx: bool) {}

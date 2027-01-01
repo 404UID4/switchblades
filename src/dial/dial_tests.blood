@@ -5,13 +5,12 @@ priv fn dial_fixture() -> LauncherState {
     let st = test_launcher(.Root, true)
     st.platform = .Linux
     st.catalog.cmds = builtin_commands_for(st.platform)
-    st.dial.bound = 1
-    st.dial_config.button = 1
+    st.overrides.hotkeys = [UserHotkey { key: cmd_slug(SystemAction.OpenMouseDial), mac_keycode: 2, mods: MOD_ALT, label: "⌥D" }]
     st
 }
 
-priv fn dial_test_event(mut st: LauncherState, mut vs: LauncherViewState, kind: u32, a: i32, b: i32, serial: u32, ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let event = ui.HostEvent { kind, a, b, mods: serial, t_ns: ns }
+priv fn dial_test_event(mut st: LauncherState, mut vs: LauncherViewState, kind: u32, a: i32, b: i32, mods: u32, ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let event = ui.HostEvent { kind, a, b, mods, t_ns: ns }
     app_dispatch_event(mut st, mut vs, HostHandle { raw: 0 }, event, ns)
 }
 
@@ -58,47 +57,47 @@ test "Mouse Dial has eight continuous sectors and three reachable actions in eve
     }
 }
 
-test "Mouse Dial quick tap, clamped press and unmatched releases cannot select an item" {
-    let g = DialGesture { phase: .Pending, down_ns: 1000, serial: 5, origin_x: 90.0 }
-    let m = DialMetrics {}
-    g.point(DialMotion {}, m, 90.0, 0.0)
-    assert g.release(4, 1001) == DialOutcome.Keep && g.serial == 5
-    assert g.release(5, 1002) == DialOutcome.Keep && g.phase == DialPhase.Wheel
-    assert g.slot is .None
-    assert g.release(5, 1003) == DialOutcome.Keep
-    g.local_down()
-    g.point(DialMotion {}, m, 89.0, 0.0)
-    assert g.release(0, 1100) == DialOutcome.Commit
-    g = DialGesture { phase: .Pending, down_ns: 5, serial: 1 }
-    assert g.release(1, 5 + DIAL_DEDICATED_TAP_NS) == DialOutcome.Cancel
-    assert g.release(1, 6 + DIAL_DEDICATED_TAP_NS) == DialOutcome.Keep
-    g = DialGesture { phase: .Pending, down_ns: 5, serial: 3 }
-    g.point(DialMotion {}, m, 220.0, 0.0)
-    assert g.release(3, 9) == DialOutcome.Cancel
-    assert dial_signed(65535) == -1.0 && dial_signed(32768) == -32768.0
+test "A shortcut tap, initial hover, small motion and unmatched releases never run a tool" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+        assert st.dial.g.hold_mods == MOD_ALT
+        dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 2)
+        dial_test_event(mut st, mut vs, 3, 4610, 3050, 0, 3)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 4)
+        dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 5)
+        assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
+        assert st.dial.g.hold_mods == 0 && st.live.timers.items.len() == 0
+        // Shift can take ownership again while the wheel is focused.
+        dial_test_event(mut st, mut vs, 14, 0, 0, MOD_SHIFT, 6)
+        dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 7)
+        dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 8)
+        dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 9)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 10)
+        assert !st.visible && st.live.timers.items.len() == 0
+    }
 }
 
-test "Mouse Dial commits one timer for a rapid gesture and ignores duplicate releases" {
-    provide { std.sys.Host } {
-        provide { AppTest } {
-            let st = dial_fixture()
-            let vs = LauncherViewState.new()
-            let host = HostHandle { raw: 0 }
-            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 11, 1)
-            let at: i32 = -40 * 65536 + 65446
-            dial_test_event(mut st, mut vs, 9, DIAL_MOVE, at, 11, 2)
-            assert st.dial.g.slot == .Some(6)
-            assert st.live.timers.items.len() == 0
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, at, 11, 3)
-            assert st.dial.g.phase == DialPhase.Closing
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, at, 11, 4)
-            dial_update(mut st, mut vs, host, 500_000_000)
-            assert st.dial.g.phase == DialPhase.Closed
-            assert st.live.timers.items.len() == 1
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, at, 11, 600_000_000)
-            dial_update(mut st, mut vs, host, 800_000_000)
-            assert st.live.timers.items.len() == 1
-        }
+test "Holding the configured shortcut commits once on modifier release" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.visible = false
+        for t in [1u64, 2u64] { dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, t) }
+        assert st.visible && st.dial.g.hold_mods == MOD_ALT
+        dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 3)
+        dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 4)
+        assert st.dial.g.slot == .Some(6) && st.live.timers.items.len() == 0
+        dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT, 5)
+        assert st.dial.g.phase == DialPhase.Wheel
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 6)
+        assert st.dial.g.phase == DialPhase.Closing
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 7)
+        dial_update(mut st, mut vs, host, 500_000_000)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 600_000_000)
+        assert st.dial.g.phase == DialPhase.Closed && st.live.timers.items.len() == 1
     }
 }
 
@@ -108,13 +107,13 @@ test "Mouse Dial typing disarms a held press and a changed result never executes
             let st = dial_fixture()
             let vs = LauncherViewState.new()
             let host = HostHandle { raw: 0 }
-            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 42, 100)
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
             for ch: u32 in "clipboard".chars() {
                 dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 110)
             }
-            assert st.dial.query == "clipboard" && st.dial.g.serial == 0
+            assert st.dial.query == "clipboard" && st.dial.g.hold_mods == 0
             assert st.dial.items[0].primary.title == "Clipboard"
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 42, 120)
+            dial_test_event(mut st, mut vs, 14, 0, 0, 0, 120)
             assert st.dial.g.phase == DialPhase.Wheel
             dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 140)
             assert st.dial.g.phase == DialPhase.Closing
@@ -131,11 +130,12 @@ test "Mouse Dial cancellation, tap, primary and outer action use the panel event
             let host = HostHandle { raw: 0 }
             let st = dial_fixture()
             let vs = LauncherViewState.new()
-            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 41, 100)
-            dial_test_event(mut st, mut vs, 9, DIAL_CANCEL, 0, 41, 102)
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
+            dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 102)
             assert !st.visible && st.dial.g.phase == DialPhase.Closed
-            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 42, 120)
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 42, 130)
+            app_begin_event_batch(mut st)
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 120)
+            dial_test_event(mut st, mut vs, 14, 0, 0, 0, 130)
             assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
             dial_test_event(mut st, mut vs, 3, 6640, 2240, 0, 160)
             assert st.dial.g.slot == .Some(0)
@@ -149,22 +149,18 @@ test "Mouse Dial cancellation, tap, primary and outer action use the panel event
     }
 }
 
-test "Mouse Dial keyboard navigation, typing, blur and a second press each retain one owner" {
+test "Mouse Dial keyboard navigation, typing, blur and a late release each retain one owner" {
     provide { std.sys.Host, AppTest } {
         let st = dial_fixture()
         let vs = LauncherViewState.new()
         let host = HostHandle { raw: 0 }
-        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 1, 1)
-        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 1, 2)
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 2)
         assert st.dial.g.phase == DialPhase.Wheel
         assert app_footer_announcement(mut st).contains("arrow keys")
         assert app_footer_announcement(mut st).is_empty()
-        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 2, 3)
-        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, 0, 1, 4)
-        assert st.dial.g.serial == 2
         st.panel.reduced_motion = true
-        st.dirty = false
-        dial_update(mut st, mut vs, host, 3 + DIAL_DEDICATED_TAP_NS)
+        dial_update(mut st, mut vs, host, 150000000)
         assert st.dirty && st.dial.g.phase == DialPhase.Wheel && st.dial.motion.opening.x == 1.0
         dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 200000001)
         dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 200000002)
@@ -178,7 +174,7 @@ test "Mouse Dial keyboard navigation, typing, blur and a second press each retai
         dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, 0, 200000006)
         assert st.query == "paste dec" && st.dial.query == st.query
         dial_test_event(mut st, mut vs, 12, 0, 0, 0, 200000007)
-        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 2, 200000008)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 200000008)
         assert !st.visible && st.dial.g.phase == DialPhase.Closed && st.live.timers.items.len() == 0
     }
 }
@@ -188,12 +184,13 @@ test "Mouse Dial refuses a changed assignment and Escape interrupts the closing 
         let host = HostHandle { raw: 0 }
         let st = dial_fixture()
         let vs = LauncherViewState.new()
-        for serial in [30u32, 31u32] {
-            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, serial, 10)
-            let at: i32 = -90 * 65536 + 40
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, at, serial, 15)
+        for escape in [true, false] {
+            app_begin_event_batch(mut st)
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 10)
+            dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 12)
+            dial_test_event(mut st, mut vs, 5, 6640, 2240, 0, 15)
             assert st.dial.g.phase == DialPhase.Closing
-            if serial == 30 {
+            if escape {
                 dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 20)
             } else {
                 dial_assign(mut st.dial_config, 0, 0, "cmd:does_not_exist")

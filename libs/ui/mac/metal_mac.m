@@ -36,7 +36,6 @@
 #include <dispatch/dispatch.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
-#include "../dial_label.h"
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
@@ -2899,28 +2898,7 @@ static const AtlasEntry *lookup_or_raster_icon(
         CGContextSetAllowsAntialiasing(ctx, true);
         CGContextSetShouldAntialias(ctx, true);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        SbDialLabel label;
-        if (sb_dial_label(bytes, len, &label)) {
-            CTFontRef face = CTFontCreateUIFontForLanguage(weight >= 2 ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem,
-                                                           ph * label.relative_size, NULL);
-            if (face) {
-                NSDictionary *attrs = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)face,
-                                         (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES };
-                NSAttributedString *text = [[NSAttributedString alloc] initWithString:[str substringFromIndex:10] attributes:attrs];
-                CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
-                if (line) {
-                    CGRect ink = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
-                    CGFloat fit = fmin(1.0, pw * 0.92 / fmax(ink.size.width, 1.0));
-                    CGContextTranslateCTM(ctx, 0.5 * pw, 0.5 * ph);
-                    CGContextRotateCTM(ctx, -label.radians);
-                    CGContextScaleCTM(ctx, fit, fit);
-                    CGContextSetTextPosition(ctx, -CGRectGetMidX(ink), -CGRectGetMidY(ink));
-                    CTLineDraw(line, ctx);
-                    CFRelease(line);
-                }
-                CFRelease(face);
-            }
-        } else if ([str hasPrefix:@"sb."]) {
+        if ([str hasPrefix:@"sb."]) {
             if (!switchblade_draw_custom_icon(str.UTF8String, ctx, pw, ph)) {
                 CGContextRelease(ctx);
                 CGColorSpaceRelease(cs);

@@ -14,7 +14,7 @@ commands:
   commands                      list view, command, and Settings tab IDs as JSON
   toast <message> [--reveal]    set status toast text
   logs [--limit N] [--clear]    tail in-memory diagnostic ring buffer
-  dial                          show the mouse dial at the pointer
+  dial                          show Mouse Dial in the launcher
   show | hide | quit            show/hide panel or cleanly stop daemon
   pin [toggle|on|off]           toggle or set dev blur-pin state
   reload [path.dylib]           synchronously swap the resident dev generation

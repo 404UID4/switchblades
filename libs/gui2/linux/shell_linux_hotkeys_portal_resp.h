@@ -5,11 +5,9 @@ typedef struct {
     uint64_t create_deadline;
     uint64_t create_gen;
     bool     create_has_summon;
-    bool     create_has_dial;
     char     bind_req[256];
     uint64_t bind_gen;
     bool     bind_has_summon;
-    bool     bind_has_dial;
 } SbHkPortalPending;
 
 typedef struct {
@@ -24,7 +22,6 @@ static inline void sb_hk_portal_add_matches(const SbDBusApi *a, SbDBusConn *conn
     static const char *const rules[] = {
         "type='signal',interface='" SB_PORTAL_REQ_IFACE "',member='Response'",
         "type='signal',interface='" SB_PORTAL_GS_IFACE "',member='Activated'",
-        "type='signal',interface='" SB_PORTAL_GS_IFACE "',member='Deactivated'",
         "type='signal',interface='" SB_PORTAL_GS_IFACE "',member='ShortcutsChanged'",
         "type='signal',interface='" SB_PORTAL_SES_IFACE "',member='Closed'",
         "type='signal',sender='" SB_DBUS_IFACE "',interface='" SB_DBUS_IFACE
@@ -85,12 +82,9 @@ static inline bool sb_hk_portal_handle_lifecycle(const SbDBusApi *a, SbDBusMsg *
     return false;
 }
 
-static inline bool sb_hk_portal_has_id(const SbHkPortalEntry *entries, uint32_t count, uint32_t id) {
-    for (uint32_t i = 0u; i < count; i++) if (entries[i].id == id) return true;
-    return false;
-}
 static inline bool sb_hk_portal_has_summon(const SbHkPortalEntry *entries, uint32_t count) {
-    return sb_hk_portal_has_id(entries, count, 1u);
+    for (uint32_t i = 0u; i < count; i++) if (entries[i].id == 1u) return true;
+    return false;
 }
 
 typedef struct {
@@ -230,31 +224,7 @@ static inline void sb_hk_portal_emit_status(SbHkPortal *p, uint64_t gen, uint32_
     sb_hk_portal_emit_status_ex(p, gen, id, bound, NULL);
 }
 
-// KDE uses QKeySequence::NativeText, which localizes modifier names. Accept a single F9
-// chord with two modifier labels, then require the same label after assignment. The physical
-// button trial proves that this label really refers to the chord installed in KWin.
-static inline bool sb_hk_portal_dial_trigger(const char *trigger) {
-    const char *first = strchr(trigger, '+');
-    if (!first || first == trigger || strchr(trigger, ',')) return false;
-    const char *second = strchr(first + 1, '+');
-    if (!second || second == first + 1) return false;
-    const char *key = second + 1;
-    while (sb_hk_portal_is_space(*key)) ++key;
-    return strcmp(key, "F9") == 0;
-}
-
-static inline void sb_hk_portal_dial_status(SbHkPortal *p, uint64_t gen, const char *trigger) {
-    bool bound = false;
-    pthread_mutex_lock(&p->mu);
-    if (!p->stop && p->gen == gen && sb_hk_portal_dial_trigger(trigger)) {
-        if (!p->dial_trigger[0]) snprintf(p->dial_trigger, sizeof(p->dial_trigger), "%s", trigger);
-        bound = strcmp(p->dial_trigger, trigger) == 0;
-    }
-    pthread_mutex_unlock(&p->mu);
-    sb_hk_portal_emit_status(p, gen, SB_HK_DIAL_ID, bound);
-}
-
-// Update the stored desktop-assigned trigger for a custom hotkey while holding p->mu.
+// Update the stored desktop-assigned trigger for a custom hotkey (id != 1) while holding p->mu.
 // Returns true iff the stored entry was added, changed, or removed.
 static inline bool sb_hk_portal_set_assigned_locked(SbHkPortal *p, uint32_t id, const char *trigger) {
     char trimmed[256] = { 0 };
@@ -290,7 +260,7 @@ static inline void sb_hk_portal_prune_assigned_locked(SbHkPortal *p) {
 
 static inline void sb_hk_portal_emit_custom_status(SbHkPortal *p, uint64_t gen, uint32_t id,
                                                    bool bound, const char *trigger) {
-    if (id <= 1u || id == SB_HK_DIAL_ID) return;
+    if (id <= 1u) return;
     SbHkPortalStatusFn fn = NULL;
     void *ctx = NULL;
     pthread_mutex_lock(&p->mu);
@@ -330,8 +300,7 @@ static inline uint32_t sb_hk_portal_snap_custom_ids(SbHkPortal *p, uint64_t gen,
     pthread_mutex_lock(&p->mu);
     if (!p->stop && p->gen == gen) {
         for (uint32_t i = 0u; i < p->n_desired && n < cap; i++) {
-            uint32_t id = p->desired[i].id;
-            if (id > 1u && id != SB_HK_DIAL_ID) out[n++] = id;
+            if (p->desired[i].id > 1u) out[n++] = p->desired[i].id;
         }
     }
     pthread_mutex_unlock(&p->mu);
@@ -502,11 +471,6 @@ static inline void sb_hk_portal_handle_bind_resp(SbHkPortal *p, SbDBusMsg *msg,
     bool summon_ok = sb_hk_portal_bind_resp_ok(a, msg, 1u, &code, trig, sizeof(trig));
     if (code != 0u) ev->bind_failed = true;
     if (pend->bind_has_summon) sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, summon_ok, trig);
-    if (pend->bind_has_dial) {
-        uint32_t dial_code;
-        bool dial_ok = code == 0u && sb_hk_portal_bind_resp_ok(a, msg, SB_HK_DIAL_ID, &dial_code, trig, sizeof(trig));
-        sb_hk_portal_dial_status(p, pend->bind_gen, dial_ok ? trig : "");
-    }
     if (code != 0u) {
         sb_hk_portal_clear_custom_assigned(p, pend->bind_gen);
         return;
@@ -535,17 +499,18 @@ static inline bool sb_hk_portal_handle_shortcuts_changed(SbHkPortal *p, SbDBusMs
     a->iter_get_basic(&it, &sh);
     if (!sh || strcmp(sh, session_path) != 0) return true;
     if (!a->iter_next(&it) || a->iter_get_arg_type(&it) != SB_DBUS_TYPE_ARRAY) return true;
-    bool has_trig = false;
-    char trig[256] = { 0 };
-    if (pend->bind_has_summon && sb_hk_portal_find_shortcut(a, &it, 1u, &has_trig, trig, sizeof(trig))) {
-        sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, sb_hk_portal_trigger_bound(has_trig, trig), trig);
-    }
-    if (pend->bind_has_dial && sb_hk_portal_find_shortcut(a, &it, SB_HK_DIAL_ID, &has_trig, trig, sizeof(trig))) {
-        sb_hk_portal_dial_status(p, pend->bind_gen, trig);
+    if (pend->bind_has_summon) {
+        bool has_trig = false;
+        char trig[256] = { 0 };
+        if (sb_hk_portal_find_shortcut(a, &it, 1u, &has_trig, trig, sizeof(trig))) {
+            sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, sb_hk_portal_trigger_bound(has_trig, trig), trig);
+        }
     }
     uint32_t ids[SB_HK_MAX_SLOTS];
     uint32_t n = sb_hk_portal_snap_custom_ids(p, pend->bind_gen, ids, SB_HK_MAX_SLOTS);
     for (uint32_t i = 0u; i < n; i++) {
+        bool has_trig = false;
+        char trig[256] = { 0 };
         if (sb_hk_portal_find_shortcut(a, &it, ids[i], &has_trig, trig, sizeof(trig))) {
             sb_hk_portal_emit_custom_status(p, pend->bind_gen, ids[i],
                                             sb_hk_portal_trigger_bound(has_trig, trig), trig);

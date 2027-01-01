@@ -1,66 +1,19 @@
-/// Mouse Dial session lifecycle and action dispatch.
+/// Mouse Dial shares the launcher panel and dispatches through Root.
 namespace switchblade
 
-priv fn dial_sync_binding(mut st: LauncherState, host: HostHandle) needs { Input } {
-    let want = st.dial_config.button
-    if !st.is_live() || st.dial.bound == want { return () }
-    let result = Input.dial_bind(host, want)
-    st.dial.bound = want
-    st.dial.status = if want == 0 { "Off" }
-        else if want == DIAL_BUTTON_LEFT_HOLD && result == 0 && st.platform is Platform.Linux { "Left Hold unavailable · Check desktop support" }
-        else if want == DIAL_BUTTON_LEFT_HOLD && result == 2 { "Connecting to KWin…" }
-        else if result == 2 { "Hold and move to test the binding" }
-        else if result == 1 { "Ready" }
-        else { "Unavailable. Use Open Mouse Dial." }
-    st.dirty = true
-}
-
-priv fn dial_clear(mut st: LauncherState) {
-    st.dial = DialSession { bound: st.dial.bound, status: st.dial.status.clone() }
-}
-
-priv fn dial_detach(mut st: LauncherState, host: HostHandle) needs { Panel } {
-    dial_cancel_hold(mut st, host)
+priv fn dial_detach(mut st: LauncherState) {
     if st.dial.g.phase is DialPhase.Closed { return () }
-    if st.is_live() && !st.dial.practice { let _ = Panel.dial_panel(host, false) }
-    dial_clear(mut st)
+    st.dial = DialSession {}
     st.dirty = true
 }
 
-priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, gesture: DialGesture, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if gesture.serial == 0 { dial_cancel_hold(mut st, host) }
-    // Detaching here would cancel the press that just captured the panel.
-    if !(st.dial.g.phase is DialPhase.Closed) { dial_clear(mut st) }
-    if !st.visible {
-        st.panel.reset_to_root_on_show = true
-        app_summon(mut st, mut vs, host, now_ns)
-    } else {
-        app_enter_mode(mut st, mut vs, host, .Root)
-    }
-    if st.is_live() {
-        host_set_panel_height(host, PANEL_H.to_u64(), false)
-        vs.host_panel_h = PANEL_H.to_u64()
-        if !Panel.dial_panel(host, true) && gesture.serial != 0 {
-            // A release may already be queued. Never arm it without a usable surface.
-            let _ = Panel.dial_panel(host, false)
-            app_hide(mut st, host)
-            return ()
-        }
-    }
-    st.dial.g = gesture
-    st.dial.motion = DialMotion { time_ns: now_ns }
-    // Start a recognized hold with the entire ring visible.
-    if gesture.left_hold { st.dial.motion.opening = ui.motion.rest(0.18) }
-    st.dial.items = dial_items(st, false, now_epoch_s())
-    st.dirty = true
-}
-
-/// Practice leaves the settings editor and its query intact.
-priv fn dial_start_practice(mut st: LauncherState) {
-    dial_clear(mut st)
-    st.dial.practice = true
+priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.visible { app_enter_mode(mut st, mut vs, host, .Root) }
+    else { app_summon_mode(mut st, mut vs, host, .Root, now_ns) }
+    if st.is_live() { st.dial_config = dial_load(st.home) }
     st.dial.g.phase = .Wheel
-    st.dial.items = dial_items(st, false, 0)
+    st.dial.motion.time_ns = now_ns
+    st.dial.items = dial_items(st, false, now_epoch_s())
     st.dirty = true
 }
 
@@ -76,10 +29,12 @@ priv fn dial_practice_result(d: DialSession, result: DialOutcome) -> str {
 }
 
 priv fn dial_refresh_query(mut st: LauncherState, now_s: i64) {
+    if st.dial.query.is_empty() && !st.query.is_empty() {
+        st.dial.destination = dial_destination(st.dial.g)
+    }
     st.dial.g = DialGesture { phase: .Wheel }
     st.dial.query = st.query.clone()
     st.dial.items = dial_items(st, st.query.len() > 0, now_s)
-    st.dial.search_hint = if st.rows.len() > 0 { "Press Return for ${st.rows[0].title}" } else { "Try another search" }
     st.dirty = true
 }
 
@@ -106,12 +61,12 @@ priv fn dial_resolve_choice(st: LauncherState, choice: DialChoice, slot: u64, no
 }
 
 priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if st.dial.practice { return dial_detach(mut st, host) }
+    if st.dial.practice { return dial_detach(mut st) }
     let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
     let slot = st.dial.g.slot ?? return app_hide(mut st, host)
     let row = dial_resolve_choice(st, choice, slot, now_epoch_s())
     let from_search = !st.query.is_empty()
-    dial_detach(mut st, host)
+    dial_detach(mut st)
     LauncherViewState.settle_motion(mut vs)
     if choice.search { return () }
     let r = row ?? return app_hide(mut st, host)
@@ -146,23 +101,22 @@ priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
 
 priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome, now_ns: u64) needs { AppServices, std.sys.Clock } {
     st.dirty = true
-    if st.dial.practice && !(result is DialOutcome.Keep) {
+    if st.dial.practice {
         let message = dial_practice_result(st.dial, result)
-        dial_clear(mut st)
+        dial_detach(mut st)
         app_set_toast(mut st, message, now_ns)
         st.overlay.feedback.announce = true
-        // Consume any key repeats or extra clicks already queued above the editor.
+        // Consume any key repeats or extra clicks already queued for the practice wheel.
         st.rt.stale_actions_in_batch = true
         return ()
     }
     match result {
-        .Keep => ()
         .Cancel => app_hide(mut st, host)
         .Commit => {
             let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
             if !choice.enabled() { return app_hide(mut st, host) }
             st.dial.g.phase = .Closing
-            st.dial.g.serial = 0
+            st.dial.g.hold_mods = 0
             st.dial.g.local = false
             st.dial.close_ns = now_ns
         }
@@ -170,14 +124,9 @@ priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome
 }
 
 priv fn dial_update(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    dial_check_hold(mut st, mut vs, host, now_ns)
-    dial_sync_binding(mut st, host)
     if st.dial.g.phase is DialPhase.Closed { return () }
-    if !st.visible { return dial_detach(mut st, host) }
+    if !st.visible { return dial_detach(mut st) }
     let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
-    let phase = st.dial.g.phase
-    st.dial.g.open_if_held(now_ns)
-    if st.dial.g.phase != phase { st.dirty = true }
     if st.dial.g.phase is DialPhase.Closing && (st.panel.reduced_motion || now_ns >= st.dial.close_ns + (m.close_s * 1000000000.0).to_u64()) {
         return dial_dispatch(mut st, mut vs, host, now_ns)
     }

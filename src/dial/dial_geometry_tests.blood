@@ -40,14 +40,13 @@ test "Mouse Dial retains all eight bearings and the selected span in reduced mot
     }
 }
 
-test "Mouse Dial opens on press and expands without moving its bearings" {
+test "Mouse Dial opens and expands without moving its bearings" {
     for kind in DIAL_PACKS {
         let m = dial_skin(kind, Palette { mode: .Light }).m
         let p = DialMotion { time_ns: 1 }
-        let g = DialGesture { phase: .Pending }
+        let g = DialGesture { phase: .Wheel }
         assert p.step(g, m, 8_333_334, false)
         assert p.opening.x > 0.0 && p.opening.x < 1.0
-        g.phase = .Wheel
         g.slot = .Some(6)
         assert p.step(g, m, 16_666_667, false)
         let span = dial_sector(p, m, 6).span

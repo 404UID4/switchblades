@@ -39,8 +39,7 @@ priv fn dial_navigate(mut d: DialSession, key: u32, mods: u32, m: DialMetrics) {
         g.slot = dial_next(d.items, .None, g.slot, forward)
     }
     // Key selection takes ownership. A late release must not confirm it.
-    g.serial = 0
-    g.left_hold = false
+    g.hold_mods = 0
     g.local = false
     g.phase = .Wheel
     if g.slot is .Some(i) {
@@ -51,4 +50,67 @@ priv fn dial_navigate(mut d: DialSession, key: u32, mods: u32, m: DialMetrics) {
         }
     }
     d.g = g
+}
+
+priv fn dial_destination(g: DialGesture) -> Option<(u64, u64)> {
+    let slot = g.slot ?? return .None
+    if !g.fan { return .Some((slot, 0)) }
+    let child = g.action ?? return .None
+    .Some((slot, child + 1))
+}
+
+/// Edit the selected slot in place using the launcher's existing search results.
+priv fn dial_customize(mut st: LauncherState, key: u32, mods: u32, now_ns: u64) -> bool needs { Store, std.sys.Fs, std.sys.Clock } {
+    let plain = (mods & SUMMON_MOD_MASK) == 0
+    let home = st.query.is_empty()
+    if plain && key == KEY_F1 {
+        st.dial.practice = true
+        st.dirty = true
+        return true
+    }
+    if plain && (key == KEY_PAGEUP || key == KEY_PAGEDOWN) {
+        let cfg = st.dial_config.clone()
+        let step = if key == KEY_PAGEDOWN { 1u64 } else { DIAL_PACKS.len() - 1 }
+        for i: u64 in 0..DIAL_PACKS.len() {
+            if DIAL_PACKS[i] == cfg.skin {
+                cfg.skin = DIAL_PACKS[(i + step) % DIAL_PACKS.len()]
+                break
+            }
+        }
+        let _ = dial_save(mut st, cfg, now_ns)
+        return true
+    }
+    if !KeyMods.from_bits(mods).only_cmd() { return false }
+    if home && (key == KEY_LEFT || key == KEY_RIGHT) {
+        let slot = st.dial.g.slot ?? return true
+        let cfg = st.dial_config.clone()
+        let next = dial_move_slot(mut cfg, slot, key == KEY_RIGHT)
+        if dial_save(mut st, cfg, now_ns) {
+            st.dial.items = dial_items(st, false, now_epoch_s())
+            st.dial.g = DialGesture { phase: .Wheel, slot: .Some(next) }
+        }
+        return true
+    }
+    let clear = home && (key == KEY_BACKSPACE || key == KEY_DELETE)
+    if !clear && (home || key != KEY_RETURN) { return false }
+    let target = if clear { dial_destination(st.dial.g) } else { st.dial.destination }
+    let (slot, field) = target ?? return true
+    let uri = ""
+    if !clear {
+        let index = st.dial.g.slot ?? 0
+        if index >= st.dial.items.len() { return true }
+        let chosen = st.dial.items[index].primary.row ?? return true
+        uri = chosen.uri_key.clone()
+        if uri.is_empty() || !dial_can_assign(st, uri, field) {
+            app_set_toast(mut st, "Choose an app, file or command", now_ns)
+            return true
+        }
+    }
+    let cfg = st.dial_config.clone()
+    dial_assign(mut cfg, slot, field, uri)
+    if dial_save(mut st, cfg, now_ns) {
+        if clear { st.dial.items = dial_items(st, false, now_epoch_s()) }
+        app_set_toast(mut st, if clear { "Default restored" } else { "Shortcut saved" }, now_ns)
+    }
+    true
 }

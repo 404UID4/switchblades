@@ -1,4 +1,4 @@
-/// Drawing primitives use logical points in both the dial and its settings preview.
+/// Drawing primitives use launcher panel coordinates.
 namespace switchblade
 
 priv const DIAL_CLIP: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
@@ -83,7 +83,7 @@ priv fn dial_tick(mut vs: LauncherViewState, c: DialCanvas, t: f32, r: f32, len:
 priv fn dial_ticks(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: DialMotion) {
     let m = c.skin.m
     if m.tick_count == 0 { return () }
-    for i: u64 in 0..8 {
+    for i: u64 in 0..DIAL_SLOT_COUNT {
         let s = dial_sector(p, m, i)
         let edge = s.edge + (if g.slot == .Some(i) { p.reveal.x * (m.fan_edge - m.raised) } else { 0.0 })
         let n = std.num.max(1, (m.tick_count.to_f32() * s.span * edge / m.edge).round().to_u64())
@@ -105,8 +105,9 @@ priv fn dial_ticks(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: 
 priv fn dial_text(mut vs: LauncherViewState, text: str, x: f32, y: f32, width: f32, size: f32, weight: u8, color: ThemeRgba, alpha: f32) {
     if alpha <= 0.002 || text.is_empty() { return () }
     let (off, len) = view_push_text(mut vs.text, text)
-    encode_text_run(mut vs.buffers, dial_rect(x, y, width, size * 1.5), DIAL_CLIP, off, len,
-        size, weight, 1, color.r, color.g, color.b, view_fade_a8(255, alpha))
+    let rect = dial_rect(x, y, width, size * 1.5)
+    encode_text_run(mut vs.buffers, rect, rect, off, len,
+        size, weight, 1 | RUN_OV, color.r, color.g, color.b, view_fade_a8(255, alpha))
 }
 
 @budget(max_heap_allocs: 0)

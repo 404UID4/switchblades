@@ -16,8 +16,6 @@
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 static _Atomic uint64_t g_active_handle;
-#define SB_LINUX_DIAL_EDGE (-100)
-#define SB_LINUX_DIAL_BOUND (-101)
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(LinuxShell, var, &g_shells, (host))
 
 static void destroy_shell(LinuxShell *s);
@@ -63,20 +61,6 @@ static void push_ev(LinuxShell *s, HostEvent ev) {
     pthread_mutex_lock(&s->inbox_mu);
     (void)sb_sh_inbox_push_locked(s, ev);
     pthread_mutex_unlock(&s->inbox_mu);
-}
-
-void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns) {
-    if (event == SWITCHBLADE_MENU_DIAL_MOVE) {
-        if (s->dial.last_move && time_ns - s->dial.last_move < 8000000uLL) return;
-        s->dial.last_move = time_ns;
-    } else if (event == SWITCHBLADE_MENU_DIAL_PRESS) {
-        s->dial.serial = s->dial.serial == UINT32_MAX ? 1u : s->dial.serial + 1u;
-        s->dial.last_move = 0;
-    }
-    int32_t packed = s->dial.anchored ? sb_dial_offset(s->dial.frame, at.x, at.y) : 0;
-    HostEvent ev = { .kind = GUI2_EV_MENU, .a = event, .b = packed,
-        .mods = s->dial.serial ? s->dial.serial : 1u, .t_ns = time_ns };
-    push_ev(s, ev);
 }
 
 void sb_sh_push_ev(LinuxShell *s, HostEvent ev) {
@@ -223,7 +207,6 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     if (want && !s->visible) {
         if (!sb_sh_display_show(s)) return 0;
         s->visible = true;
-        if (s->dial.panel) sb_sh_kde_dial_shown(s);
         s->shown_at_ns = sb_sh_mono_ns();
         // app_present encoded frame 0 while s->visible was still false (before host_set_visible), so no
         // buffer was presented onto the new surface yet. Push an immediate redraw + wake so Wayland maps
@@ -303,7 +286,6 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
 
     sb_sh_display_pump(s);
     sb_sh_handle_daemon_clients(s);
-    sb_sh_kde_dial_poll(s);
 
     pthread_mutex_lock(&s->inbox_mu);
     bool empty = (s->head == s->tail);
@@ -321,10 +303,9 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         if (s->visible && s->focus.blur_pending) {
             timeout_ms = sb_sh_focus_clamp_wait_ms(&s->focus, sb_sh_mono_ns(), timeout_ms);
         }
-        if (sb_sh_kde_dial_deadline(s) && timeout_ms > 50) timeout_ms = 50;
         if (timeout_ms < 1) timeout_ms = 1;
 
-        struct pollfd pfds[5];
+        struct pollfd pfds[4];
         int nfds = 0;
         int disp_idx = -1, daemon_idx = -1, wake_idx = -1, clip_idx = -1;
         int dfd = sb_sh_display_fd(s);
@@ -340,8 +321,6 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
             wake_idx = nfds;
             pfds[nfds++] = (struct pollfd){ .fd = s->wake_r, .events = POLLIN };
         }
-        int kde_fd = sb_sh_kde_dial_fd(s);
-        if (kde_fd >= 0) pfds[nfds++] = (struct pollfd){ .fd = kde_fd, .events = POLLIN };
         int cfd = s->headless ? -1 : os_lin_clip_watch_prepare(&timeout_ms);
         if (cfd >= 0) { clip_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = cfd, .events = POLLIN }; }
 
@@ -374,8 +353,6 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
     }
 
 drain_inbox:;
-    // Process a primary release before Blood evaluates a hold whose timer also woke up.
-    sb_sh_kde_dial_poll(s);
     uint64_t out = 0;
     pthread_mutex_lock(&s->inbox_mu);
     while (out < ev_cap && s->head != s->tail) {
@@ -383,18 +360,7 @@ drain_inbox:;
         s->head = (s->head + 1u) % INBOX_CAP;
     }
     pthread_mutex_unlock(&s->inbox_mu);
-    uint64_t delivered = 0;
-    for (uint64_t i = 0; i < out; ++i) {
-        HostEvent ev = ev_buf[i];
-        if (ev.kind == GUI2_EV_MENU && ev.a == SB_LINUX_DIAL_EDGE) {
-            sb_sh_kde_dial_edge(s, ev.b != 0, ev.t_ns);
-        } else if (ev.kind == GUI2_EV_MENU && ev.a == SB_LINUX_DIAL_BOUND) {
-            sb_sh_kde_dial_bound(s, ev.b != 0);
-        } else {
-            ev_buf[delivered++] = ev;
-        }
-    }
-    return delivered;
+    return out;
 }
 
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
@@ -465,11 +431,6 @@ uint64_t blood_ui_present_frame(
     if (!s || !s->gpu) return 0;
     s->animating = (flags & 1u) != 0u;
     if (!s->headless && !s->visible && (flags & UI_PRESENT_OFFSCREEN) == 0u) return 0;
-    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->visible && !s->wl_surf && !sb_sh_display_show(s)) {
-        s->visible = false;
-        return 0;
-    }
-    gui2_linux_gpu_set_panel_backing(s->gpu, !s->headless && !s->dial.panel);
     uint64_t us = gui2_linux_gpu_render(
         s->gpu, quads, (uint32_t)quad_count, tris, tri_count,
         icons, (uint32_t)icon_count,
@@ -715,12 +676,102 @@ uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_
     return gui2_linux_gpu_evict_thumb(s->gpu, path, path_len);
 }
 
-#include "shell_linux_bindings.h"
+static void on_portal_hotkey(void *ctx, uint32_t id) {
+    LinuxShell *s = (LinuxShell *)ctx;
+    if (!s || id == 0u) return;
+    push_ev(s, (HostEvent){ .kind = GUI2_EV_HOTKEY, .a = (int32_t)id, .t_ns = sb_sh_mono_ns() });
+    sb_sh_wake(s);
+}
+static void on_portal_hotkey_status(void *ctx, uint32_t id, bool bound) {
+    LinuxShell *s = (LinuxShell *)ctx;
+    if (!s || id == 0u || id > (uint32_t)INT32_MAX) return;
+    int32_t b = id == 1u ? (bound ? 1 : 0) : (bound ? (int32_t)id : -(int32_t)id);
+    push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = SWITCHBLADE_MENU_HOTKEY_STATUS, .b = b, .t_ns = sb_sh_mono_ns() });
+    sb_sh_wake(s);
+}
+
+static SbHotkeyMgr *ensure_hotkey_mgr(LinuxShell *s) {
+    if (!s->hk) {
+        s->hk = (SbHotkeyMgr *)calloc(1, sizeof(SbHotkeyMgr));
+        if (s->hk) s->hk->recording = s->hk_recording;
+    }
+    return s->hk;
+}
+
+static void shutdown_hotkeys(LinuxShell *s) {
+    if (!s || !s->hk) return;
+    if (s->hk->portal) {
+        sb_hk_portal_destroy(s->hk->portal);
+        s->hk->portal = NULL;
+    }
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root) {
+        SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+        SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+        sb_hk_x11_ungrab_all(s->hk, &ops);
+    }
+    free(s->hk);
+    s->hk = NULL;
+}
+
+uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    SbHotkeyMgr *mgr = ensure_hotkey_mgr(s);
+    if (!mgr) return 0uLL;
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root && s->xkb_map) {
+        SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+        SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+        return sb_hk_x11_register(mgr, &ops, s->xkb_map, id, key_code, mods) ? 1uLL : 0uLL;
+    }
+    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
+        return sb_hk_portal_register_ex(mgr, NULL, on_portal_hotkey, s, on_portal_hotkey_status, s, id, key_code, mods) ? 1uLL : 0uLL;
+    }
+    return 0uLL;
+}
+
+uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->hk) return 0uLL;
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root) {
+        SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+        SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+        return sb_hk_x11_unregister(s->hk, &ops, id) ? 1uLL : 0uLL;
+    }
+    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
+        return sb_hk_portal_unregister(s->hk, id) ? 1uLL : 0uLL;
+    }
+    return 0uLL;
+}
+
+uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    bool rec = enabled != 0uLL;
+    s->hk_recording = rec;
+    if (s->hk) {
+        if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_root) {
+            SbHkXcbCtx ctx = { .conn = s->xcb_conn, .root = s->xcb_root };
+            SbHkX11Ops ops = sb_hk_xcb_ops(&ctx);
+            sb_hk_x11_set_recording(s->hk, &ops, s->xkb_map, rec);
+        } else if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
+            sb_hk_portal_set_recording(s->hk, rec);
+        } else {
+            s->hk->recording = rec;
+        }
+    }
+    return 1uLL;
+}
+
+uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t *buf, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk || id > UINT32_MAX) return 0uLL;
+    return sb_hk_portal_read_trigger(s->hk, (uint32_t)id, buf, cap);
+}
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) { return switchblade_mac_read_hotkey_trigger(host, 1uLL, buf, cap); }
 
 static void destroy_shell(LinuxShell *s) {
     // Join the portal thread and release X11 grabs before closing wake_w, display, or inbox_mu.
     shutdown_hotkeys(s);
-    sb_sh_kde_dial_close(s);
     if (s->daemon_fd >= 0) {
         close(s->daemon_fd);
         if (s->sock_path[0]) unlink(s->sock_path);

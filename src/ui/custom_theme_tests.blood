@@ -57,7 +57,7 @@ test "empty CustomTheme keeps every Palette role, GlassConfig, and selection pil
             }
         }
     }
-    assert SETTING_ROW_COUNT == 76
+    assert SETTING_ROW_COUNT == 75
 }
 
 test "parse_theme_toml parses full palette, #RRGGBB and #RRGGBBAA, sections, and comments" {
@@ -375,7 +375,6 @@ priv layer GlassSyncSpyPanel: Panel needs { GlassSyncLog } {
     fn start_drag(host: HostHandle) -> bool { let _ = host; false }
     fn start_file_drag(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
     fn reset_position(host: HostHandle) -> bool { let _ = host; false }
-    fn dial_panel(host: HostHandle, enabled: bool) -> bool { let _ = host; !enabled }
     fn present_icons(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, flags: u64) {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = flags
     }

@@ -1,58 +1,35 @@
 # Mouse Dial
 
-Mouse Dial puts eight shortcuts around your pointer. To maximize a window, open the dial, aim at **Windows**, slide outward to **Maximize** and release.
+Mouse Dial puts eight shortcuts in Switchblade’s usual panel. Open **Mouse Dial** from search or run `switchblade ctl dial`. Press **F1** to practice without running an action.
 
-Start with **Settings → General → More → Mouse Dial → Try Dial**. Practice shows your selection without running it. Press Escape to return to Settings.
+## Hold a shortcut
 
-## Open the dial
+1. In **Settings → Hotkeys**, assign **Open Mouse Dial** an unused key combination such as **Ctrl+Alt+D**. On macOS, try **Option+D**.
+2. Press the shortcut and keep its modifiers down. Move to **Clipboard** for history, or continue outward to **Paste Deck**.
+3. Release the modifiers to run the highlighted action. Move back to the center before releasing to cancel.
 
-- **Left Hold** is the default for new layouts. With Switchblade running in the background, hold the left button still for **300 ms**. Nothing appears during the wait. Small movements extend it and a drag cancels it. Near a screen edge, the dial shifts just enough to fit.
-- **Keyboard or command** — run **Open Mouse Dial**, assign it a shortcut in **Settings → Hotkeys**, or use `switchblade ctl dial`. These work with the mouse trigger set to **Off**.
-- **Middle, Back or Forward** — tap to open, or hold and aim immediately. This reserves the button across apps. Choose **Off** or **Left Hold** to restore its usual behavior.
+Tapping the shortcut leaves the dial open. Click a tool, drag to an outer action, or hold **Shift** while aiming and release to choose. **Esc** cancels. Typing or navigating with the keyboard disarms a pending release.
 
-The app under the pointer receives the left press immediately and may still act on it. For actions where that matters, use a shortcut or dedicated button. [KDE click cancellation](DIAL-KDE.md#cancel-a-click-in-selected-apps) is experimental and off by default.
+Switchblade uses its regular global shortcut registration and panel placement. On Plasma Wayland, approve the shortcut if prompted. A lone Shift works inside the dial. Global shortcuts follow the launcher’s recorder and desktop support. If the panel receives no modifier updates, use click or Return.
 
-## Choose an action
+## Search and customize
 
-| To | Do this |
+Type to see up to eight Root results. Use **Tab**, **Shift+Tab** or **←/→** to cycle through available items, **↓** to enter related actions, **↑** to go back and **Return** to choose. Clear the query to return to your layout.
+
+Use **Cmd** in place of **Ctrl** on macOS.
+
+| Action | Shortcut |
 | --- | --- |
-| Run a primary action | Aim at a wedge and release. For click selection, release in place when the dial opens, then click a wedge. |
-| See related actions | Move farther out to reveal up to three choices. Release on one to run it. |
-| Search | Type to show up to eight launcher results. Clear the query to restore your layout. |
-| Navigate by keyboard | Cycle with ←/→ or Tab/Shift+Tab. Press ↓ for outer actions, ↑ to go back and Return to confirm. |
-| Cancel | Press Escape, switch focus, or move back to the center after aiming and release. |
+| Assign an app, command or file | Highlight a tool or outer action, type to search, select a result and press **Ctrl+Return**. |
+| Restore one default | With the search empty, highlight the assignment and press **Ctrl+Backspace**. |
+| Move a whole group | Highlight a tool and press **Ctrl+←/→**. |
+| Change theme | Press **Page Up** or **Page Down**. |
 
-<details>
-<summary>Watch Clipboard → Paste Deck in slow motion</summary>
-
-![Moving through Clipboard reveals three actions. The pointer selects Paste Deck.](images/mouse-dial/clipboard.gif)
-
-</details>
-
-## Make it yours
-
-Open **Settings → General → More → Mouse Dial**. Select a wedge in the preview, choose **Primary** or an outer position, then search for an app, file or command.
-
-- **Use Default** clears one assignment. **Move Left** and **Move Right** move the whole wedge. **Reset Layout** keeps your trigger, delay and theme.
-- **Left Hold Delay** adjusts in 25 ms steps from 150 to 1,500 ms. Saved triggers, including **Off**, stay in effect.
-- Tiny movements add 5 ms per logical point in the first 100 ms and 20 ms after that, up to 200 ms extra. Moving eight points from the press cancels the hold.
-- [`mouse-launcher.tsv`](SYNC.md) stores the layout. Missing targets keep their positions so they work again when available.
-
-## Desktop support
-
-| Desktop | Mouse activation |
-| --- | --- |
-| KDE Plasma on Wayland | Left Hold needs the [matching KWin effect and installed launcher](DIAL-KDE.md). [Dedicated buttons](DIAL-KDE.md#dedicated-buttons) need Plasma shortcut approval. |
-| Other Wayland sessions | Use the command or a desktop shortcut. The compositor may control placement. |
-| X11 | Left Hold requires XInput 2.1 and `libxcb-xinput.so.0`. A dedicated button can conflict with another binding. |
-| macOS | Dedicated buttons require Accessibility permission. |
-| Windows | Left Hold uses Raw Input. Dedicated buttons use a mouse hook. |
+[`mouse-launcher.tsv`](SYNC.md) retains the theme, order and targets. Unavailable targets keep their places. Existing layouts load without their old mouse triggers. The launcher checks for external edits before saving. Close and reopen the dial to reload the file.
 
 ## Theme packs
 
-Use the **Theme Pack** arrows to preview each style. Disc stays dark. Frost and Chrome stay light. The rest follow the system appearance. All eight support [theme colors](THEMES.md) and reduced motion.
-
-[Watch the 19-second demo](images/mouse-dial/mouse-dial.mp4?raw=true) with sample data and a simulated pointer. Each image below shows **Windows → Maximize**.
+Arc is the default. Disc stays dark, Frost and Chrome stay light, and the other packs follow the system appearance. All eight respect [theme overrides](THEMES.md) and reduced motion. These examples show **Windows → Maximize**.
 
 | Pack | Light background | Dark background |
 | --- | :---: | :---: |
@@ -80,4 +57,4 @@ After a Linux build, run these checks from the checkout.
 ./.build/switchblade --demo --light --headless-card dial-actions-arc --headless-render .build/arc-light.png
 ```
 
-For the [gallery](#theme-packs), substitute the lowercase pack name. Use `--dark --headless-card dial-actions-arc-dark` for the dark variant. Crop each 1500 × 920 frame to 720 × 680 at (440, 92) and save it under [images/mouse-dial](images/mouse-dial/).
+For the [gallery](#theme-packs), substitute the lowercase pack name. Use `--dark --headless-card dial-actions-arc-dark` for the dark variant.

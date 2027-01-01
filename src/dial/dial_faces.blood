@@ -2,13 +2,13 @@
 namespace switchblade
 
 @budget(max_heap_allocs: 0)
-priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, slot: u64, s: DialSector, selected: bool, alpha: f32) {
+priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, slot: u64, s: DialSector, selected: bool) {
     let m = c.skin.m
     let (x, y) = c.at(s.start + 0.5 * s.span, 0.5 * (s.edge + s.inner))
     let k = c.scale
     let size = (s.edge - s.inner) * k
     let r = dial_rect(x, y, size, size)
-    let opacity = alpha * (if item.primary.enabled() { 1.0 } else { 0.35 })
+    let opacity: f32 = if item.primary.enabled() { 1.0 } else { 0.35 }
     let tiles = m.shape is DialShape.Tiles
     let corner = if tiles { size * DIAL_TILE_RADIUS_RATIO } else { size * 0.5 }
     let bg = if selected { c.skin.selected } else { c.skin.tile }
@@ -33,14 +33,18 @@ priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialIte
 }
 
 @budget(max_heap_allocs: 0)
-priv fn dial_disc_content(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, s: DialSector, ink: ThemeRgba, alpha: f32) {
+priv fn dial_sector_content(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, s: DialSector, label: bool, ink: ThemeRgba, alpha: f32) {
     let m = c.skin.m
     let k = c.scale
     let (x, y) = c.at(s.start + 0.5 * s.span, (s.inner + s.edge) * 0.5)
     if !item.symbol.is_empty() || !item.app_icon.is_empty() {
-        dial_icon(mut vs, item.symbol, item.app_icon, x, y + DIAL_DISC_ICON_Y * k, m.icon * k, m.icon_weight, ink, alpha)
+        let icon_y = if label { y + DIAL_SECTOR_ICON_Y * k } else { y }
+        let size = m.icon * k * std.num.min(1.0, s.span * 12.0)
+        dial_icon(mut vs, item.symbol, item.app_icon, x, icon_y, size, m.icon_weight, ink, alpha)
     }
-    dial_text(mut vs, item.primary.title, x, y + DIAL_CAPTION_Y * k, DIAL_DISC_LABEL_W * k, m.label * k, m.weight, ink, alpha)
+    if label {
+        dial_text(mut vs, item.primary.title, x, y + DIAL_CAPTION_Y * k, DIAL_SECTOR_LABEL_W * k, m.label * k, m.weight, ink, alpha)
+    }
 }
 
 @budget(max_heap_allocs: 0)

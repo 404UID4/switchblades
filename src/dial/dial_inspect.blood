@@ -20,7 +20,7 @@ priv fn dial_announcement(mut d: DialSession) -> str {
         let hint = d.items[i].primary.hint.clone()
         return dial_speak(mut d, hint)
     }
-    if d.practice { return dial_speak(mut d, "Practice. Actions are disabled. Escape returns to Settings.") }
+    if d.practice { return dial_speak(mut d, "Practice. Actions are disabled. Escape returns to the launcher.") }
     dial_speak(mut d, "Mouse Dial. Type to search, or use arrow keys to choose a tool.")
 }
 
@@ -91,7 +91,7 @@ priv fn ma_trace_dial() -> MotionTrace {
         provide { TextMeasure.Fixed } {
             render_launcher(mut vs, st, FrameOptions { mode: .Root }, MOTION_NOW_S, t)
         }
-        if frame == 71 && (vs.icons.len() < 12 || vs.buffers.strokes.len() < 11) {
+        if frame == 71 && (vs.icons.len() < 8 || vs.buffers.strokes.len() < 11) {
             report.issue(frame, "fan", "missing tool or action")
         }
         for icon in vs.icons {

@@ -17,10 +17,6 @@
 #define SB_HK_MAX_SLOTS     80u
 #define SB_HK_MAX_KEYCODES  4u
 #define SB_HK_KEYCODE_NONE  0xFFFFu
-#define SB_HK_DIAL_ID        2u
-#define SB_HK_DIAL_KEY_CODE 101u // F9 on the standard evdev XKB map
-#define SB_HK_DIAL_MODS     (UI_MOD_CMD | UI_MOD_SHIFT) // Linux maps the primary shortcut modifier to Ctrl.
-#define SB_HK_DIAL_TRIGGER  "Ctrl+Shift+F9"
 #define SB_HK_MOD_MASK      (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL)
 #define SB_HK_LOCK_MASK     ((uint16_t)(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2))
 

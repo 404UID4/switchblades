@@ -3,7 +3,6 @@
 #include "icon_linux_internal.h"
 #include "icon_linux_rsvg.h"
 #include "icon_linux_xpm.h"
-#include "../../ui/dial_label.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,28 +26,8 @@ void sb_icon_cairo_rrect(cairo_t *cr, double x, double y, double w, double h, do
 static bool sym_eq(const char *s, const char *lit) { return strcmp(s, lit) == 0; }
 static bool sym_has(const char *s, const char *sub) { return strstr(s, sub) != NULL; }
 
-static bool draw_dial_label(cairo_t *cr, const char *name, uint32_t px_w, uint32_t px_h, uint8_t weight) {
-    SbDialLabel label;
-    if (!sb_dial_label((const uint8_t *)name, strlen(name), &label)) return false;
-    const char *text = name + 10;
-    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
-                           weight >= 2u ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, px_h * label.relative_size);
-    cairo_text_extents_t ink;
-    cairo_text_extents(cr, text, &ink);
-    double fit = fmin(1.0, px_w * 0.92 / fmax(ink.width, 1.0));
-    cairo_translate(cr, px_w * 0.5, px_h * 0.5);
-    cairo_rotate(cr, label.radians);
-    cairo_scale(cr, fit, fit);
-    cairo_move_to(cr, -ink.x_bearing - ink.width * 0.5, -ink.y_bearing - ink.height * 0.5);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
-    cairo_show_text(cr, text);
-    return true;
-}
-
 // Draw crisp 24x24 Apple-SF-style monochrome vector icons with anti-aliased Cairo strokes (white alpha mask).
 void sb_icon_draw_sf_symbol(cairo_t *cr, const char *name, uint32_t px_w, uint32_t px_h, uint8_t weight) {
-    if (draw_dial_label(cr, name, px_w, px_h, weight)) return;
     double sc = fmin((double)px_w, (double)px_h) / 24.0;
     double ox = ((double)px_w - 24.0 * sc) * 0.5;
     double oy = ((double)px_h - 24.0 * sc) * 0.5;

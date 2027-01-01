@@ -11,7 +11,6 @@ pub service Input {
     fn read_summon_hotkey(host: HostHandle) -> str
     fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str
     fn hotkey_recorder(host: HostHandle, enabled: bool)
-    fn dial_bind(host: HostHandle, button: u64) -> u64
     fn hyperkey_read_mapping(host: HostHandle) -> str
     fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus
     fn spotlight_cmd_space_active() -> bool
@@ -95,11 +94,6 @@ pub layer Input.Live: Input needs { ui.WindowHost, switchblade_host.DesktopHost 
 
     fn hotkey_recorder(host: HostHandle, enabled: bool) {
         let _ = switchblade_host.DesktopHost.set_hotkey_recorder(host.raw, if enabled { 1 } else { 0 })
-    }
-
-    fn dial_bind(host: HostHandle, button: u64) -> u64 {
-        if host.raw == 0 { return 0 }
-        switchblade_host.DesktopHost.dial_bind(host.raw, button)
     }
 
     fn hyperkey_read_mapping(host: HostHandle) -> str {
@@ -216,7 +210,6 @@ pub layer Input.Demo: Input {
     fn read_summon_hotkey(host: HostHandle) -> str { let _ = host; "" }
     fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str { let _ = host; let _ = hotkey_id; "" }
     fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
-    fn dial_bind(host: HostHandle, button: u64) -> u64 { let _ = host; if button == 0 { 1 } else { 0 } }
     fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }
     fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus { let _ = host; let _ = c; let _ = remap; let _ = marker; let _ = poll; HyperkeyStatus.Off }
     fn spotlight_cmd_space_active() -> bool { false }

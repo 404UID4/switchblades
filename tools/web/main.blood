@@ -105,7 +105,6 @@ layer PagePanel: switchblade.Panel needs { Browser } {
     fn start_drag(_host: switchblade.HostHandle) -> bool { false }
     fn start_file_drag(_host: switchblade.HostHandle, _path: str) -> bool { false }
     fn reset_position(_host: switchblade.HostHandle) -> bool { false }
-    fn dial_panel(_host: switchblade.HostHandle, enabled: bool) -> bool { !enabled }
     // The page presents the completed display list in step, after adapting desktop feedback.
     fn present_icons(_host: switchblade.HostHandle, mut _fb: ui.FrameBuffers, mut _icons: Vec<ui.IconRun>, mut _text: std.bytes.Bytes, _flags: u64) {}
     fn present_diag(_host: switchblade.HostHandle) -> str { "" }

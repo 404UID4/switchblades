@@ -412,7 +412,7 @@ priv fn ctl_dispatch_live(
             let path = json_trimmed(req, "path")
             if path.len() == 0 { return ctl_err_json("path is required") }
             let redact = st.redacts_private()
-            let private_dial = !(st.dial.g.phase is DialPhase.Closed) || (st.panel.settings.page is SettingsPage.MouseLauncher { .. })
+            let private_dial = !(st.dial.g.phase is DialPhase.Closed)
             if redact && (private_dial || ui_mode_redacts(st) || root_has_private_row(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
                 return ctl_err_json("privacy_gate: pass --allow-private or use --demo")
             }
@@ -459,7 +459,7 @@ priv fn ctl_dispatch_live(
             ctl_ok_json("{\"quitting\":true}")
         }
         ControlOp.Dial => {
-            dial_open(mut st, mut vs, host, DialGesture { phase: .Wheel }, now_ns)
+            dial_open(mut st, mut vs, host, now_ns)
             ctl_ok_json("{\"visible\":true}")
         }
         ControlOp.Show => {

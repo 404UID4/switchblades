@@ -20,16 +20,14 @@ pub struct DialItem {
 }
 
 pub struct DialSession {
-    pub status: str = ""
-    pub bound: u64 = 0
-    pub hold: Option<DialHold> = .None
     pub g: DialGesture = DialGesture {}
     pub motion: DialMotion = DialMotion {}
     pub moving: bool = false
     pub close_ns: u64 = 0
     pub items: Vec<DialItem> = []
     pub query: str = ""
-    pub search_hint: str = ""
+    /// Home slot and optional outer position selected before typing a search.
+    pub destination: Option<(u64, u64)> = .None
     pub announced: str = ""
     pub practice: bool = false
 }

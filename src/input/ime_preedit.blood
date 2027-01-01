@@ -261,10 +261,6 @@ priv fn app_ime_cursor_for(st: LauncherState) -> ui.ImeCursor needs { TextMeasur
             SettingsPage.AiModel { editor } => {
                 return ime_field_cursor(settings_page_input_rect(), SETTINGS_FIELD_PAD_X, editor.draft, editor.cursor, editor.anchor, TYPE_LABEL)
             }
-            SettingsPage.MouseLauncher { editor } => {
-                if editor.picker is .Some(p) { return ime_field_cursor(settings_page_input_rect(), SETTINGS_FIELD_PAD_X, p.query, p.cursor, p.anchor, TYPE_LABEL) }
-                return ui.ImeCursor.inactive()
-            }
             SettingsPage.OpenCodePassword { draft, has_existing, .. } => {
                 let r = settings_pw_input_rect(has_existing)
                 let h = std.num.min(20.0, r.h)

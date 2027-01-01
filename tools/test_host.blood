@@ -326,25 +326,6 @@ priv fn run_linux_in(cc_prog: str, work: str) needs { std.sys.Env, std.sys.Fs, s
         "libs/gui2/linux/os_linux_sysmon.c", "libs/gui2/linux/os_linux_http_curl.c",
         "libs/gui2/linux/os_linux_http_parse.c", "-lpthread",
     ])?
-    run_suite(cc, mut counts, "dial_core_test", ["tests/dial_core_test.c", "-lm"])?
-    // The synthetic KWin stream needs only the declaration of the bundled script.
-    let qml = join_path(work, "dial_kwin_qml.h")
-    if !(try std.sys.Fs.write(qml, std.bytes.of_str("static const char sb_dial_kwin_qml[] = \"\";\n"))).is_ok() {
-        std.sys.Stdio.eprintln("$LINUX_TAG: failed to write $qml")
-        fail RunFail { code: 1 }
-    }
-    run_suite_parts(cc, mut counts, "dial_linux_test",
-        ["-I$work", "tests/dial_linux_test.c"], fl.xkb_wl_xcb, ["-lpthread", "-ldl", "-lm"])?
-    let cxx = std.sys.Env.var_non_empty("CXX") ?? "c++"
-    if std.sys.which(cxx, std.sys.WhichMode.BinaryOnly).is_some() {
-        let cpp = Compiler { tag: LINUX_TAG.clone(), prog: cxx, prefix: [], work: work.clone(),
-            cflags: ["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"] }
-        run_suite(cpp, mut counts, "dial_handoff_test", ["tests/dial_handoff_test.cpp"])?
-        run_suite(cpp, mut counts, "dial_subscriber_identity_test", ["assets/linux/kwin/left-hold/subscriber_identity_test.cpp"])?
-    } else {
-        skip_suite(mut counts, "dial_handoff_test", "requires a C++17 compiler")
-        skip_suite(mut counts, "dial_subscriber_identity_test", "requires a C++17 compiler")
-    }
     if env.has_wgpu && is_file("$LINUX_HOST_BUILD/wgpu-include/webgpu/wgpu.h") {
         let wraps = "-Wl,--wrap=wgpuCreateInstance,--wrap=wgpuInstanceRequestAdapter,--wrap=wgpuInstanceCreateSurface,--wrap=wgpuSurfaceRelease,--wrap=wgpuDeviceCreateTexture,--wrap=wgpuTextureDestroy,--wrap=wgpuDeviceCreateBindGroup"
         run_suite_parts(cc, mut counts, "wgpu_mem_linux_test",
@@ -515,8 +496,6 @@ priv fn run_mac_in(work: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdi
     run_mac_suite(cc, mut counts, "contacts_mac", objc, ["Cocoa", "Contacts", "ImageIO"], ["tests/contacts_mac.m"])?
     run_mac_suite(cc, mut counts, "ctl_mac_test", cc.cflags, ["Cocoa", "ApplicationServices", "CoreGraphics"], ["tests/ctl_mac_test.m"])?
     run_mac_suite(cc, mut counts, "cursor_rects_mac_test", objc, ["Cocoa"], ["libs/ui/mac/a11y_mac.m", "tests/cursor_rects_mac_test.m"])?
-    run_suite_with(cc, mut counts, "dial_core_test", ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"], ["tests/dial_core_test.c"])?
-    run_mac_suite(cc, mut counts, "dial_mac_test", cc.cflags, ["Cocoa", "ApplicationServices"], ["-Wl,-dead_strip", "tests/dial_mac_test.m"])?
     run_mac_suite(cc, mut counts, "dict_mac_test", cc.cflags, ["Cocoa", "CoreServices"], ["-Wl,-dead_strip", "tests/dict_mac_test.m"])?
     run_mac_suite(cc, mut counts, "drag_mac_test", cc.cflags, ["Cocoa", "UniformTypeIdentifiers"], ["tests/drag_mac_test.m"])?
     run_mac_suite(cc, mut counts, "drag_snap_mac_test", cc.cflags, ["Cocoa", "Carbon"], ["tests/drag_snap_mac_test.m"])?
@@ -640,8 +619,6 @@ priv fn run_win_in(cc_prog: str, work: str) needs { std.sys.Process, std.sys.Std
     run_win_core(cc, mut counts, "menu_items_win_core_test")?
     run_win_core(cc, mut counts, "dict_win_core_test")?
     run_win_core(cc, mut counts, "windows_win_core_test")?
-    run_win_core(cc, mut counts, "dial_core_test")?
-    run_win_suite(cc, mut counts, "dial_win_test", "dial_win_test", ["tests/dial_win_test.c"], ["-luser32"])?
     run_win_core(cc, mut counts, "keys_win_core_test")?
     run_win_core(cc, mut counts, "keys_win_override_test")?
     run_win_suite(cc, mut counts, "keys_win_test", "keys_win_test", ["tests/keys_win.c"], ["-luser32"])?

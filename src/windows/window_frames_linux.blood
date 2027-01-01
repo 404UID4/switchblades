@@ -316,9 +316,7 @@ priv fn win_linux_parse(raw: str) -> WinLinuxSnapshot {
                 } else {
                     fr
                 }
-                // An optional captured window ID stays with the output through sorting.
-                let assigned_wid = if f.len() >= 10 { parse_u64(f[9]) ?? 0 } else { 0 }
-                snap.displays.push(WinDisplay { frame: fr, visible: vis, assigned_wid })
+                snap.displays.push(WinDisplay { frame: fr, visible: vis })
             }
         } else if tag == "ACTIVE" && f.len() >= 2 {
             active = parse_u64(std.text.trim(f[1])) ?? 0

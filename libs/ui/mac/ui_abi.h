@@ -42,8 +42,6 @@ uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uint64_t k
 typedef void (*UiMetalPostPassFn)(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *mtl_target_tex, uint32_t w_pt, uint32_t h_pt, float scale);
 void *blood_mac_nswindow(uint64_t host);
 void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
-// Temporarily hide the floating panel's native backdrop, preserving its glass configuration.
-uint64_t blood_mac_set_panel_backdrop_hidden(uint64_t host, bool hidden);
 
 // Optional file-URL drag-and-drop hook on the native window (main thread only).
 // `paths_nl` holds newline-separated UTF-8 POSIX paths (no trailing NUL guaranteed).

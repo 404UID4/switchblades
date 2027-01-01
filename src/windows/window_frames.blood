@@ -164,8 +164,6 @@ pub struct WinDisplay {
     pub frame: ui.Rect = ui.Rect.zero()
     pub visible: ui.Rect = ui.Rect.zero()
     pub scale: f32 = 1.0
-    /// Nonzero when the compositor explicitly assigns the captured window to this output.
-    pub assigned_wid: u64 = 0
 }
 
 /// The external window the commands act on, in AX (top-left, Y-down) points.
@@ -279,6 +277,37 @@ pub fn WinGeometry.demo() -> WinGeometry {
             pid: 2001, wid: 101, frame: ui.Rect.new(180.0, 110.0, 960.0, 640.0), app: "Terminal",
         }),
     }
+}
+
+/// The display whose frame most intersects r; ties and zero overlap fall back to the nearest
+/// display by squared center distance over each display's visible rect.
+priv fn win_display_index_for(displays: Vec<WinDisplay>, r: ui.Rect) -> u64 {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let best: u64 = 0
+    let best_area: f32 = 0.0
+    let best_dist2: f32 = -1.0
+    for i: u64 in 0..displays.len() {
+        let d = displays[i].frame
+        let iw = std.num.min(r.right(), d.right()) - std.num.max(r.x, d.x)
+        let ih = std.num.min(r.bottom(), d.bottom()) - std.num.max(r.y, d.y)
+        let area = if iw > 0.0 && ih > 0.0 { iw * ih } else { 0.0 }
+        let v = displays[i].visible
+        let dx = cx - (v.x + v.w * 0.5)
+        let dy = cy - (v.y + v.h * 0.5)
+        let dist2 = dx * dx + dy * dy
+        let better: bool = if area > best_area {
+            true
+        } else if area == best_area && area > 0.0 && dist2 < best_dist2 {
+            true
+        } else if best_area == 0.0 && (best_dist2 < 0.0 || dist2 < best_dist2) {
+            true
+        } else {
+            false
+        }
+        if better { best = i; best_area = area; best_dist2 = dist2 }
+    }
+    best
 }
 
 /// Logical points per planner unit for a display. WINFRAME_V1 is already in points on macOS and
@@ -604,7 +633,7 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
     let cur_frame: ui.Rect = if in_settle {
         layout.last_expected
     } else if target_fullscreen {
-        let di = win_display_for_window(geom.displays, target_frame, target_wid)
+        let di = win_display_index_for(geom.displays, target_frame)
         win_clamp_into(target_frame, geom.displays[di].visible)
     } else {
         target_frame
@@ -640,15 +669,7 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         }
     }
 
-    // A spanning window can have its center on a lower output. Anchor adjustments
-    // to the frame so neither the operation nor its final clamp snaps to that output.
-    let edge = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge
-    let follows_frame = edge || cmd is WinCommand.MoveUp | WinCommand.MoveDown | WinCommand.MoveLeft | WinCommand.MoveRight
-        | WinCommand.MakeLarger | WinCommand.MakeSmaller
-        | WinCommand.MaximizeWidth | WinCommand.MaximizeHeight
-    // During a rapid follow-up, the compositor may still report the output we just left.
-    let predicting = in_settle && cur_frame != target_frame
-    let cur_idx = win_display_for_window(geom.displays, cur_frame, if follows_frame || predicting { 0 } else { target_wid })
+    let cur_idx = win_display_index_for(geom.displays, cur_frame)
     let cur_scale = win_units_scale(geom.displays[cur_idx], physical)
     let tol = win_pt_as_units(WIN_CYCLE_TOL_PT, cur_scale)
     let snap_tol = win_pt_as_units(WIN_PAIR_VERIFY_TOL_PT, cur_scale)
@@ -739,19 +760,19 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         WinCommand.MoveLeft => win_nudge(cur_frame, win_span_bounds(geom.displays, cur_idx, cur_frame), -win_pt_as_units(WIN_MOVE_STEP_PT, cur_scale), 0.0)
         WinCommand.MoveRight => win_nudge(cur_frame, win_span_bounds(geom.displays, cur_idx, cur_frame), win_pt_as_units(WIN_MOVE_STEP_PT, cur_scale), 0.0)
         WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
-            | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge => {
-            let band = win_edge_bounds(geom.displays, cur_idx, cur_frame, cmd)
-            // Windows larger than the anchor must stay across both displays to avoid shrinking.
-            let needs_span = cur_frame.w > vis.w || cur_frame.h > vis.h
-            let fits_band = cur_frame.w <= band.w && cur_frame.h <= band.h
-            win_move_to_edge(cur_frame, if needs_span || fits_band { band } else { vis }, cmd, gap_eff)
-        }
+            | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge =>
+            win_move_to_edge(cur_frame, win_edge_bounds(geom.displays, cur_idx, cur_frame, cmd), cmd, gap_eff)
         WinCommand.NextDisplay | WinCommand.PreviousDisplay | WinCommand.DisplayAbove | WinCommand.DisplayBelow =>
             win_move_to_display(cur_frame, vis, dst_vis, gap_eff,
                 win_pt_as_units(gap, win_units_scale(geom.displays[target_idx], physical)))
         WinCommand.Restore | WinCommand.ToggleFullscreen => vis.inset(gap_eff)
     }
-    let clamp_bounds = if follows_frame || cmd is WinCommand.Center {
+    let keeps_span = cmd is WinCommand.Center | WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
+        | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge
+        | WinCommand.MoveUp | WinCommand.MoveDown | WinCommand.MoveLeft | WinCommand.MoveRight
+        | WinCommand.MakeLarger | WinCommand.MakeSmaller
+        | WinCommand.MaximizeWidth | WinCommand.MaximizeHeight
+    let clamp_bounds = if keeps_span {
         win_span_bounds(geom.displays, target_idx, rect)
     } else {
         geom.displays[target_idx].visible
@@ -760,13 +781,6 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         win_clamp_into(rect, clamp_bounds)
     } else {
         win_clamp_fixed(rect, cur_frame.w, cur_frame.h, clamp_bounds)
-    }
-    if edge && !predicting && target_wid != 0
-        && (cur_frame.w.round() > clamp_bounds.w.round() || cur_frame.h.round() > clamp_bounds.h.round()) {
-        let assigned = win_display_for_window(geom.displays, cur_frame, target_wid)
-        if assigned != cur_idx {
-            clamped = win_edge_alternative(geom.displays, assigned, cur_frame, cmd, opts) ?? clamped
-        }
     }
     if !win_rects_close(cur_frame, clamped, 1.0) {
         win_groups_drop_member(mut layout, WinId { pid: target_pid, wid: target_wid })

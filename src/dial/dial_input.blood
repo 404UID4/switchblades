@@ -1,73 +1,37 @@
-/// Global button edges are separate from local pointer events. Native backends send
-/// signed point offsets in Menu.b, with the press generation in Menu.mods.
+/// The launcher owns the shortcut, panel and keyboard focus. A held modifier
+/// commits only after the same deliberate movement used by the window switcher.
 namespace switchblade
 
-priv const DIAL_PRESS: i32 = 350
-priv const DIAL_MOVE: i32 = 351
-priv const DIAL_RELEASE: i32 = 352
-priv const DIAL_CANCEL: i32 = 353
-priv const DIAL_CALIBRATED: i32 = 354
-priv const DIAL_BIND_FAILED: i32 = 355
-
-@budget(max_heap_allocs: 0)
-priv fn dial_signed(raw: i32) -> f32 {
-    let v = raw & 0xffff
-    if v > 32767 { (v - 65536).to_f32() } else { v.to_f32() }
+priv fn dial_modifiers(mut st: LauncherState, host: HostHandle, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let held = st.dial.g.hold_mods
+    if held != 0 {
+        if (mods & held) != 0 { return () }
+        st.dial.g.hold_mods = 0
+        if st.dial.g.hover is SwitcherHover.Armed {
+            dial_finish(mut st, host, dial_release(st.dial.g), now_ns)
+        }
+    } else if mods == MOD_SHIFT && !st.dial.g.local && st.query.is_empty() {
+        st.dial.g.hold_mods = MOD_SHIFT
+        st.dial.g.hover = .Unanchored
+    }
 }
 
-priv fn dial_point_event(mut st: LauncherState, x: f32, y: f32) {
+priv fn dial_pointer(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent, kind: HostEventKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if (ev.mods & MOD_RIGHT_BUTTON) != 0 { return () }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if kind is HostEventKind.Down {
+        st.dial.g.hold_mods = 0
+        st.dial.g.local = true
+    } else if kind is HostEventKind.Up && !st.dial.g.local {
+        return ()
+    } else if st.dial.g.hold_mods != 0 && !switcher_hover_move(mut st.dial.g.hover, x, y) {
+        return ()
+    }
     let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
-    st.dial.g.point(st.dial.motion, m, x, y)
+    st.dial.g.point(st.dial.motion, m, x - DIAL_CX, y - DIAL_CY)
     st.dirty = true
-}
-
-priv fn dial_global(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if st.dial.bound == 0 { return () }
-    if ev.a == DIAL_CALIBRATED || ev.a == DIAL_BIND_FAILED {
-        st.dial.status = if ev.a == DIAL_CALIBRATED { "Ready" } else { "Binding unavailable" }
-        if ev.a == DIAL_BIND_FAILED { dial_cancel_hold(mut st, host) }
-        if ev.a == DIAL_BIND_FAILED && st.dial.g.serial != 0 { app_hide(mut st, host) }
-        st.dirty = true
-        return ()
-    }
-    let x = dial_signed(ev.b)
-    let y = dial_signed(ev.b >> 16)
-    let edge_ns = if ev.t_ns > 0 { ev.t_ns } else { now_ns }
-    if ev.a == DIAL_PRESS && ev.mods != 0 {
-        if st.dial.g.serial == ev.mods { return () }
-        let left = st.dial.bound == DIAL_BUTTON_LEFT_HOLD
-        if left && (!(st.dial.g.phase is DialPhase.Closed) || st.dial.hold is .Some) { return () }
-        if (left && st.visible) || st.dial.practice || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || st.mode is ViewMode.Onboarding
-            || snip_editor_open(st) || template_form_open(st) || st.overlay.ql_editor.editing || alias_editor_open(st)
-            || win_layout_editor_open(st) || emoji_combo_editor_open(st) || st.input.active_arg is .Some {
-            let _ = Panel.dial_panel(host, false)
-            return ()
-        }
-        if left {
-            // Measure the delay on the same clock as the frame deadline on every platform.
-            st.dial.hold = .Some(DialHold { serial: ev.mods, down_ns: now_ns, origin_x: x, origin_y: y, x, y })
-            return ()
-        }
-        let g = DialGesture { phase: .Pending, serial: ev.mods, down_ns: edge_ns, origin_x: x, origin_y: y }
-        dial_open(mut st, mut vs, host, g, now_ns)
-        return ()
-    }
-    if st.dial.hold is .Some(candidate) {
-        if candidate.serial != ev.mods { return () }
-        let h = candidate
-        if ev.a == DIAL_MOVE && h.sample(x, y, now_ns) { st.dial.hold = .Some(h) }
-        else { dial_cancel_hold(mut st, host) }
-        return ()
-    }
-    if ev.mods == 0 || st.dial.g.serial != ev.mods { return () }
-    if ev.a == DIAL_CANCEL { return app_hide(mut st, host) }
-    if ev.a == DIAL_MOVE || ev.a == DIAL_RELEASE {
-        dial_point_event(mut st, x, y)
-        if ev.a == DIAL_RELEASE {
-            let outcome = st.dial.g.release(ev.mods, edge_ns)
-            dial_finish(mut st, host, outcome, now_ns)
-        }
-    }
+    if kind is HostEventKind.Up { dial_finish(mut st, host, dial_release(st.dial.g), now_ns) }
 }
 
 // Keep editing local to the dial. Root hotkeys, selection actions and previews must
@@ -81,8 +45,10 @@ priv fn dial_insert(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     }
 }
 
-priv fn dial_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock, std.sys.Random } {
+priv fn dial_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if (mods & MOD_REPEAT) != 0 && (key == KEY_RETURN || key == KEY_F1 || key == KEY_PAGEUP || key == KEY_PAGEDOWN || (mods & MOD_CMD) != 0) { return () }
     if key == KEY_ESCAPE { return dial_finish(mut st, host, .Cancel, now_ns) }
+    if !st.dial.practice && dial_customize(mut st, key, mods, now_ns) { return () }
     if key == KEY_RETURN {
         if st.dial.g.slot is .None && !st.dial.query.is_empty() {
             st.dial.g.slot = dial_next(st.dial.items, .None, .None, true)
@@ -106,24 +72,20 @@ priv fn dial_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHan
 }
 
 priv fn dial_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, kind: HostEventKind, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if kind is HostEventKind.Menu && ev.a >= DIAL_PRESS && ev.a <= DIAL_BIND_FAILED {
-        dial_global(mut st, mut vs, host, ev, now_ns)
-        return true
-    }
-    if st.dial.hold is .Some && (kind is HostEventKind.Blur | HostEventKind.Hotkey | HostEventKind.Key | HostEventKind.Scroll) {
-        dial_cancel_hold(mut st, host)
-    }
-    if st.dial.g.phase is DialPhase.Closed { return false }
     if kind is HostEventKind.Blur | HostEventKind.Hotkey {
         if kind is HostEventKind.Hotkey && ev.a >= HOTKEY_CUSTOM_BASE.to_i32() {
             let slot = ev.a.to_u64() - HOTKEY_CUSTOM_BASE
             if slot < st.overrides.hotkeys.len() && st.overrides.hotkeys[slot].key == cmd_slug(SystemAction.OpenMouseDial) {
-                dial_finish(mut st, host, .Cancel, now_ns)
+                if st.dial.g.hold_mods == 0 { app_hide(mut st, host) }
                 return true
             }
         }
         app_hide(mut st, host)
         return kind is HostEventKind.Blur
+    }
+    if kind is HostEventKind.Mods {
+        if st.dial.g.phase is DialPhase.Wheel { dial_modifiers(mut st, host, ev.mods, now_ns) }
+        return true
     }
     if !(kind is HostEventKind.Key | HostEventKind.Text | HostEventKind.Preedit | HostEventKind.Commit |
         HostEventKind.Down | HostEventKind.Move | HostEventKind.Up | HostEventKind.Scroll) { return false }
@@ -133,31 +95,22 @@ priv fn dial_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
         return true
     }
     if kind is HostEventKind.Down | HostEventKind.Move | HostEventKind.Up {
-        if st.dial.g.serial != 0 { return true }
-        let x = ev.a.to_f32() / 16.0 - DIAL_CX
-        let y = ev.b.to_f32() / 16.0 - DIAL_CY
-        if kind is HostEventKind.Down { st.dial.g.local_down() }
-        if kind is HostEventKind.Up && !st.dial.g.local { return true }
-        dial_point_event(mut st, x, y)
-        if kind is HostEventKind.Up {
-            let outcome = st.dial.g.release(0, now_ns)
-            dial_finish(mut st, host, outcome, now_ns)
-        }
+        dial_pointer(mut st, host, ev, kind, now_ns)
         return true
     }
-    if st.dial.practice {
-        if kind is HostEventKind.Key && ev.a >= 0 { dial_key(mut st, mut vs, host, ev.a.to_u32(), ev.mods, now_ns) }
-        if kind is HostEventKind.Preedit | HostEventKind.Commit { let _ = host_tr_ime_text(host, kind is HostEventKind.Commit, ev.mods) }
-        return true
-    }
+    if kind is HostEventKind.Scroll { return true }
+    // Typing or navigating takes control from any outstanding pointer or shortcut release.
+    st.dial.g.hold_mods = 0
+    st.dial.g.local = false
     if kind is HostEventKind.Key && ev.a >= 0 {
         dial_key(mut st, mut vs, host, ev.a.to_u32(), ev.mods, now_ns)
-    } else if kind is HostEventKind.Text {
+    } else if kind is HostEventKind.Text && !st.dial.practice {
         if ev.b >= ' ' { dial_insert(mut st, mut vs, host, std.text.from_scalar(ev.b.to_u32())) }
     } else if kind is HostEventKind.Preedit | HostEventKind.Commit {
-        app_handle_ime_event(mut st, mut vs, host, kind is HostEventKind.Commit, ev, now_ns)
+        if st.dial.practice { let _ = host_tr_ime_text(host, kind is HostEventKind.Commit, ev.mods) }
+        else { app_handle_ime_event(mut st, mut vs, host, kind is HostEventKind.Commit, ev, now_ns) }
     }
-    if !(st.dial.g.phase is DialPhase.Closed) && (st.query != st.dial.query || st.input.preedit.marked.len() > 0) {
+    if st.dial.g.phase is DialPhase.Wheel && (st.query != st.dial.query || st.input.preedit.marked.len() > 0) {
         dial_refresh_query(mut st, now_epoch_s())
     }
     true

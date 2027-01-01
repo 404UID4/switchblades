@@ -262,11 +262,6 @@ test "edge moves keep spanning windows intact across offset displays (#2065)" {
     assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToTopEdge, staggered, 0.0, 1) == ui.Rect.new(320.0, 540.0, 2400.0, 300.0)
     assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToTopEdge, staggered, 12.0, 1) == ui.Rect.new(320.0, 552.0, 2400.0, 300.0)
 
-    // A window wider than the anchor still needs both displays when it exceeds their overlap.
-    let lower = ui.Rect.new(1920.0, 720.0, 1920.0, 1080.0)
-    let oversized = dual_display_geom(left, lower, ui.Rect.new(320.0, 620.0, 2400.0, 480.0))
-    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToTopEdge, oversized, 0.0, 1) == ui.Rect.new(320.0, 600.0, 2400.0, 480.0)
-
     // Mostly on the lower-right display: Move to Bottom Edge stops at the left display's bottom (1080).
     let mostly_right = dual_display_geom(left, right_offset, ui.Rect.new(1200.0, 620.0, 2400.0, 300.0))
     assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToBottomEdge, mostly_right, 0.0, 1) == ui.Rect.new(1200.0, 780.0, 2400.0, 300.0)

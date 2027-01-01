@@ -79,7 +79,7 @@ priv fn dial_advance(mut v: ui.motion.Value, target: f32, duration: f32, dt: f32
 pub fn DialMotion.step(mut p: DialMotion, g: DialGesture, m: DialMetrics, t_ns: u64, snap: bool) -> bool {
     let dt = if p.time_ns == 0 || t_ns <= p.time_ns { 0.0 } else { std.num.min(0.033, (t_ns - p.time_ns).to_f32() * 0.000000001) }
     p.time_ns = t_ns
-    let opened = g.phase is DialPhase.Pending | DialPhase.Wheel
+    let opened = g.phase is DialPhase.Wheel
     let moving = dial_advance(mut p.opening, if opened { 1.0 } else { 0.0 }, if opened { m.open_s } else { m.close_s }, dt, snap)
     if dial_advance(mut p.reveal, if g.fan && opened { 1.0 } else { 0.0 }, m.select_s, dt, snap) { moving = true }
     if dial_advance_layout(mut p, dial_target_layout(g.slot, m), m.select_s, dt, snap) { moving = true }

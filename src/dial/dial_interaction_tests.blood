@@ -1,14 +1,11 @@
 /// Exercise the production panel event path, including deferred releases.
 namespace switchblade
 
-test "Mouse Dial shortcut opens the wheel with the mouse off and toggles closed" {
+test "Mouse Dial shortcut opens the wheel and toggles closed" {
     provide { std.sys.Host, AppTest } {
         let st = dial_fixture()
         let vs = LauncherViewState.new()
         st.visible = false
-        st.dial.bound = 0
-        st.dial_config.button = 0
-        st.overrides.hotkeys = [UserHotkey { key: cmd_slug(SystemAction.OpenMouseDial), mac_keycode: 2, mods: MOD_ALT, label: "⌥D" }]
         dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
         assert st.visible && st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
         dial_test_event(mut st, mut vs, 7, KEY_LEFT.to_i32(), 0, 0, 110)
@@ -85,34 +82,30 @@ test "Mouse Dial navigation takes ownership from a held press" {
     provide { std.sys.Host, AppTest } {
         let st = dial_fixture()
         let vs = LauncherViewState.new()
-        dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 25, 100)
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
         dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 105)
-        dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 25, 110)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 110)
         assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot == .Some(0)
-        assert st.dial.g.serial == 0 && st.live.timers.items.len() == 0
+        assert st.dial.g.hold_mods == 0 && st.live.timers.items.len() == 0
         dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 115)
         assert !st.visible
     }
 }
 
-test "Practice rehearses a primary, an outer action and cancellation without commands or editor changes" {
+test "Practice rehearses a primary, an outer action and cancellation without running commands" {
     provide { std.sys.Host, AppTest } {
         let st = dial_fixture()
         let vs = LauncherViewState.new()
-        st.mode = .Settings
-        st.query = "mouse"
-        st.panel.settings.page = SettingsPage.MouseLauncher { editor: DialSettingsState { slot: 4 } }
         let saved = dial_encode(st.dial_config)
         for run: u64 in 0..4 {
             app_begin_event_batch(mut st)
-            dial_start_practice(mut st)
+            dial_open(mut st, mut vs, HostHandle { raw: 0 }, 100)
+            dial_test_event(mut st, mut vs, 7, KEY_F1.to_i32(), 0, 0, 105)
             assert app_footer_announcement(mut st).contains("Practice")
-            // The release of Try Dial itself, launcher edits and a global trigger are inert.
+            // An unmatched release and text edits never escape practice.
             dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 110)
             dial_test_event(mut st, mut vs, 8, 0, 'x', 0, 111)
             dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, 0, 112)
-            dial_test_event(mut st, mut vs, 9, DIAL_PRESS, 0, 75, 113)
-            dial_test_event(mut st, mut vs, 9, DIAL_RELEASE, -40 * 65536 + 65446, 75, 114)
             assert st.dial.practice && st.dial.g.slot is .None
             if run == 0 {
                 dial_test_event(mut st, mut vs, 4, 6000, 3680, 0, 120)
@@ -136,10 +129,36 @@ test "Practice rehearses a primary, an outer action and cancellation without com
             assert announcement == st.overlay.toast
             dial_update(mut st, mut vs, HostHandle { raw: 0 }, 400_000_000)
             assert !st.dial.practice && st.dial.g.phase == DialPhase.Closed
-            assert st.visible && st.mode is ViewMode.Settings && st.query == "mouse"
-            assert st.panel.settings.page is SettingsPage.MouseLauncher { editor } && editor.slot == 4
+            assert st.visible && st.mode is ViewMode.Root
             assert !st.overlay.paste_deck.open && st.live.timers.items.len() == 0
             assert dial_encode(st.dial_config) == saved
         }
+    }
+}
+
+test "Mouse Dial changes theme, reorders slots and assigns a search result without launching it" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_open(mut st, mut vs, host, 100)
+        dial_test_event(mut st, mut vs, 7, KEY_PAGEDOWN.to_i32(), 0, 0, 101)
+        assert st.dial_config.skin is DialSkinKind.Orbit
+        dial_test_event(mut st, mut vs, 7, KEY_PAGEUP.to_i32(), 0, 0, 102)
+        assert st.dial_config.skin is DialSkinKind.Arc
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 103)
+        dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, MOD_CMD, 104)
+        assert st.dial.g.slot == .Some(1) && st.dial.items[1].primary.title == "Clipboard"
+        dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 105)
+        for ch in "clipboard".chars() { dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 106) }
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, MOD_CMD, 107)
+        assert st.dial_config.slot(1).actions[0] == "cmd:clipboard"
+        assert st.dial.g.phase is DialPhase.Wheel && st.mode is ViewMode.Root
+        dial_open(mut st, mut vs, host, 110)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 111)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 112)
+        dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 113)
+        dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, MOD_CMD, 114)
+        assert st.dial_config.slot(1).actions[0].is_empty()
     }
 }
