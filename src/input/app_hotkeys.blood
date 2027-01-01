@@ -197,6 +197,7 @@ priv fn app_run_custom_hotkey(mut st: LauncherState, mut vs: LauncherViewState, 
                         if act is SystemAction.OpenMouseDial {
                             let hk = app_custom_hotkey_effective(st, st.overrides.hotkeys[slot])
                             if hk.mac_keycode != SUMMON_KEY_DOUBLE_TAP { st.dial.g.hold_mods = hk.mods & SUMMON_MOD_MASK }
+                            st.dial.g.awaiting_mods = st.panel.pending_show
                         }
                         app_record_cmd_launch_deferred(mut st, key, act, now_ns)
                     }

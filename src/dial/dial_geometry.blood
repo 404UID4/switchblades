@@ -109,6 +109,19 @@ priv fn dial_fan(m: DialMetrics, slot: u64, action: u64) -> DialSector {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn dial_action_width(s: DialSector, m: DialMetrics) -> f32 {
+    let length = s.span * ui.motion.TAU * (s.inner + s.edge) * 0.5
+    std.num.min(DIAL_ACTION_LABEL_W, length - 2.0 * (m.gap + m.rim + DIAL_TEXT_PAD))
+}
+
+/// Logical coordinates relative to the hub, shared by drawing, input and inspection.
+@budget(max_heap_allocs: 0)
+priv fn dial_action_rect(s: DialSector, m: DialMetrics) -> ui.Rect {
+    let (x, y) = dial_point(s.start + s.span * 0.5, s.edge + DIAL_ACTION_OFFSET)
+    dial_rect(x, y, dial_action_width(s, m) + 2.0 * DIAL_ACTION_PILL_PAD, DIAL_ACTION_PILL_H)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn dial_direction(p: DialMotion, t: f32) -> u64 {
     // Between fixed bearings, only the shared boundary between them can change the hit.
     let turn = dial_wrap(t)

@@ -2774,6 +2774,9 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (!s->focused) {
                 s->focused = true;
                 (void)push_event_shell(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = mono_ns() });
+                // A shortcut's initial press may have gone to the previous foreground window.
+                s->last_mods = win_shell_mods(s);
+                (void)push_event_shell(s, (HostEvent){ .kind = UI_EV_MODS, .mods = s->last_mods, .t_ns = mono_ns() });
             }
             return 0;
 

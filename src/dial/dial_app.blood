@@ -38,6 +38,19 @@ priv fn dial_refresh_query(mut st: LauncherState, now_s: i64) {
     st.dirty = true
 }
 
+/// Asynchronous Root updates can replace results without editing the query.
+/// Never retarget an in-progress click or an action already closing.
+priv fn dial_sync_results(mut st: LauncherState) needs { std.sys.Clock } {
+    if st.dial.query.is_empty() || st.dial.g.local || !(st.dial.g.phase is DialPhase.Wheel) { return () }
+    for i: u64 in 0..st.dial.items.len() {
+        if st.dial.items[i].primary.row is .Some(row) {
+            if i < st.rows.len() && root_row_same(row, st.rows[i]) { continue }
+        } else if i >= st.rows.len() { continue }
+        dial_refresh_query(mut st, now_epoch_s())
+        return ()
+    }
+}
+
 /// The result at this slot can change while the dial closes. Recheck its identity before dispatch.
 priv fn dial_resolve_choice(st: LauncherState, choice: DialChoice, slot: u64, now_s: i64) -> Option<DisplayRow> {
     let row = choice.row ?? return .None
@@ -61,7 +74,7 @@ priv fn dial_resolve_choice(st: LauncherState, choice: DialChoice, slot: u64, no
 }
 
 priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if st.dial.practice { return dial_detach(mut st) }
+    if st.is_live() && !host_panel_has_key_focus(host) { return app_hide(mut st, host) }
     let choice = dial_selected(st.dial) ?? return app_hide(mut st, host)
     let slot = st.dial.g.slot ?? return app_hide(mut st, host)
     let row = dial_resolve_choice(st, choice, slot, now_epoch_s())
@@ -70,7 +83,7 @@ priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
     LauncherViewState.settle_motion(mut vs)
     if choice.search { return () }
     let r = row ?? return app_hide(mut st, host)
-    if r.uri_key == "cmd:mouse_dial" { return () }
+    if r.uri_key == cmd_slug(SystemAction.OpenMouseDial) { return () }
     let primary = primary_action_for_row_for(r, false, st.overrides.clip_enter_action)
     let action = choice.action ?? primary
     if r.kind is DisplayRowKind.Command && !row_is_cmd_fallback(r) && r.uri_key.starts_with("cmd:") {
@@ -124,8 +137,8 @@ priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome
 }
 
 priv fn dial_update(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if st.dial.g.phase is DialPhase.Closed { return () }
     if !st.visible { return dial_detach(mut st) }
+    if st.dirty { dial_sync_results(mut st) }
     let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
     if st.dial.g.phase is DialPhase.Closing && (st.panel.reduced_motion || now_ns >= st.dial.close_ns + (m.close_s * 1000000000.0).to_u64()) {
         return dial_dispatch(mut st, mut vs, host, now_ns)

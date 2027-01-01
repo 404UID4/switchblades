@@ -70,12 +70,15 @@ test "Mouse Dial traversal skips unavailable targets in both rings and stops on 
     assert d.g.slot == .Some(3) && !d.g.fan
     dial_navigate(mut d, KEY_DOWN, 0, m)
     assert !d.g.fan && d.g.action is .None
+    dial_navigate(mut d, KEY_DOWN, MOD_SHIFT, m)
+    assert d.g.fan && d.g.action == .Some(0)
+    dial_navigate(mut d, KEY_UP, 0, m)
     dial_navigate(mut d, KEY_RIGHT, 0, m)
     assert d.g.slot == .Some(1)
     d.items = [DialItem {}, DialItem {}]
     dial_navigate(mut d, KEY_LEFT, 0, m)
     assert d.g.slot is .None
-    assert dial_next([], .None, .None, true) is .None
+    assert dial_next([], .None, .None, true, false) is .None
 }
 
 test "Mouse Dial navigation takes ownership from a held press" {
@@ -160,5 +163,31 @@ test "Mouse Dial changes theme, reorders slots and assigns a search result witho
         dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 113)
         dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, MOD_CMD, 114)
         assert st.dial_config.slot(1).actions[0].is_empty()
+    }
+}
+
+test "Mouse Dial reuses Root file scope and rejects Return during composition" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_config_fixture(Platform.Linux)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_open(mut st, mut vs, host, 1)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 2)
+        st.input.preedit = QueryPreedit { marked: "x" }
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 3)
+        assert st.dial.g.phase is DialPhase.Wheel
+        dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 4)
+        assert st.input.preedit.marked.is_empty() && st.visible && st.dial.g.slot == .Some(0)
+        dial_test_event(mut st, mut vs, 7, ' ', 0, 0, 5)
+        assert st.scope is SearchScope.Files
+        for ch in "meeting".chars() { dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 6) }
+        assert st.dial.destination is .Some((0, 0))
+        assert st.dial.items[0].primary.row is .Some(file) && file.kind is DisplayRowKind.Entry
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, MOD_CMD, 7)
+        assert st.dial_config.slot(0).key == st.rows[0].uri_key
+        st.rows.clear()
+        st.dirty = true
+        dial_update(mut st, mut vs, host, 9)
+        assert st.dial.items[0].primary.row is .None
     }
 }

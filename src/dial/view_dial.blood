@@ -59,29 +59,19 @@ priv fn dial_hub_lines(mut vs: LauncherViewState, c: DialCanvas, title: str, det
     dial_text(mut vs, detail, c.x, c.y + DIAL_CAPTION_Y * k, w - DIAL_TEXT_PAD * k, c.skin.m.caption * k, ui.FACE_MEDIUM, c.skin.quiet, c.alpha)
 }
 
-/// Keep a gutter between labels using the final spacing between the actions.
-@budget(max_heap_allocs: 0)
-priv fn dial_action_width(s: DialSector, m: DialMetrics) -> f32 {
-    let length = s.span * ui.motion.TAU * (s.inner + s.edge) * 0.5
-    std.num.min(DIAL_ACTION_LABEL_W, length - 2.0 * (m.gap + m.rim + DIAL_TEXT_PAD))
-}
-
-/// Fade the label in once the wedge reaches its center, keeping the text steady as the fan opens.
 @budget(max_heap_allocs: 0)
 priv fn dial_action_pill(mut vs: LauncherViewState, c: DialCanvas, title: str, s: DialSector, selected: bool, alpha: f32) {
     let opacity = c.alpha * alpha
     if opacity <= 0.002 { return () }
     let skin = c.skin
     let k = c.scale
-    let (x, y) = c.at(s.start + 0.5 * s.span, (s.inner + s.edge) * 0.5)
-    let width = dial_action_width(s, skin.m) * k
-    let height = DIAL_ACTION_PILL_H * k
-    let pill = dial_rect(x, y, width + 2.0 * DIAL_ACTION_PILL_PAD * k, height)
+    let box = dial_action_rect(s, skin.m)
+    let pill = ui.Rect.new(c.x + box.x * k, c.y + box.y * k, box.w * k, box.h * k)
     let fill = if selected { skin.selected } else { skin.tile }
     let ink = if selected { skin.inverse } else { dial_contrast(skin.ink, fill) }
-    view_layer_box(mut vs, pill, DIAL_CLIP, LAYER_OV, height * 0.5, RULE_W,
-        fill.to_ui_alpha(opacity), skin.rim.to_ui_alpha(0.18 * opacity))
-    dial_text(mut vs, title, x, y, width, TYPE_MICRO * k, skin.m.weight, ink, opacity)
+    dial_surface(mut vs, c, pill, pill.h * 0.5, fill, alpha, 2.5)
+    dial_text(mut vs, title, pill.x + pill.w * 0.5, pill.y + pill.h * 0.5,
+        pill.w - 2.0 * DIAL_ACTION_PILL_PAD * k, TYPE_MICRO * k, skin.m.weight, ink, opacity)
 }
 
 priv fn dial_ring(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: DialMotion, items: Vec<DialItem>, query: str) {
@@ -101,8 +91,8 @@ priv fn dial_ring(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: D
             let s = dial_fan(m, i, j)
             let opacity: f32 = if child.enabled() { 1.0 } else { 0.34 }
             let lit = g.action == .Some(j)
-            let face = DialSector { edge: s.inner + (s.edge - s.inner) * reveal, ..s }
-            dial_face(mut vs, c, face, lit, lit, reveal * opacity)
+            let face = DialSector { edge: s.inner + DIAL_ACTION_BAND * reveal, ..s }
+            dial_arc(mut vs, c, face, m.gap, DIAL_ACTION_BAND, if lit { c.skin.selected } else { c.skin.rim }, reveal * opacity)
             dial_action_pill(mut vs, c, child.title, s, lit, label_fade * opacity)
         }
     }

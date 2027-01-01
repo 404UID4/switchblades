@@ -13,6 +13,7 @@ pub enum DialOutcome { Commit, Cancel }
 pub struct DialGesture {
     pub phase: DialPhase = .Closed
     pub hold_mods: u32 = 0
+    pub awaiting_mods: bool = false
     pub hover: SwitcherHover = .Unanchored
     pub local: bool = false
     pub slot: Option<u64> = .None
@@ -33,6 +34,16 @@ pub fn DialGesture.clear_pick(mut g: DialGesture) {
 @budget(max_heap_allocs: 0)
 pub fn DialGesture.point(mut g: DialGesture, p: DialMotion, m: DialMetrics, x: f32, y: f32) {
     if !(g.phase is DialPhase.Wheel) { return () }
+    if g.fan && g.slot is .Some(i) {
+        for j: u64 in 0..DIAL_ACTION_COUNT {
+            let sector = dial_fan(m, i, j)
+            if dial_action_rect(sector, m).contains(x, y) {
+                g.action = .Some(j)
+                g.turn = sector.start + sector.span * 0.5
+                return ()
+            }
+        }
+    }
     let r = std.f32.sqrt(x * x + y * y)
     if !(r >= m.inner - 4.0 && r <= m.fan_edge + 12.0) {
         g.clear_pick()

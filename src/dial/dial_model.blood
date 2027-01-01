@@ -101,7 +101,7 @@ priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialI
         } else if a < context.len() {
             children.push(DialChoice { title: dial_context_label(context[a]), row: target.clone(), action: .Some(context[a].kind) })
         } else {
-            children.push(DialChoice {})
+            children.push(DialChoice { title: if results { "" } else { "Empty" } })
         }
     }
     let has_actions = false

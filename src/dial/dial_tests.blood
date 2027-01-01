@@ -45,6 +45,11 @@ test "Mouse Dial has eight continuous sectors and three reachable actions in eve
                 let (fx, fy) = dial_point(fan.start + fan.span * 0.5, (fan.inner + fan.edge) * 0.5)
                 g.point(p, m, fx, fy)
                 assert g.slot == .Some(i) && g.fan && g.action == .Some(a)
+                let pill = dial_action_rect(fan, m)
+                for px in [pill.x + 1.0, pill.right() - 1.0] {
+                    g.point(p, m, px, pill.y + pill.h * 0.5)
+                    assert g.action == .Some(a)
+                }
             }
             let (rx, ry) = dial_point(turn, m.fan_inner - 6.0)
             g.point(p, m, rx, ry)
@@ -87,6 +92,7 @@ test "Holding the configured shortcut commits once on modifier release" {
         st.visible = false
         for t in [1u64, 2u64] { dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, t) }
         assert st.visible && st.dial.g.hold_mods == MOD_ALT
+        dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT, 2)
         dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 3)
         dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 4)
         assert st.dial.g.slot == .Some(6) && st.live.timers.items.len() == 0
@@ -173,9 +179,33 @@ test "Mouse Dial keyboard navigation, typing, blur and a late release each retai
         assert st.query == "paste deck" && st.dial.g.slot is .None
         dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, 0, 200000006)
         assert st.query == "paste dec" && st.dial.query == st.query
+        st.headless = false
+        st.panel.pending_show = false
         dial_test_event(mut st, mut vs, 12, 0, 0, 0, 200000007)
         dial_test_event(mut st, mut vs, 14, 0, 0, 0, 200000008)
         assert !st.visible && st.dial.g.phase == DialPhase.Closed && st.live.timers.items.len() == 0
+    }
+}
+
+test "A late focus snapshot, crossing the panel boundary and changing chords cannot confirm a hold" {
+    for scenario in ["tap", "leave", "chord", "blur"] {
+        provide { std.sys.Host, AppTest } {
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            st.visible = false
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+            assert st.dial.g.awaiting_mods
+            if scenario != "tap" { dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT, 2) }
+            dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 3)
+            if scenario == "leave" { dial_test_event(mut st, mut vs, 3, -16, -16, 0, 4) }
+            dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 5)
+            if scenario == "chord" { dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT | MOD_CTRL, 6) }
+            dial_test_event(mut st, mut vs, 14, 0, 0, 0, 7)
+            if scenario == "blur" { dial_test_event(mut st, mut vs, 12, 0, 0, 0, 8) }
+            dial_update(mut st, mut vs, HostHandle { raw: 0 }, 500_000_000)
+            assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.hold_mods == 0
+            assert st.live.timers.items.len() == 0
+        }
     }
 }
 

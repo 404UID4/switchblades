@@ -85,7 +85,7 @@ priv fn dial_ticks(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: 
     if m.tick_count == 0 { return () }
     for i: u64 in 0..DIAL_SLOT_COUNT {
         let s = dial_sector(p, m, i)
-        let edge = s.edge + (if g.slot == .Some(i) { p.reveal.x * (m.fan_edge - m.raised) } else { 0.0 })
+        let edge = s.edge + (if g.slot == .Some(i) { p.reveal.x * (m.fan_inner - m.raised) } else { 0.0 })
         let n = std.num.max(1, (m.tick_count.to_f32() * s.span * edge / m.edge).round().to_u64())
         for j: u64 in 0..n {
             let section = j.to_f32() / n.to_f32()
@@ -96,7 +96,7 @@ priv fn dial_ticks(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: 
         }
     }
     if g.slot is .Some(i) {
-        let r = if g.fan { m.fan_edge } else { dial_sector(p, m, i).edge }
+        let r = if g.fan { m.fan_inner } else { dial_sector(p, m, i).edge }
         dial_tick(mut vs, c, g.turn, r + 4.0, 9.0, 1.7, c.skin.accent, 1.0)
     }
 }

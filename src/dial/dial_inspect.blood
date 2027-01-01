@@ -54,7 +54,7 @@ priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
                 if !title.is_empty() {
                     els.push(UiElement { ref_id: "dial:action:$j", role: .Button, selected: g.action == .Some(j),
                         label: if redact { REDACTED_CLIP } else { title.clone() },
-                        rect: dial_inspect_rect(dial_fan(m, i, j)) })
+                        rect: dial_action_rect(dial_fan(m, i, j), m).offset(DIAL_CX, DIAL_CY) })
                 }
             }
         }
