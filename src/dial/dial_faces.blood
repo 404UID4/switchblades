@@ -43,7 +43,8 @@ priv fn dial_sector_content(mut vs: LauncherViewState, c: DialCanvas, item: Dial
         dial_icon(mut vs, item.symbol, item.app_icon, x, icon_y, size, m.icon_weight, ink, alpha)
     }
     if label {
-        dial_text(mut vs, item.primary.title, x, y + DIAL_CAPTION_Y * k, DIAL_SECTOR_LABEL_W * k, m.label * k, m.weight, ink, alpha)
+        let width = if m.shape is DialShape.Disc { DIAL_DISC_LABEL_W } else { DIAL_SECTOR_LABEL_W }
+        dial_text(mut vs, item.primary.title, x, y + DIAL_CAPTION_Y * k, width * k, m.label * k, m.weight, ink, alpha)
     }
 }
 

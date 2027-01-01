@@ -171,12 +171,14 @@ priv const TYPE_HEADLINE: f32 = 14.5
 priv const TYPE_HERO: f32 = 16.0
 
 /// Mouse Dial text boxes and optical offsets in logical points.
-priv const DIAL_SECTOR_LABEL_W: f32 = 57.0
+priv const DIAL_SECTOR_LABEL_W: f32 = 67.0
+priv const DIAL_DISC_LABEL_W: f32 = 57.0
 priv const DIAL_SECTOR_ICON_Y: f32 = -8.0
-priv const DIAL_ACTION_LABEL_W: f32 = 56.0
+priv const DIAL_ACTION_LABEL_W: f32 = 64.0
+priv const TYPE_DIAL_ACTION: f32 = 10.0
 priv const DIAL_ACTION_PILL_H: f32 = 25.0
-priv const DIAL_ACTION_PILL_PAD: f32 = 4.0
-priv const DIAL_ACTION_OFFSET: f32 = 5.0
+priv const DIAL_ACTION_PILL_PAD: f32 = 3.0
+priv const DIAL_ACTION_OFFSET: f32 = 7.0
 priv const DIAL_ACTION_BAND: f32 = 3.0
 priv const DIAL_TEXT_PAD: f32 = 4.0
 priv const DIAL_HUB_TITLE_PAD: f32 = 5.0
@@ -205,7 +207,7 @@ pub struct DialMetrics {
     pub span: f32 = 84.0
     pub fan_span: f32 = 84.0
     pub icon: f32 = 19.0
-    pub label: f32 = TYPE_LABEL
+    pub label: f32 = TYPE_CHIP
     pub caption: f32 = TYPE_MICRO
     pub value: f32 = 30.0
     pub weight: u8 = ui.FACE_SEMIBOLD

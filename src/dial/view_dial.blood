@@ -71,7 +71,7 @@ priv fn dial_action_pill(mut vs: LauncherViewState, c: DialCanvas, title: str, s
     let ink = if selected { skin.inverse } else { dial_contrast(skin.ink, fill) }
     dial_surface(mut vs, c, pill, pill.h * 0.5, fill, alpha, 2.5)
     dial_text(mut vs, title, pill.x + pill.w * 0.5, pill.y + pill.h * 0.5,
-        pill.w - 2.0 * DIAL_ACTION_PILL_PAD * k, TYPE_MICRO * k, skin.m.weight, ink, opacity)
+        pill.w - 2.0 * DIAL_ACTION_PILL_PAD * k, TYPE_DIAL_ACTION * k, ui.FACE_MEDIUM, ink, opacity)
 }
 
 priv fn dial_ring(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: DialMotion, items: Vec<DialItem>, query: str) {
