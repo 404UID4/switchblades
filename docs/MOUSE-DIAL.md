@@ -37,6 +37,15 @@ Selecting **Middle**, **Back** or **Forward** reserves that button across applic
 
 Under **Settings → General → More → Mouse Dial → Theme Pack**, use the left and right arrows beside the name. You can also Tab to either arrow and press Return. The preview updates immediately. Select **Try Dial** to see the pack at full size and test your layout without running a command.
 
+<details>
+<summary>See the Clipboard → Paste Deck gesture in slow motion</summary>
+
+![Moving through Clipboard reveals three outer actions, then the pointer selects Paste Deck.](images/mouse-dial/clipboard.gif)
+
+</details>
+
+[Download the 19-second demo of all eight packs](images/mouse-dial/mouse-dial.mp4?raw=true). The recording uses demo data and a simulated pointer.
+
 Each screenshot shows **Windows → Maximize** with the outer actions open. Disc stays dark, while Frost and Chrome stay light. The other packs follow the system appearance.
 
 | Pack | Light background | Dark background |
@@ -79,6 +88,8 @@ The implementation lives in [src/dial](../src/dial). Keep new skins on the prese
 
 | Module | Responsibility |
 | --- | --- |
+| [design.blood](../src/ui/design.blood) | Define the default `DialMetrics` and each pack’s geometry, typography, spacing and timing in `dial_pack_metrics`. |
+| [theme.blood](../src/ui/theme.blood) | Resolve pack colors and tile gradients from the launcher palette and custom theme. |
 | `dial_skin` | Resolve a `DialSkinKind` and the active palette into `DialSkin`. Validate the metrics and choose readable foregrounds. |
 | `dial_geometry`, `dial_gesture`, `dial_hold` | Project moving boundaries and action arcs in logical points, hit-test the same sectors, and track ownership of the press. |
 | `dial_paint`, `dial_faces`, `view_dial` | Encode arcs, surfaces, ticks, text and icons for the panel and the Settings preview. The native icon atlases cache rotated label masks. |
