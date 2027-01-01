@@ -17,6 +17,8 @@ priv fn dial_test_event(mut st: LauncherState, mut vs: LauncherViewState, kind: 
 
 test "Mouse Dial has eight continuous sectors and three reachable actions in every theme pack" {
     for skin in DIAL_PACKS {
+        // Check the pack itself before the skin resolver can fall back to Arc.
+        assert dial_valid(dial_pack_metrics(skin))
         let m = dial_skin(skin, Palette { mode: .Light }).m
         assert dial_valid(m)
         assert !dial_valid(DialMetrics { inner: 120.0, ..m.clone() })

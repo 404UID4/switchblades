@@ -169,3 +169,96 @@ priv const TYPE_TITLE_SM: f32 = 13.5
 priv const TYPE_HEADLINE: f32 = 14.5
 /// Permission primer headlines.
 priv const TYPE_HERO: f32 = 16.0
+
+/// Mouse Dial text boxes and optical offsets in logical points.
+priv const DIAL_LABEL_W: f32 = 62.0
+priv const DIAL_LABEL_OFFSET: f32 = 11.0
+priv const DIAL_LABEL_ATLAS_PAD: f32 = 3.0
+priv const DIAL_ACTION_LABEL_W: f32 = 63.0
+priv const DIAL_ACTION_LABEL_STEP: f32 = TYPE_CHIP - TYPE_MICRO
+priv const DIAL_TEXT_PAD: f32 = 4.0
+priv const DIAL_HUB_TITLE_PAD: f32 = 5.0
+priv const DIAL_HUB_VALUE_Y: f32 = -7.5
+priv const DIAL_CAPTION_Y: f32 = 13.0
+priv const TYPE_DIAL_EMPTY: f32 = 15.0
+priv const DIAL_DISC_ICON_Y: f32 = -8.0
+priv const DIAL_DISC_LABEL_W: f32 = 57.0
+priv const DIAL_TILE_RADIUS_RATIO: f32 = 0.265
+priv const DIAL_TILE_RING_PAD: f32 = 4.0
+priv const DIAL_TILE_RING_W: f32 = 2.0
+priv const DIAL_PROMPT_H: f32 = 27.0
+priv const DIAL_PROMPT_INSET: f32 = 22.0
+priv const DIAL_PROMPT_TEXT_W: f32 = 346.0
+
+/// Mouse Dial uses the same dimensions for drawing, preview and pointer hit testing.
+/// Arc supplies the defaults. Distances are points, spans are degrees and timings are seconds.
+pub struct DialMetrics {
+    pub shape: DialShape = .Wedges
+    pub hub: f32 = 62.0
+    pub inner: f32 = 70.0
+    pub edge: f32 = 114.0
+    pub raised: f32 = 136.0
+    pub fan_inner: f32 = 142.0
+    pub fan_edge: f32 = 175.0
+    pub gap: f32 = 2.5
+    pub corner: f32 = 11.0
+    pub span: f32 = 84.0
+    pub fan_span: f32 = 84.0
+    pub icon: f32 = 19.0
+    pub label: f32 = TYPE_LABEL
+    pub caption: f32 = TYPE_MICRO
+    pub value: f32 = 30.0
+    pub weight: u8 = ui.FACE_SEMIBOLD
+    pub icon_weight: u8 = ui.FACE_MEDIUM
+    pub tick_count: u64 = 0
+    pub tick_major: u64 = 5
+    pub prompt: f32 = TYPE_LABEL
+    pub rim: f32 = 0.0
+    pub glow: f32 = 0.0
+    pub open_s: f32 = 0.25
+    pub select_s: f32 = 0.12
+    pub close_s: f32 = 0.15
+}
+
+/// Each pack overrides only the parts of the common scale that it needs.
+@budget(max_heap_allocs: 0)
+priv fn dial_pack_metrics(kind: DialSkinKind) -> DialMetrics {
+    match kind {
+        .Arc => DialMetrics {}
+        .Orbit => DialMetrics {
+            shape: .Circles, hub: 50.0, inner: 62.0, raised: 126.0,
+            fan_inner: 135.0, fan_edge: 171.0, span: 50.0, corner: 14.0, icon: 24.0,
+            open_s: 0.19, select_s: 0.10, close_s: 0.11,
+        }
+        .Tiles => DialMetrics {
+            shape: .Tiles, hub: 51.0, inner: 68.0, edge: 116.0, raised: 126.0,
+            fan_inner: 138.0, fan_edge: 174.0, span: 48.0, icon: 27.0,
+            open_s: 0.22, close_s: 0.13,
+        }
+        .Disc => DialMetrics {
+            shape: .Disc, hub: 47.0, inner: 52.0, edge: 127.0, raised: 127.0,
+            fan_inner: 133.0, fan_edge: 170.0, gap: 0.55, corner: 2.0, span: 48.0,
+            icon: ROW_ICON_SIZE, label: TYPE_MICRO - 0.5, weight: ui.FACE_MEDIUM, value: 20.0,
+            open_s: 0.18, close_s: 0.10,
+        }
+        .Frost => DialMetrics {
+            shape: .Frost, hub: 50.0, inner: 55.0, raised: 119.0,
+            fan_inner: 129.0, fan_edge: 165.0, gap: 1.0, corner: 6.0, span: 51.0,
+            icon: 24.0, weight: ui.FACE_MEDIUM, value: 22.0,
+            open_s: 0.17, select_s: 0.10, close_s: 0.12,
+        }
+        .Chrome => DialMetrics {
+            shape: .Chrome, hub: 60.0, inner: 76.0, edge: 115.0, raised: 115.0,
+            fan_inner: 139.0, fan_edge: 173.0, gap: 1.0, corner: RADIUS_ICON, span: 47.0,
+            icon: 20.0, value: 23.0,
+            open_s: 0.18, select_s: 0.11, close_s: 0.12,
+        }
+        .Outline => DialMetrics {
+            hub: 60.0, inner: 67.0, raised: 129.0, fan_inner: 136.0, fan_edge: 169.0,
+            corner: RADIUS_ICON, gap: 3.0, span: 75.0, fan_span: 75.0, rim: 1.1, tick_count: 48, tick_major: 3,
+            prompt: TYPE_UI, weight: ui.FACE_MEDIUM, icon_weight: ui.FACE_REGULAR, value: 27.0,
+            open_s: 0.14, select_s: 0.09, close_s: 0.1,
+        }
+        .Glow => DialMetrics { glow: 1.0, gap: 3.5, tick_count: 80 }
+    }
+}
