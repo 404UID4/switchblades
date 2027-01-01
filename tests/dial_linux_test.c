@@ -27,7 +27,7 @@ void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t tim
 
 // Cursor on DP-1, captured window on the main output.
 static const char press_sample[] = "press\t7" POINTER_DP "\t" TARGET_ID "\t5021\t0\t100\t80\t800\t700"
-    SCREEN_BELOW SCREEN_DP SCREEN_MAIN;
+    SCREEN_BELOW "\t0" SCREEN_DP "\t0" SCREEN_MAIN "\t1";
 
 // Exercise KWin's directed button edges with a synthetic cursor helper, without a bus or grab.
 static const char *last_signal;
@@ -205,11 +205,11 @@ static void test_samples(void) {
     uint8_t metrics[512];
     s.dial.panel = true;
     assert(sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
-    assert(strstr((char *)metrics, "SCR" SCREEN_BELOW "\nSCR" SCREEN_DP "\nSCR" SCREEN_MAIN "\n"));
     assert(k.window.id && k.window.id != k.window_token);
-    char expected[128];
-    snprintf(expected, sizeof(expected), "ACTIVE\t%" PRIu64 "\nWIN\t%" PRIu64 "\t5021\t100\t80\t800\t700\t0\t0\n",
-             k.window.id, k.window.id);
+    char expected[320];
+    snprintf(expected, sizeof(expected), "SCR" SCREEN_BELOW "\t0\nSCR" SCREEN_DP "\t0\nSCR" SCREEN_MAIN "\t%" PRIu64
+             "\nACTIVE\t%" PRIu64 "\nWIN\t%" PRIu64 "\t5021\t100\t80\t800\t700\t0\t0\n",
+             k.window.id, k.window.id, k.window.id);
     assert(strstr((char *)metrics, expected));
     sb_sh_kde_dial_panel_closed(&s);
     s.dial.panel = false;
@@ -259,7 +259,7 @@ static void test_window_identity(void) {
 
     sb_sh_kde_dial_edge(&s, true, 3);
     CHECK(!window_available(&s));
-    report_sample(&s, "press\t8" POINTER_DP "\t" TARGET_ID "\t5021\t0\t0\t0\t1920\t1040" SCREEN_DP SCREEN_MAIN);
+    report_sample(&s, "press\t8" POINTER_DP "\t" TARGET_ID "\t5021\t0\t0\t0\t1920\t1040" SCREEN_DP "\t0" SCREEN_MAIN "\t1");
     s.dial.panel = true;
     CHECK(k.window.id == first && k.window_token == 8);
     CHECK(!sb_sh_kde_dial_window_frame(&s, 8, 5021, 100, 80, 800, 700, 0));
@@ -271,7 +271,7 @@ static void test_window_identity(void) {
 
     sb_sh_kde_dial_cancel(&s);
     sb_sh_kde_dial_edge(&s, true, 4);
-    report_sample(&s, "press\t9" POINTER_DP "\t2cfc8b81418149aa830ef07932432cfb\t5021\t0\t0\t0\t1920\t1040" SCREEN_MAIN);
+    report_sample(&s, "press\t9" POINTER_DP "\t2cfc8b81418149aa830ef07932432cfb\t5021\t0\t0\t0\t1920\t1040" SCREEN_MAIN "\t1");
     CHECK(k.window.id != first && k.window_token == 9);
     CHECK(!sb_sh_kde_dial_window_frame(&s, first, 5021, 100, 80, 800, 700, 0));
 }
@@ -284,7 +284,7 @@ static void test_window_snapshot_bounds(void) {
     size_t n = strlen(sample);
     for (int i = 0; i < (int)SB_MAX_WL_OUTPUTS; ++i) {
         int x = (i - 1) * 1920;
-        int added = snprintf(sample + n, sizeof(sample) - n, "\t%d\t0\t1920\t1080\t%d\t32\t1920\t1048", x, x);
+        int added = snprintf(sample + n, sizeof(sample) - n, "\t%d\t0\t1920\t1080\t%d\t32\t1920\t1048\t%d", x, x, i == 1);
         CHECK(added > 0 && (size_t)added < sizeof(sample) - n);
         n += (size_t)added;
     }
@@ -299,7 +299,7 @@ static void test_window_snapshot_bounds(void) {
 
     // Missing identity or incomplete topology must leave the wheel usable but no target.
     const char *invalid[] = { "press\t7" POINTER_DP, "press\t7" POINTER_DP "\tunknown\t5021",
-        "press\t7" POINTER_DP "\t" TARGET_ID "\t5021\t0\t0\t0\t1920\t1040" SCREEN_DP "\t0\t0" };
+        "press\t7" POINTER_DP "\t" TARGET_ID "\t5021\t0\t0\t0\t1920\t1040" SCREEN_DP "\t0\t0\t0" };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         k.presented_press = false;
         report_sample(&s, invalid[i]);

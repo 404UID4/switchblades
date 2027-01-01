@@ -33,7 +33,7 @@ Item {
             const screen = screens[i]
             const desktop = Workspace.currentDesktopForScreen(screen)
             const work = Workspace.clientArea(Workspace.MaximizeArea, screen, desktop)
-            facts.push(...bounds(screen.geometry), ...bounds(work))
+            facts.push(...bounds(screen.geometry), ...bounds(work), screen === win.output ? 1 : 0)
         }
         return facts
     }

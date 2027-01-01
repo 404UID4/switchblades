@@ -142,6 +142,8 @@ pub struct WinDisplay {
     pub frame: ui.Rect = ui.Rect.zero()
     pub visible: ui.Rect = ui.Rect.zero()
     pub scale: f32 = 1.0
+    /// Nonzero when the compositor explicitly assigns the captured window to this output.
+    pub assigned_wid: u64 = 0
 }
 
 /// The external window the commands act on, in AX (top-left, Y-down) points.
@@ -260,12 +262,17 @@ pub fn WinGeometry.demo() -> WinGeometry {
 /// The display whose frame most intersects r; ties and zero overlap fall back to the nearest
 /// display by squared center distance over each display's visible rect.
 priv fn win_display_index_for(displays: Vec<WinDisplay>, r: ui.Rect) -> u64 {
+    win_display_for_window(displays, r, 0)
+}
+
+priv fn win_display_for_window(displays: Vec<WinDisplay>, r: ui.Rect, wid: u64) -> u64 {
     let cx = r.x + r.w * 0.5
     let cy = r.y + r.h * 0.5
     let best: u64 = 0
     let best_area: f32 = 0.0
     let best_dist2: f32 = -1.0
     for i: u64 in 0..displays.len() {
+        if wid != 0 && displays[i].assigned_wid == wid { return i }
         let d = displays[i].frame
         let iw = std.num.min(r.right(), d.right()) - std.num.max(r.x, d.x)
         let ih = std.num.min(r.bottom(), d.bottom()) - std.num.max(r.y, d.y)
@@ -580,7 +587,7 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
     let cur_frame: ui.Rect = if in_settle {
         layout.last_expected
     } else if target_fullscreen {
-        let di = win_display_index_for(geom.displays, target_frame)
+        let di = win_display_for_window(geom.displays, target_frame, target_wid)
         win_clamp_into(target_frame, geom.displays[di].visible)
     } else {
         target_frame
@@ -616,7 +623,9 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         }
     }
 
-    let cur_idx = win_display_index_for(geom.displays, cur_frame)
+    // During a rapid follow-up, the compositor may still report the output we just left.
+    let predicting = in_settle && cur_frame != target_frame
+    let cur_idx = win_display_for_window(geom.displays, cur_frame, if predicting { 0 } else { target_wid })
     let cur_scale = win_units_scale(geom.displays[cur_idx], physical)
     let tol = win_pt_as_units(WIN_CYCLE_TOL_PT, cur_scale)
     let snap_tol = win_pt_as_units(WIN_PAIR_VERIFY_TOL_PT, cur_scale)
