@@ -105,13 +105,6 @@ float switchblade_win_panel_monitor_scale(HMONITOR mon, float fallback) {
     return fallback > 0.0f ? fallback : 1.0f;
 }
 
-static bool window_is_ours(HWND hwnd) {
-    DWORD pid = 0u;
-    if (!hwnd) return false;
-    (void)GetWindowThreadProcessId(hwnd, &pid);
-    return pid != 0u && pid == GetCurrentProcessId();
-}
-
 // Compute the panel's physical placement on `work` at `target_scale`, matching
 // libs/switchblade_host/mac/panel_placement.h: reserve the expanded 460 pt height even for a
 // compact one-line panel so expanding keeps the exact same top edge without jumping.
@@ -254,13 +247,28 @@ static void panel_recenter_on_width_change(HWND hwnd, WINDOWPOS *pos) {
     pos->flags &= ~SWP_NOMOVE;
 }
 
+#define SB_PANEL_DISMISS_TIMER_ID ((UINT_PTR)0x53420546u)
+static void panel_dismiss_cancel(void);
+static bool panel_dismiss_start(HWND hwnd, ULONGLONG now_ms);
+static void panel_dismiss_tick(HWND hwnd);
+static bool panel_dismiss_suppresses_blur(ULONGLONG now_ms);
+
 static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TIMER && wp == SB_PANEL_DISMISS_TIMER_ID && hwnd == g_panel_hwnd) {
+        panel_dismiss_tick(hwnd);
+        return 0;
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) &&
+        wp == VK_ESCAPE && (ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)SB_PANEL_ESC_INJECT_TAG) {
+        return 0;
+    }
     if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
         if (g_active_host) switchblade_win_dial_ui_scale(g_active_host, blood_ui_ui_scale(g_active_host));
         if (!g_dial_panel) panel_recenter_on_width_change(hwnd, (WINDOWPOS *)lp);
     }
     WNDPROC prev = (hwnd == g_panel_hwnd) ? g_prev_wndproc : NULL;
     bool destroying = (msg == WM_NCDESTROY && hwnd == g_panel_hwnd);
+    if (destroying) panel_dismiss_cancel();
     if (destroying && prev && (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == panel_wndproc) {
         (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)prev);
     }
@@ -283,6 +291,7 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 static void panel_detach_wndproc(void) {
+    panel_dismiss_cancel();
     if (!g_panel_hwnd) return;
     if (!IsWindow(g_panel_hwnd)) {
         g_panel_hwnd = NULL;
@@ -417,7 +426,9 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
                 // Capture before the Win32 show activates: this is the window the user summoned
                 // the panel over, and the only foreign window the key retry may activate over.
                 // A show over an already visible panel has no fresh summon target, so never retry.
-                if (!IsWindowVisible(hwnd)) {
+                panel_dismiss_cancel();
+                bool was_hidden = !IsWindowVisible(hwnd);
+                if (was_hidden) {
                     g_show_foreground = GetForegroundWindow();
                     g_show_fg_is_shell_launcher = is_shell_launcher_window(g_show_foreground);
                     if (!g_dial_panel) center_panel_on_active_monitor(host, hwnd, g_show_foreground);
@@ -429,9 +440,13 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
                 g_last_unsuppressed_blur_ms = 0u;
                 switchblade_win_tray_note_panel_visible(true, false);
                 switchblade_win_capture_target(hwnd);
-                schedule_focus_check(host);
+                if (!(was_hidden && g_show_fg_is_shell_launcher &&
+                      panel_dismiss_start(hwnd, g_show_tick_ms))) {
+                    schedule_focus_check(host);
+                }
             }
         } else if (g_active_host == host) {
+            panel_dismiss_cancel();
             if (g_dial_panel) (void)switchblade_mac_dial_panel(host, 0u);
             LONG suppressed = InterlockedExchange(&g_suppress_focus_restore, 0);
             HWND prev = g_show_foreground;
@@ -513,7 +528,8 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host) {
     HWND fg = GetForegroundWindow();
     if (fg && (window_is_ours(fg) || is_ime_window(fg))) return 1u;
     ULONGLONG now = GetTickCount64();
-    if (g_show_tick_ms != 0u && now >= g_show_tick_ms && (now - g_show_tick_ms) < 180u) {
+    if ((g_show_tick_ms != 0u && now >= g_show_tick_ms && (now - g_show_tick_ms) < 180u) ||
+        panel_dismiss_suppresses_blur(now)) {
         return 1u;
     }
     g_last_unsuppressed_blur_ms = now;
@@ -593,6 +609,8 @@ static void panel_force_foreground(HWND hwnd, HWND fg, bool fg_is_shell_launcher
         if (GetForegroundWindow() != hwnd) (void)SetForegroundWindow(hwnd);
     }
 }
+
+#include "panel_win_dismiss.h"
 
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {
     if (host == 0u) return 0u;

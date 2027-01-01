@@ -1,9 +1,16 @@
-// Classify shell and input-method windows for focus restoration.
+// Classify launcher, shell and input-method windows for focus restoration.
 #pragma once
 
 #include <windows.h>
 #include <wchar.h>
 #include "panel_win_core.h"
+
+static bool window_is_ours(HWND hwnd) {
+    DWORD pid = 0u;
+    if (!hwnd) return false;
+    (void)GetWindowThreadProcessId(hwnd, &pid);
+    return pid != 0u && pid == GetCurrentProcessId();
+}
 
 static bool is_shell_desktop_window(HWND hwnd) {
     if (!hwnd) return false;
