@@ -632,13 +632,6 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
     // During a rapid follow-up, the compositor may still report the output we just left.
     let predicting = in_settle && cur_frame != target_frame
     let cur_idx = win_display_for_window(geom.displays, cur_frame, if follows_frame || predicting { 0 } else { target_wid })
-    if edge && !predicting && target_wid != 0 {
-        let assigned = win_display_for_window(geom.displays, cur_frame, target_wid)
-        if assigned != cur_idx && !win_edge_fits(geom.displays, cur_idx, cur_frame, cmd, opts)
-            && win_edge_fits(geom.displays, assigned, cur_frame, cmd, opts) {
-            cur_idx = assigned
-        }
-    }
     let cur_scale = win_units_scale(geom.displays[cur_idx], physical)
     let tol = win_pt_as_units(WIN_CYCLE_TOL_PT, cur_scale)
     let snap_tol = win_pt_as_units(WIN_PAIR_VERIFY_TOL_PT, cur_scale)
@@ -754,6 +747,13 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         win_clamp_into(rect, clamp_bounds)
     } else {
         win_clamp_fixed(rect, cur_frame.w, cur_frame.h, clamp_bounds)
+    }
+    if edge && !predicting && target_wid != 0
+        && (cur_frame.w.round() > clamp_bounds.w.round() || cur_frame.h.round() > clamp_bounds.h.round()) {
+        let assigned = win_display_for_window(geom.displays, cur_frame, target_wid)
+        if assigned != cur_idx {
+            clamped = win_edge_alternative(geom.displays, assigned, cur_frame, cmd, opts) ?? clamped
+        }
     }
     if !win_rects_close(cur_frame, clamped, 1.0) {
         win_groups_drop_member(mut layout, WinId { pid: target_pid, wid: target_wid })

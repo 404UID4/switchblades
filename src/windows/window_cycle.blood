@@ -4,6 +4,8 @@ namespace switchblade
 priv const WIN_ALMOST_MAX_DEFAULT_PCT: u64 = 90
 priv const WIN_ALMOST_MAX_PRESETS: [u64; 4] = [60, 70, 80, 90]
 priv const WIN_ALMOST_MAX_PRESET_COUNT: u64 = 4
+/// Reserve a usable strip for client-drawn title bars of varying heights.
+priv const WIN_TITLE_STRIP_PT: f32 = 40.0
 
 /// What repeating a half-window command does (Center Half honors Sizes and stays fixed otherwise).
 @derive(Eq, Copy)
@@ -67,14 +69,51 @@ priv fn win_move_to_edge(cur: ui.Rect, vis: ui.Rect, cmd: WinCommand, gap: f32) 
     }
 }
 
-/// Moving to an edge changes which adjacent displays can share the window.
-/// Check the candidate's span with the same gap and rounding as the final placement.
-priv fn win_edge_fits(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect, cmd: WinCommand, opts: WinPlanOptions) -> bool {
+/// Walk contiguous visible intervals across the title strip. A bounding box alone
+/// also includes empty corners between staggered outputs.
+@budget(max_heap_allocs: 0)
+priv fn win_title_visible(displays: Vec<WinDisplay>, rect: ui.Rect, strip_h: f32) -> bool {
+    let bottom = std.num.min(rect.bottom(), rect.y + strip_h)
+    let y = rect.y
+    while y < bottom {
+        let next_y = bottom
+        let x = rect.x
+        while x < rect.right() {
+            let end = x
+            for d in displays {
+                let v = d.visible
+                if v.y <= y && v.bottom() > y && v.x <= x && v.right() > end {
+                    end = v.right()
+                    next_y = std.num.min(next_y, v.bottom())
+                }
+            }
+            if end <= x { return false }
+            x = end
+        }
+        y = next_y
+    }
+    true
+}
+
+/// Only consider the assigned display if the normal edge move would resize.
+/// Preserve the cross-axis position when possible, then try the actual work area.
+priv fn win_edge_alternative(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect, cmd: WinCommand, opts: WinPlanOptions) -> Option<ui.Rect> {
     let display = displays[idx]
-    let gap = win_effective_gap(display.visible, win_pt_as_units(opts.gap, win_units_scale(display, opts.physical)))
+    let scale = win_units_scale(display, opts.physical)
+    let gap = win_effective_gap(display.visible, win_pt_as_units(opts.gap, scale))
     let candidate = win_move_to_edge(cur, display.visible, cmd, gap)
     let bounds = win_span_bounds(displays, idx, candidate)
-    cur.w.round() <= bounds.w.round() && cur.h.round() <= bounds.h.round()
+    if cur.w.round() > bounds.w.round() || cur.h.round() > bounds.h.round() { return .None }
+    let placed = win_clamp_into(candidate, bounds)
+    let strip = win_pt_as_units(WIN_TITLE_STRIP_PT, scale)
+    let horizontal = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
+    let edge = if horizontal { candidate.x.round() } else { candidate.y.round() }
+    if (if horizontal { placed.x } else { placed.y }) == edge && win_title_visible(displays, placed, strip) {
+        return .Some(placed)
+    }
+    let aligned = win_clamp_fixed(candidate, cur.w, cur.h, display.visible)
+    if (if horizontal { aligned.x } else { aligned.y }) != edge { return .None }
+    if win_title_visible(displays, aligned, strip) { .Some(aligned) } else { .None }
 }
 
 /// Visible bounds for a move-without-resize or Restore of `r` anchored on `displays[idx]`.
