@@ -68,7 +68,7 @@ priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<Disp
         let i = id.raw.to_u64()
         if (st.idx.name_masks[i] & APP_MASK_BIT) != 0 { return .None }
         if !OverrideStore.is_file_excluded(st.overrides, path, st.idx.entries[i].kind is EntryKind.Dir, st.platform) {
-            return .Some(row_from_entry_rc(idx_row_entry(st.idx, id), id, key.clone(), pinned, rc))
+            return .Some(row_from_slot_rc(st.idx, id, key.clone(), pinned, rc))
         }
     } else if key.starts_with("script:") {
         for sc in st.catalog.scripts.items {
