@@ -19,12 +19,19 @@ void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t tim
     }));
 }
 
-static const char press_sample[] =
-    "press\t7\t-1910\t50\tDP-1\t-1920\t0\t1920\t1080\t-1920\t32\t1920\t1048"
-    "\t5021\t0\t-1710\t90\t800\t700\t-1920\t32\t1920\t1048";
+#define POINTER_DP "\t-1910\t50\tDP-1\t-1920\t0\t1920\t1080\t-1920\t32\t1920\t1048"
+#define TARGET_ID "1cfc8b81418149aa830ef07932432cfb"
+#define SCREEN_DP "\t-1920\t0\t1920\t1080\t-1920\t32\t1920\t1048"
+#define SCREEN_MAIN "\t0\t0\t1920\t1080\t0\t0\t1920\t1040"
+#define SCREEN_BELOW "\t0\t1080\t1600\t900\t0\t1100\t1600\t880"
+
+// Cursor on DP-1, captured window on the main output.
+static const char press_sample[] = "press\t7" POINTER_DP "\t" TARGET_ID "\t5021\t0\t100\t80\t800\t700"
+    SCREEN_BELOW SCREEN_DP SCREEN_MAIN;
 
 // Exercise KWin's directed button edges with a synthetic cursor helper, without a bus or grab.
 static const char *last_signal;
+static char last_frame[128];
 static int handoffs;
 static bool no_reply;
 
@@ -57,6 +64,8 @@ static SbDBusBool mock_append(SbDBusMessageIter *iter, int type, const void *val
     (void)iter;
     if (strcmp(last_signal, "Handoff") == 0) {
         assert(strcmp(*(const char *const *)value, "123") == 0);
+    } else if (strcmp(last_signal, "Frame") == 0) {
+        snprintf(last_frame, sizeof(last_frame), "%s", *(const char *const *)value);
     }
     return value && type == SB_DBUS_TYPE_STRING;
 }
@@ -196,7 +205,12 @@ static void test_samples(void) {
     uint8_t metrics[512];
     s.dial.panel = true;
     assert(sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
-    assert(strstr((char *)metrics, "WIN\t7\t5021\t-1710\t90\t800\t700\t0\t0"));
+    assert(strstr((char *)metrics, "SCR" SCREEN_BELOW "\nSCR" SCREEN_DP "\nSCR" SCREEN_MAIN "\n"));
+    assert(k.window.id && k.window.id != k.window_token);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "ACTIVE\t%" PRIu64 "\nWIN\t%" PRIu64 "\t5021\t100\t80\t800\t700\t0\t0\n",
+             k.window.id, k.window.id);
+    assert(strstr((char *)metrics, expected));
     sb_sh_kde_dial_panel_closed(&s);
     s.dial.panel = false;
     assert(sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
@@ -210,6 +224,89 @@ static void test_samples(void) {
         exit(EXIT_FAILURE); \
     } \
 } while (0)
+
+static SbDBusBool mock_frame_reply(SbDBusConn *conn, int timeout) {
+    LinuxShell *s = (LinuxShell *)conn;
+    CHECK(timeout > 0);
+    report_sample(s, "frame\t7\t1"); // A previous gesture cannot acknowledge this one.
+    CHECK(s->dial.kde->frame_ack == 0);
+    report_sample(s, "frame\t8\t1");
+    return 1;
+}
+
+static SbDBusMsg *mock_empty_queue(SbDBusConn *conn) { (void)conn; return NULL; }
+
+static void test_window_identity(void) {
+    SbDialKde k = {
+        .owner = ":1.99", .calibrated = true, .mapped = true, .request = 6,
+        .new_signal = mock_signal, .set_destination = mock_peer,
+        .bus = { .iter_init_append = mock_begin, .iter_append_basic = mock_append, .conn_send = mock_send,
+                 .conn_flush = mock_flush, .msg_unref = mock_unref, .conn_read_write = mock_frame_reply,
+                 .conn_pop_message = mock_empty_queue },
+    };
+    LinuxShell s = { .ui_scale = 1.0, .dial.kde = &k };
+    k.conn = (SbDBusConn *)&s;
+    s.wl_outputs[0] = (SbWlOutput){ .name = 8, .proxy = (struct wl_output *)(uintptr_t)1, .connector = "DP-1" };
+    sb_sh_kde_dial_edge(&s, true, 1);
+    report_sample(&s, press_sample);
+    s.dial.panel = true;
+    const uint64_t first = k.window.id;
+    CHECK(first && k.window_token == 7);
+    sb_sh_kde_dial_edge(&s, false, 2);
+    report_sample(&s, "release\t7\t-1910\t50");
+    sb_sh_kde_dial_panel_closed(&s);
+    s.dial.panel = false;
+
+    sb_sh_kde_dial_edge(&s, true, 3);
+    CHECK(!window_available(&s));
+    report_sample(&s, "press\t8" POINTER_DP "\t" TARGET_ID "\t5021\t0\t0\t0\t1920\t1040" SCREEN_DP SCREEN_MAIN);
+    s.dial.panel = true;
+    CHECK(k.window.id == first && k.window_token == 8);
+    CHECK(!sb_sh_kde_dial_window_frame(&s, 8, 5021, 100, 80, 800, 700, 0));
+    CHECK(!sb_sh_kde_dial_window_frame(&s, first, 5022, 100, 80, 800, 700, 0));
+    CHECK(last_frame[0] == '\0');
+    CHECK(sb_sh_kde_dial_window_frame(&s, first, 5021, 100, 80, 800, 700, 0));
+    CHECK(strcmp(last_frame, "8\t0\t100\t80\t800\t700") == 0);
+    CHECK(!window_available(&s));
+
+    sb_sh_kde_dial_cancel(&s);
+    sb_sh_kde_dial_edge(&s, true, 4);
+    report_sample(&s, "press\t9" POINTER_DP "\t2cfc8b81418149aa830ef07932432cfb\t5021\t0\t0\t0\t1920\t1040" SCREEN_MAIN);
+    CHECK(k.window.id != first && k.window_token == 9);
+    CHECK(!sb_sh_kde_dial_window_frame(&s, first, 5021, 100, 80, 800, 700, 0));
+}
+
+static void test_window_snapshot_bounds(void) {
+    SbDialKde k = { .calibrated = true, .request = 7, .pressed = true };
+    LinuxShell s = { .ui_scale = 1.0, .dial.kde = &k, .dial.panel = true };
+    s.wl_outputs[0] = (SbWlOutput){ .name = 8, .proxy = (struct wl_output *)(uintptr_t)1, .connector = "DP-1" };
+    char sample[DIAL_REPORT_CAP] = "press\t7" POINTER_DP "\t" TARGET_ID "\t5021\t0\t100\t80\t800\t700";
+    size_t n = strlen(sample);
+    for (int i = 0; i < (int)SB_MAX_WL_OUTPUTS; ++i) {
+        int x = (i - 1) * 1920;
+        int added = snprintf(sample + n, sizeof(sample) - n, "\t%d\t0\t1920\t1080\t%d\t32\t1920\t1048", x, x);
+        CHECK(added > 0 && (size_t)added < sizeof(sample) - n);
+        n += (size_t)added;
+    }
+    CHECK(n > 512);
+    report_sample(&s, sample);
+    CHECK(k.window.screen_count == SB_MAX_WL_OUTPUTS);
+    uint8_t metrics[DIAL_REPORT_CAP];
+    uint64_t written = sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics));
+    CHECK(written > 512 && written == strlen((char *)metrics));
+    CHECK(sb_sh_kde_dial_window_metrics(&s, metrics, written) == 0);
+    CHECK(sb_sh_kde_dial_window_metrics(&s, metrics, written + 1) == written);
+
+    // Missing identity or incomplete topology must leave the wheel usable but no target.
+    const char *invalid[] = { "press\t7" POINTER_DP, "press\t7" POINTER_DP "\tunknown\t5021",
+        "press\t7" POINTER_DP "\t" TARGET_ID "\t5021\t0\t0\t0\t1920\t1040" SCREEN_DP "\t0\t0" };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        k.presented_press = false;
+        report_sample(&s, invalid[i]);
+        CHECK(k.presented_press && s.dial.anchored);
+        CHECK(!sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
+    }
+}
 
 static void mock_config(const char *work) {
     static const char script[] =
@@ -352,6 +449,8 @@ static void test_trial_chord(void) {
 int main(void) {
     test_trial_chord();
     test_samples();
+    test_window_identity();
+    test_window_snapshot_bounds();
     test_left_hold();
     test_restoration();
     puts("dial_linux_test: PASS");

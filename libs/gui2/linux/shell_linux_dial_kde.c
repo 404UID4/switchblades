@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include "shell_linux_dial_window.h"
 
 #define DIAL_KWIN "org.kde.KWin"
 #define DIAL_KWIN_SCRIPTING "org.kde.kwin.Scripting"
@@ -60,11 +61,8 @@ typedef struct SbDialKde {
     SbDialPoint origin;
     uint32_t request;
     uint32_t window_token;
-    uint32_t window_pid;
     uint64_t window_deadline;
-    int fullscreen;
-    SbDialBounds window;
-    SbDialBounds work;
+    SbDialWindow window;
     int frame_ack;
     char handoff_id[21]; // Opaque decimal press id from the effect.
     char temp[PATH_MAX];
@@ -505,6 +503,8 @@ static void button_edge(LinuxShell *s, bool pressed, uint64_t time_ns) {
     if (pressed) {
         if (k->pressed || k->finishing) return;
         if (++k->request == 0) ++k->request;
+        k->window_token = 0; // A fresh press ends the previous dispatch grace period.
+        k->window_deadline = 0;
         k->pressed = true;
         k->presented_press = false;
         k->moved_in_trial = false;
@@ -546,6 +546,7 @@ static uint32_t find_output(const LinuxShell *s, const char *connector) {
 }
 
 static void report_sample(LinuxShell *s, const char *payload) {
+    if (!payload || strnlen(payload, DIAL_REPORT_CAP) == DIAL_REPORT_CAP) return;
     SbDialKde *k = s->dial.kde;
     if (strcmp(payload, "ready") == 0) {
         k->helper_ready = true;
@@ -585,7 +586,7 @@ static void report_sample(LinuxShell *s, const char *payload) {
     int count = sscanf(payload, "%11[^\t]\t%u\t%d\t%d%n", phase, &token, &cursor_x, &cursor_y, &offset);
     if (count < 2) return;
     if (strcmp(phase, "frame") == 0) {
-        if (count == 3 && token == k->window_token) k->frame_ack = cursor_x == 1 ? 1 : -1;
+        if (count == 3 && token && token == k->window_token) k->frame_ack = cursor_x == 1 ? 1 : -1;
         return;
     }
     if (token != k->request || (!k->pressed && !k->finishing)) return;
@@ -594,11 +595,11 @@ static void report_sample(LinuxShell *s, const char *payload) {
     SbDialPoint at = { cursor_x, cursor_y };
     if (strcmp(phase, "press") == 0 && !k->presented_press) {
         char connector[128];
-        int o[4], area[4], f[4], w[4], full;
-        unsigned pid;
-        if (sscanf(payload + offset, "\t%127[^\t]\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%u\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
-                   connector, &o[0], &o[1], &o[2], &o[3], &area[0], &area[1], &area[2], &area[3], &pid, &full,
-                   &f[0], &f[1], &f[2], &f[3], &w[0], &w[1], &w[2], &w[3]) != 19) return;
+        int o[4], area[4], consumed = 0;
+        if (sscanf(payload + offset, "\t%127[^\t]%n", connector, &consumed) != 1) return;
+        const char *fields = payload + offset + consumed;
+        if (!dial_read_ints(&fields, o, 4)) return;
+        if (!dial_read_ints(&fields, area, 4)) return;
         uint32_t output = find_output(s, connector);
         if (!output || o[2] <= 0 || o[3] <= 0 || area[2] <= 0 || area[3] <= 0) {
             diagnose("could not match the pointer monitor to a Wayland output");
@@ -614,12 +615,8 @@ static void report_sample(LinuxShell *s, const char *payload) {
         s->dial.frame = sb_dial_frame(at.x, at.y, area[0], area[1],
             (double)area[0] + area[2], (double)area[1] + area[3], s->ui_scale);
         s->dial.anchored = true;
-        k->window_token = token;
         k->window_deadline = 0;
-        k->window_pid = pid;
-        k->fullscreen = full;
-        k->window = (SbDialBounds){ f[0], f[1], f[2], f[3] };
-        k->work = (SbDialBounds){ w[0], w[1], w[2], w[3] };
+        k->window_token = dial_read_window(&k->window, fields) ? token : 0;
         sb_sh_dial_event(s, SWITCHBLADE_MENU_DIAL_PRESS, at, k->press_ns);
     } else if (k->presented_press && strcmp(phase, "move") == 0) {
         if (k->calibrated) {
@@ -660,7 +657,7 @@ static bool drain_bus(LinuxShell *s, int wait_ms) {
             if (k->bus.iter_init(m, &iter) && k->bus.iter_get_arg_type(&iter) == SB_DBUS_TYPE_STRING) {
                 k->bus.iter_get_basic(&iter, &payload);
             }
-            if (payload && strlen(payload) < 512u) report_sample(s, payload);
+            report_sample(s, payload);
             SbDBusMsg *r = k->no_reply(m) ? NULL : k->new_reply(m);
             if (r) { (void)k->bus.conn_send(k->conn, r, NULL); k->bus.msg_unref(r); }
         }
@@ -707,31 +704,26 @@ static bool window_available(const LinuxShell *s) {
 
 uint64_t sb_sh_kde_dial_window_metrics(const LinuxShell *s, uint8_t *buf, uint64_t cap) {
     if (!window_available(s)) return 0;
-    const SbDialKde *k = s->dial.kde;
-    if (!buf || cap == 0 || k->window.w <= 0 || k->window.h <= 0 ||
-        k->work.w <= 0 || k->work.h <= 0) return 0;
-    // V1 calls its generic positional TSV representation x11. KWin supplies the same
-    // records and needs no compositor-specific JSON decoder in the planner.
-    int n = snprintf((char *)buf, (size_t)cap,
-        "WINFRAME_LINUX_V1\nBACKEND\tx11\nSELF\t%d\nSCR\t%.0f\t%.0f\t%.0f\t%.0f\nACTIVE\t%u\n"
-        "WIN\t%u\t%u\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t0\n", (int)getpid(),
-        k->work.x, k->work.y, k->work.w, k->work.h, k->window_token, k->window_token, k->window_pid,
-        k->window.x, k->window.y, k->window.w, k->window.h, k->fullscreen);
-    return n > 0 && (uint64_t)n < cap ? (uint64_t)n : 0;
+    return dial_write_metrics(&s->dial.kde->window, buf, (size_t)cap);
 }
 
 uint64_t sb_sh_kde_dial_window_frame(LinuxShell *s, uint64_t wid, uint64_t pid,
                                      float x, float y, float w, float h, uint64_t op) {
     if (!window_available(s)) return 0;
     SbDialKde *k = s->dial.kde;
-    if (wid != k->window_token || pid != k->window_pid || op > 2u) return 0;
+    if (wid != k->window.id || pid != (uint64_t)k->window.pid || op > 2u) return 0;
+    const uint32_t token = k->window_token;
     char payload[128];
     int n = snprintf(payload, sizeof(payload), "%u\t%u\t%.0f\t%.0f\t%.0f\t%.0f",
-                     k->window_token, (unsigned)op, x, y, w, h);
+                     token, (unsigned)op, x, y, w, h);
     k->frame_ack = 0;
     if (n < 0 || (size_t)n >= sizeof(payload) || !signal_helper(k, "Frame", payload)) return 0;
     uint64_t end = sb_sh_mono_ns() + 180000000uLL;
-    while (k->frame_ack == 0 && sb_sh_mono_ns() < end && drain_bus(s, 15)) {}
+    while (k->window_token == token && k->frame_ack == 0 && sb_sh_mono_ns() < end) {
+        if (!drain_bus(s, 15)) break;
+    }
+    // Processing the acknowledgement can also deliver the next gesture.
+    if (k->window_token != token) return 0;
     k->window_token = 0;
     return k->frame_ack == 1;
 }

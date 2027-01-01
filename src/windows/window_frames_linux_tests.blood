@@ -84,6 +84,40 @@ test "X11 Left Half and Next Display plan against the work area of the target's 
     }
 }
 
+/// The dial reports a single captured window but every output, in compositor order.
+priv fn lin_dial_geom(wid: u64, frame: str) -> WinGeometry {
+    lin_geom(std.text.join([
+        "WINFRAME_LINUX_V1\nBACKEND\tx11\nSELF\t4242\n",
+        "SCR\t0\t1080\t1600\t900\t0\t1100\t1600\t880\n",
+        "SCR\t-1920\t0\t1920\t1080\t-1920\t32\t1920\t1048\n",
+        "SCR\t0\t0\t1920\t1080\t0\t0\t1920\t1040\n",
+        "ACTIVE\t$wid\nWIN\t$wid\t5021\t$frame\t0\t0\n",
+    ], ""))
+}
+
+test "KDE dial restores a window across captures without touching another window of the same app" {
+    let layout = WindowLayoutState {}
+    let wid: u64 = 9_876_543_210_123_456_789
+    let first = lin_dial_geom(wid, "100\t80\t800\t700")
+    assert lin_target(first).wid == wid
+    assert plan_set_rect(mut layout, WinCommand.Maximize, first, 0.0, 1) == ui.Rect.new(0.0, 0.0, 1920.0, 1040.0)
+    let other = lin_dial_geom(wid + 1, "0\t0\t1920\t1040")
+    assert win_plan_command(mut layout, WinCommand.Restore, other, 0.0, 1_000_000_000) is WinPlan.NoRestoreHistory
+    let again = lin_dial_geom(wid, "0\t0\t1920\t1040")
+    assert plan_set_rect(mut layout, WinCommand.Restore, again, 0.0, 2_000_000_000) == lin_target(first).frame
+}
+
+test "KDE dial moves between the usable areas of adjacent and stacked outputs" {
+    let left = lin_dial_geom(42, "-1920\t32\t1920\t1048")
+    let main = lin_dial_geom(42, "0\t0\t1920\t1040")
+    let below = lin_dial_geom(42, "0\t1100\t1600\t880")
+    assert main.displays.len() == 3 && main.displays[2].frame.y == 1080.0
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.NextDisplay, left, 0.0, 1) == lin_target(main).frame
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.PreviousDisplay, main, 0.0, 1) == lin_target(left).frame
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.DisplayBelow, main, 0.0, 1) == lin_target(below).frame
+    assert win_plan_command(mut WindowLayoutState {}, WinCommand.DisplayBelow, below, 0.0, 1) is WinPlan.NoOp
+}
+
 priv fn lin_hypr_fixture() -> str {
     let monitors = std.text.join([
         "[{\"id\":0,\"name\":\"DP-1\",\"width\":3840,\"height\":2160,\"x\":0,\"y\":0,\"scale\":2.00,\"transform\":0,\"reserved\":[0,30,0,0],\"disabled\":false},",

@@ -23,6 +23,21 @@ Item {
         return [rect.x, rect.y, rect.width, rect.height].map(Math.round)
     }
 
+    // Only the press carries a window snapshot. Keep the UUID as text through QML.
+    function windowFacts(win) {
+        if (!win || !win.output || !win.internalId) return []
+        const id = String(win.internalId).replace(/[{}-]/g, "").toLowerCase()
+        const facts = [id, win.pid, win.fullScreen ? 1 : 0].concat(bounds(win.frameGeometry))
+        const screens = Workspace.screens
+        for (let i = 0; i < screens.length; ++i) {
+            const screen = screens[i]
+            const desktop = Workspace.currentDesktopForScreen(screen)
+            const work = Workspace.clientArea(Workspace.MaximizeArea, screen, desktop)
+            facts.push(...bounds(screen.geometry), ...bounds(work))
+        }
+        return facts
+    }
+
     function windowTarget() {
         const active = Workspace.activeWindow
         if (active && active.pid !== launcherPid) {
@@ -54,13 +69,7 @@ Item {
         const area = Workspace.clientArea(Workspace.MaximizeArea, output, Workspace.currentDesktopForScreen(output))
         targetWindow = windowTarget()
         targetSerial = token
-        let windowFacts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        if (targetWindow && targetWindow.output) {
-            const work = Workspace.clientArea(Workspace.MaximizeArea, targetWindow)
-            windowFacts = [targetWindow.pid, targetWindow.fullScreen ? 1 : 0]
-                .concat(bounds(targetWindow.frameGeometry), bounds(work))
-        }
-        reply(point.concat(output.name, bounds(output.geometry), bounds(area), windowFacts).join("\t"))
+        reply(point.concat(output.name, bounds(output.geometry), bounds(area), windowFacts(targetWindow)).join("\t"))
     }
 
     DBusServiceWatcher {
