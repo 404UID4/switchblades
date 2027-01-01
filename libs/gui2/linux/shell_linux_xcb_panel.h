@@ -88,6 +88,8 @@ bool sb_sh_xcb_dial_bind(LinuxShell *s, uint64_t button) {
     xcb_dial_hold_disable(s);
     uint8_t target = x_buttons[button];
     if (s->dial.xcb_button == target) return true;
+    // Retire the old trigger even if the replacement grab fails.
+    xcb_dial_ungrab_button(s);
     if (target) {
         uint16_t mask = XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
         xcb_void_cookie_t cookie = xcb_grab_button_checked(s->xcb_conn, false, s->xcb_root, mask,
@@ -95,7 +97,6 @@ bool sb_sh_xcb_dial_bind(LinuxShell *s, uint64_t button) {
         xcb_generic_error_t *error = xcb_request_check(s->xcb_conn, cookie);
         if (error) { free(error); return false; }
     }
-    xcb_dial_ungrab_button(s);
     s->dial.xcb_button = target;
     xcb_flush(s->xcb_conn);
     return true;

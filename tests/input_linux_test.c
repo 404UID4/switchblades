@@ -1,5 +1,5 @@
-// Standalone tests for Linux pointer-leave hover clearing (Wayland + X11) and
-// X11 global hotkey auto-repeat suppression in shell_linux_display.c (no display required):
+// Standalone tests for Linux pointer input, X11 dial grabs, and global hotkey auto-repeat
+// suppression in shell_linux_display.c (no display required):
 //   clang -std=c11 -O2 -Wall -Wextra -Werror \
 //     -Ilibs/gui2/linux -Ilibs/ui/mac -Ilibs/switchblade_host/mac -Ilibs/ui/.build/linux \
 //     tests/input_linux_test.c libs/gui2/linux/shell_linux_xkb.c \
@@ -19,7 +19,8 @@
 #include "shell_linux_display.c"
 
 void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns) {
-    (void)s; (void)event; (void)at; (void)time_ns;
+    (void)at;
+    sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = event, .t_ns = time_ns });
 }
 
 _Static_assert(sizeof(SbWlCursorImage) == sizeof(struct wl_cursor_image), "SbWlCursorImage ABI mismatch");
@@ -60,10 +61,12 @@ void os_lin_x11_pick_panel_pos(const OsLinMonitor *mons, uint32_t nmon, int32_t 
     if (oy) *oy = 0;
 }
 
-// Fake XCB event queue and no-op transport overrides.
+// Fake XCB event queue and transport overrides.
 static xcb_generic_event_t *g_xcb_q[128];
 static size_t               g_xcb_head = 0u;
 static size_t               g_xcb_tail = 0u;
+static bool                 g_xcb_grabbed_buttons[UINT8_MAX + 1u];
+static uint8_t              g_xcb_pending_ungrab;
 
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *c) {
     (void)c;
@@ -74,8 +77,45 @@ xcb_void_cookie_t xcb_unmap_window(xcb_connection_t *c, xcb_window_t w) {
     (void)c; (void)w;
     return (xcb_void_cookie_t){ 0 };
 }
-int xcb_flush(xcb_connection_t *c) { (void)c; return 1; }
+int xcb_flush(xcb_connection_t *c) {
+    (void)c;
+    if (g_xcb_pending_ungrab) {
+        g_xcb_grabbed_buttons[g_xcb_pending_ungrab] = false;
+        g_xcb_pending_ungrab = 0u;
+    }
+    return 1;
+}
 void xcb_disconnect(xcb_connection_t *c) { (void)c; }
+
+xcb_void_cookie_t xcb_grab_button_checked(xcb_connection_t *c, uint8_t owner_events, xcb_window_t window,
+                                         uint16_t mask, uint8_t pointer_mode, uint8_t keyboard_mode,
+                                         xcb_window_t confine_to, xcb_cursor_t cursor, uint8_t button, uint16_t modifiers) {
+    (void)c; (void)owner_events; (void)window; (void)mask; (void)pointer_mode; (void)keyboard_mode;
+    (void)confine_to; (void)cursor;
+    assert(button && modifiers == XCB_MOD_MASK_ANY);
+    return (xcb_void_cookie_t){ .sequence = button };
+}
+
+xcb_generic_error_t *xcb_request_check(xcb_connection_t *c, xcb_void_cookie_t cookie) {
+    // A checked request synchronizes earlier requests, including a pending ungrab.
+    xcb_flush(c);
+    assert(cookie.sequence > 0u && cookie.sequence <= UINT8_MAX);
+    if (cookie.sequence == 8u) { // Another client owns Back.
+        xcb_generic_error_t *error = calloc(1, sizeof(*error));
+        assert(error);
+        error->error_code = XCB_ACCESS;
+        return error;
+    }
+    g_xcb_grabbed_buttons[cookie.sequence] = true;
+    return NULL;
+}
+
+xcb_void_cookie_t xcb_ungrab_button(xcb_connection_t *c, uint8_t button, xcb_window_t window, uint16_t modifiers) {
+    (void)c; (void)window;
+    assert(button && modifiers == XCB_MOD_MASK_ANY && !g_xcb_pending_ungrab);
+    g_xcb_pending_ungrab = button;
+    return (xcb_void_cookie_t){ 0 };
+}
 
 static void q_reset(void) {
     while (g_xcb_head < g_xcb_tail) free(g_xcb_q[g_xcb_head++]);
@@ -652,6 +692,29 @@ static void test_x11_right_click(void) {
     xkb_context_unref(s.xkb_ctx);
 }
 
+static void test_x11_dial_rebind_conflict(void) {
+    int connection_tag = 0;
+    LinuxShell s = {
+        .kind = GUI2_LINUX_SURFACE_XCB, .daemon_mode = true,
+        .xcb_conn = (xcb_connection_t *)&connection_tag, .xcb_root = 0x100u,
+    };
+    g_nev = 0u;
+    assert(sb_sh_xcb_dial_bind(&s, SWITCHBLADE_DIAL_BUTTON_MIDDLE));
+    assert(g_xcb_grabbed_buttons[2] && s.dial.xcb_button == 2u);
+
+    // Change the setting while a Middle gesture is active.
+    s.dial.xcb_held = 2u;
+    s.dial.anchored = true;
+    assert(!sb_sh_xcb_dial_bind(&s, SWITCHBLADE_DIAL_BUTTON_BACK));
+    assert(!g_xcb_grabbed_buttons[2] && !s.dial.xcb_button && !s.dial.anchored);
+    assert(g_nev == 1u && g_evs[0].kind == GUI2_EV_MENU && g_evs[0].a == SWITCHBLADE_MENU_DIAL_CANCEL);
+
+    xcb_button_release_event_t middle = { .event = s.xcb_root, .detail = 2u };
+    assert(xcb_dial_button(&s, &middle, false));
+    assert(!s.dial.xcb_held && g_nev == 1u);
+    assert(!xcb_dial_button(&s, &middle, true));
+}
+
 static void test_wayland_destroy_window_backdrop_before_gpu(void) {
     reset_fake_wl();
     LinuxShell s;
@@ -693,6 +756,7 @@ int main(void) {
     test_wayland_destroy_window_backdrop_before_gpu();
     test_x11_pointer_leave();
     test_x11_right_click();
+    test_x11_dial_rebind_conflict();
     test_x11_hotkey_repeat_detectable();
     test_x11_hotkey_repeat_legacy();
     printf("input_linux_test: passed\n");
