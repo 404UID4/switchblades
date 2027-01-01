@@ -625,13 +625,20 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
 
     // A spanning window can have its center on a lower output. Anchor adjustments
     // to the frame so neither the operation nor its final clamp snaps to that output.
-    let follows_frame = cmd is WinCommand.MoveUp | WinCommand.MoveDown | WinCommand.MoveLeft | WinCommand.MoveRight
+    let edge = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge
+    let follows_frame = edge || cmd is WinCommand.MoveUp | WinCommand.MoveDown | WinCommand.MoveLeft | WinCommand.MoveRight
         | WinCommand.MakeLarger | WinCommand.MakeSmaller
-        | WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge
         | WinCommand.MaximizeWidth | WinCommand.MaximizeHeight
     // During a rapid follow-up, the compositor may still report the output we just left.
     let predicting = in_settle && cur_frame != target_frame
     let cur_idx = win_display_for_window(geom.displays, cur_frame, if follows_frame || predicting { 0 } else { target_wid })
+    if edge && !predicting && target_wid != 0 {
+        let assigned = win_display_for_window(geom.displays, cur_frame, target_wid)
+        if assigned != cur_idx && !win_edge_fits(geom.displays, cur_idx, cur_frame, cmd, opts)
+            && win_edge_fits(geom.displays, assigned, cur_frame, cmd, opts) {
+            cur_idx = assigned
+        }
+    }
     let cur_scale = win_units_scale(geom.displays[cur_idx], physical)
     let tol = win_pt_as_units(WIN_CYCLE_TOL_PT, cur_scale)
     let snap_tol = win_pt_as_units(WIN_PAIR_VERIFY_TOL_PT, cur_scale)

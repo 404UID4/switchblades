@@ -155,6 +155,31 @@ test "KDE nudges and resizes a spanning window without snapping it to the lower 
     assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MaximizeHeight, g, 0.0, 1) == ui.Rect.new(1510.0, 0.0, 900.0, 1040.0)
 }
 
+test "KDE edge moves retain both dimensions when only the assigned output fits" {
+    let stacked = lin_geom(std.text.join([
+        "WINFRAME_LINUX_V1\nBACKEND\tx11\n",
+        "SCR\t0\t0\t1280\t1080\t0\t0\t1280\t1080\t0\n",
+        "SCR\t800\t1080\t1920\t1080\t800\t1080\t1920\t1080\t42\n",
+        "ACTIVE\t42\nWIN\t42\t5021\t20\t540\t1600\t1100\t0\t0\n",
+    ], ""))
+    assert win_display_index_for(stacked.displays, lin_target(stacked).frame) == 0
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToLeftEdge, stacked, 0.0, 1) == ui.Rect.new(800.0, 540.0, 1600.0, 1100.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToRightEdge, stacked, 10.0, 1) == ui.Rect.new(1110.0, 540.0, 1600.0, 1100.0)
+    // During a burst the captured assignment still describes the earlier frame.
+    let pending = WindowLayoutState { last_pid: 5021, last_wid: 42, last_applied_ns: 100, last_expected: ui.Rect.new(21.0, 540.0, 1600.0, 1100.0) }
+    assert plan_set_rect(mut pending, WinCommand.MoveToLeftEdge, stacked, 0.0, 120).x == 0.0
+
+    // Transpose the layout to exercise the vertical edges too.
+    let side = lin_geom(std.text.join([
+        "WINFRAME_LINUX_V1\nBACKEND\tx11\n",
+        "SCR\t0\t0\t1080\t1280\t0\t0\t1080\t1280\t0\n",
+        "SCR\t1080\t800\t1080\t1920\t1080\t800\t1080\t1920\t42\n",
+        "ACTIVE\t42\nWIN\t42\t5021\t540\t20\t1100\t1600\t0\t0\n",
+    ], ""))
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToTopEdge, side, 0.0, 1) == ui.Rect.new(540.0, 800.0, 1100.0, 1600.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToBottomEdge, side, 10.0, 1) == ui.Rect.new(540.0, 1110.0, 1100.0, 1600.0)
+}
+
 priv fn lin_hypr_fixture() -> str {
     let monitors = std.text.join([
         "[{\"id\":0,\"name\":\"DP-1\",\"width\":3840,\"height\":2160,\"x\":0,\"y\":0,\"scale\":2.00,\"transform\":0,\"reserved\":[0,30,0,0],\"disabled\":false},",

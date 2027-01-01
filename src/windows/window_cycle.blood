@@ -67,6 +67,16 @@ priv fn win_move_to_edge(cur: ui.Rect, vis: ui.Rect, cmd: WinCommand, gap: f32) 
     }
 }
 
+/// Moving to an edge changes which adjacent displays can share the window.
+/// Check the candidate's span with the same gap and rounding as the final placement.
+priv fn win_edge_fits(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect, cmd: WinCommand, opts: WinPlanOptions) -> bool {
+    let display = displays[idx]
+    let gap = win_effective_gap(display.visible, win_pt_as_units(opts.gap, win_units_scale(display, opts.physical)))
+    let candidate = win_move_to_edge(cur, display.visible, cmd, gap)
+    let bounds = win_span_bounds(displays, idx, candidate)
+    cur.w.round() <= bounds.w.round() && cur.h.round() <= bounds.h.round()
+}
+
 /// Visible bounds for a move-without-resize or Restore of `r` anchored on `displays[idx]`.
 /// Starts at that display's visible rect and expands each axis independently across contiguous
 /// displays (touching or overlapping in `frame`) whose visible rect overlaps `r` on the other axis,
