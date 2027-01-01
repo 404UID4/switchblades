@@ -65,11 +65,11 @@ static void push_ev(LinuxShell *s, HostEvent ev) {
 }
 
 void sb_sh_dial_event(LinuxShell *s, int32_t event, SbDialPoint at, uint64_t time_ns) {
-    if (event == SWITCHBLADE_MENU_DIAL_PRESS && ++s->dial.serial == 0u) ++s->dial.serial;
     if (event == SWITCHBLADE_MENU_DIAL_MOVE) {
         if (s->dial.last_move && time_ns - s->dial.last_move < 8000000uLL) return;
         s->dial.last_move = time_ns;
     } else if (event == SWITCHBLADE_MENU_DIAL_PRESS) {
+        s->dial.serial = s->dial.serial == UINT32_MAX ? 1u : s->dial.serial + 1u;
         s->dial.last_move = 0;
     }
     int32_t packed = s->dial.anchored ? sb_dial_offset(s->dial.frame, at.x, at.y) : 0;

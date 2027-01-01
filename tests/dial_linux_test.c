@@ -204,6 +204,13 @@ static void test_samples(void) {
     assert(!sb_sh_kde_dial_window_metrics(&s, metrics, sizeof(metrics)));
 }
 
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
 static void mock_config(const char *work) {
     static const char script[] =
         "#!/bin/sh\n"
@@ -225,75 +232,99 @@ static void mock_config(const char *work) {
         "  *kwriteconfig6) if [ \"$value\" = --delete ]; then rm -f \"$file\"; else printf '%s\\n' \"$value\" > \"$file\"; fi;;\n"
         "esac\n";
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/kreadconfig6", work);
+    int n = snprintf(path, sizeof(path), "%s/kreadconfig6", work);
+    CHECK(n >= 0 && (size_t)n < sizeof(path));
     FILE *file = fopen(path, "wx");
-    assert(file && fputs(script, file) >= 0 && fclose(file) == 0 && chmod(path, 0700) == 0);
+    CHECK(file != NULL);
+    CHECK(fputs(script, file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(chmod(path, 0700) == 0);
     char write_path[PATH_MAX];
-    snprintf(write_path, sizeof(write_path), "%s/kwriteconfig6", work);
-    assert(link(path, write_path) == 0);
-    snprintf(path, sizeof(path), "%s:/usr/bin:/bin", work);
-    assert(setenv("PATH", path, 1) == 0 && setenv("XDG_STATE_HOME", work, 1) == 0);
-    assert(setenv("SB_DIAL_TEST_DIR", work, 1) == 0);
+    n = snprintf(write_path, sizeof(write_path), "%s/kwriteconfig6", work);
+    CHECK(n >= 0 && (size_t)n < sizeof(write_path));
+    CHECK(link(path, write_path) == 0);
+    n = snprintf(path, sizeof(path), "%s:/usr/bin:/bin", work);
+    CHECK(n >= 0 && (size_t)n < sizeof(path));
+    CHECK(setenv("PATH", path, 1) == 0);
+
+    // The lease uses XDG_STATE_HOME only when it is an absolute path.
+    CHECK(realpath(work, path) != NULL);
+    CHECK(setenv("XDG_STATE_HOME", path, 1) == 0);
+    CHECK(setenv("SB_DIAL_TEST_DIR", path, 1) == 0);
 }
 
 static void test_restoration(void) {
-    char work[] = "/tmp/switchblade-dial-test.XXXXXX";
-    assert(mkdtemp(work));
+    CHECK(mkdir(".build", 0700) == 0 || errno == EEXIST);
+    char work[] = ".build/switchblade-dial-test.XXXXXX";
+    CHECK(mkdtemp(work) != NULL);
     mock_config(work);
     int lease = open_lease();
-    assert(lease >= 0 && open_lease() == -1);
+    CHECK(lease >= 0);
+    CHECK(open_lease() == -1);
     SbDialKde k = { .lease_fd = lease, .button = 1, .guard_fd = -1 };
-    assert(put_mapping(&k));
+    CHECK(put_mapping(&k));
     char value[128];
-    assert(read_mapping(1, value, sizeof(value)) && strcmp(value, DIAL_BINDING) == 0);
-    assert(!put_mapping(&k)); // Already owned, so no second write.
+    CHECK(read_mapping(1, value, sizeof(value)));
+    CHECK(strcmp(value, DIAL_BINDING) == 0);
+    CHECK(!put_mapping(&k)); // Already owned, so no second write.
     char button_path[PATH_MAX];
     snprintf(button_path, sizeof(button_path), "%s/MiddleButton", work);
     FILE *file = fopen(button_path, "w");
-    assert(file && fputs("Disabled\n", file) >= 0 && fclose(file) == 0);
-    assert(drop_mapping(&k)); // A user edit after assignment takes precedence.
-    assert(read_mapping(1, value, sizeof(value)) && strcmp(value, "Disabled") == 0);
-    assert(!put_mapping(&k));
-    assert(unlink(button_path) == 0);
+    CHECK(file != NULL);
+    CHECK(fputs("Disabled\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(drop_mapping(&k)); // A user edit after assignment takes precedence.
+    CHECK(read_mapping(1, value, sizeof(value)));
+    CHECK(strcmp(value, "Disabled") == 0);
+    CHECK(!put_mapping(&k));
+    CHECK(unlink(button_path) == 0);
     close(lease);
 
     int ready[2];
-    assert(pipe2(ready, O_CLOEXEC) == 0);
+    CHECK(pipe2(ready, O_CLOEXEC) == 0);
     pid_t child = fork();
-    assert(child >= 0);
+    CHECK(child >= 0);
     if (child == 0) {
         close(ready[0]);
         SbDialKde owner = { .lease_fd = open_lease(), .button = 1, .guard_fd = -1 };
-        assert(owner.lease_fd >= 0 && start_guard(&owner) && put_mapping(&owner));
-        assert(write(ready[1], "y", 1) == 1);
+        CHECK(owner.lease_fd >= 0);
+        CHECK(start_guard(&owner));
+        CHECK(put_mapping(&owner));
+        CHECK(write(ready[1], "y", 1) == 1);
         pause();
         _exit(1);
     }
     close(ready[1]);
     char signal_byte = '\0';
-    assert(read(ready[0], &signal_byte, 1) == 1 && signal_byte == 'y');
+    CHECK(read(ready[0], &signal_byte, 1) == 1);
+    CHECK(signal_byte == 'y');
     close(ready[0]);
-    assert(kill(child, SIGKILL) == 0 && waitpid(child, NULL, 0) == child);
-    for (unsigned attempt = 0; attempt < 100 && (lease = open_lease()) < 0; ++attempt) {
+    CHECK(kill(child, SIGKILL) == 0);
+    CHECK(waitpid(child, NULL, 0) == child);
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        lease = open_lease();
+        if (lease >= 0) break;
         struct timespec interval = { .tv_nsec = 10000000 };
         nanosleep(&interval, NULL);
     }
-    assert(lease >= 0);
+    CHECK(lease >= 0);
     struct stat st;
-    assert(fstat(lease, &st) == 0 && st.st_size == 0);
-    assert(read_mapping(1, value, sizeof(value)) && strcmp(value, DIAL_UNASSIGNED) == 0);
+    CHECK(fstat(lease, &st) == 0);
+    CHECK(st.st_size == 0);
+    CHECK(read_mapping(1, value, sizeof(value)));
+    CHECK(strcmp(value, DIAL_UNASSIGNED) == 0);
     close(lease);
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/switchblade/dial-kde.lock", work);
-    assert(unlink(path) == 0);
+    CHECK(unlink(path) == 0);
     snprintf(path, sizeof(path), "%s/switchblade", work);
-    assert(rmdir(path) == 0);
+    CHECK(rmdir(path) == 0);
     snprintf(path, sizeof(path), "%s/kreadconfig6", work);
-    assert(unlink(path) == 0);
+    CHECK(unlink(path) == 0);
     snprintf(path, sizeof(path), "%s/kwriteconfig6", work);
-    assert(unlink(path) == 0);
-    assert(rmdir(work) == 0);
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(work) == 0);
 }
 
 static void test_trial_chord(void) {
