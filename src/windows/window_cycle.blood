@@ -96,24 +96,39 @@ priv fn win_title_visible(displays: Vec<WinDisplay>, rect: ui.Rect, strip_h: f32
 }
 
 /// Only consider the assigned display if the normal edge move would resize.
-/// Preserve the cross-axis position when possible, then try the actual work area.
+/// Try the requested gap first, then smaller whole-point gaps down to flush.
+/// Recheck the span at each position because the neighboring output may change.
 priv fn win_edge_alternative(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect, cmd: WinCommand, opts: WinPlanOptions) -> Option<ui.Rect> {
     let display = displays[idx]
     let scale = win_units_scale(display, opts.physical)
-    let gap = win_effective_gap(display.visible, win_pt_as_units(opts.gap, scale))
-    let candidate = win_move_to_edge(cur, display.visible, cmd, gap)
-    let bounds = win_span_bounds(displays, idx, candidate)
-    if cur.w.round() > bounds.w.round() || cur.h.round() > bounds.h.round() { return .None }
-    let placed = win_clamp_into(candidate, bounds)
+    let vis = display.visible
+    let gap = win_effective_gap(vis, win_pt_as_units(std.num.min(opts.gap, WIN_GAP_MAX_PT.to_f32()), scale)).round()
     let strip = win_pt_as_units(WIN_TITLE_STRIP_PT, scale)
     let horizontal = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
-    let edge = if horizontal { candidate.x.round() } else { candidate.y.round() }
-    if (if horizontal { placed.x } else { placed.y }) == edge && win_title_visible(displays, placed, strip) {
-        return .Some(placed)
+    let leading = cmd is WinCommand.MoveToLeftEdge | WinCommand.MoveToTopEdge
+    let flush = match cmd {
+        .MoveToLeftEdge => vis.x
+        .MoveToRightEdge => vis.right() - cur.w
+        .MoveToTopEdge => vis.y
+        _ => vis.bottom() - cur.h
     }
-    let aligned = win_clamp_fixed(candidate, cur.w, cur.h, display.visible)
-    if (if horizontal { aligned.x } else { aligned.y }) != edge { return .None }
-    if win_title_visible(displays, aligned, strip) { .Some(aligned) } else { .None }
+    let attempts = gap.to_u64() + 1
+    for trim: u64 in 0..attempts {
+        let inset = gap - trim.to_f32()
+        let edge = if leading { flush + inset } else { flush - inset }
+        let candidate = cur
+        if horizontal { candidate.x = edge } else { candidate.y = edge }
+        let bounds = win_span_bounds(displays, idx, candidate)
+        if cur.w.round() > bounds.w.round() || cur.h.round() > bounds.h.round() { continue }
+        // Keep the other axis in place where possible, then align to the actual work area.
+        let areas: [ui.Rect; 2] = [bounds, vis]
+        for area in areas {
+            let placed = win_clamp_fixed(candidate, cur.w, cur.h, area)
+            let origin = if horizontal { placed.x } else { placed.y }
+            if origin == edge.round() && win_title_visible(displays, placed, strip) { return .Some(placed) }
+        }
+    }
+    .None
 }
 
 /// Visible bounds for a move-without-resize or Restore of `r` anchored on `displays[idx]`.
