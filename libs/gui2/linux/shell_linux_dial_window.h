@@ -33,8 +33,8 @@ static bool dial_read_ints(const char **cursor, int *fields, size_t count) {
     return true;
 }
 
-// The planner keys history by (pid, wid). Fold all 128 bits of KWin's UUID into
-// the existing nonzero 64-bit key. Only the current gesture token authorizes Frame.
+// Hash the full KWin UUID for the planner's (pid, wid) history key.
+// Only the current gesture token authorizes a Frame request.
 static bool dial_read_window(SbDialWindow *target, const char *p) {
     if (*p != '\t') return false;
     ++p;

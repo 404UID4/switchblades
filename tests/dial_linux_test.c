@@ -120,7 +120,7 @@ static void test_left_hold(void) {
     s.dial.panel = true;
     s.visible = true;
     sb_sh_kde_dial_shown(&s);
-    assert(!handoffs); // Legacy passive subscription.
+    assert(!handoffs); // Passive subscriptions send no handoff request.
     report_sample(&s, "left-up");
     assert(k.finishing && strcmp(last_signal, "Finish") == 0);
     report_sample(&s, "release\t7\t-1910\t50");

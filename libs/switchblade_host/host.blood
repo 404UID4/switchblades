@@ -170,7 +170,8 @@ pub extern service DesktopHost {
     fn reset_panel_position(host: u64) -> u64 = "switchblade_mac_reset_panel_position"
     /// Prepares the transparent dial at the captured press (1), or restores the previous panel (0).
     fn dial_panel(host: u64, enabled: u64) -> u64 = "switchblade_mac_dial_panel"
-    /// Configures the dial trigger (0 off, 1 middle, 2 back, 3 forward). Returns 1 when applied, 2 while calibrating, 0 if unavailable.
+    /// Sets the dial trigger (0 off, 1 middle, 2 back, 3 forward, 4 left hold).
+    /// Returns 1 when applied, 2 while setup is pending, or 0 if unavailable.
     fn dial_bind(host: u64, button: u64) -> u64 = "switchblade_mac_dial_bind"
     /// Enqueues the next headless CLI script event via `blood_mac_post_event`; 0 in live mode.
     fn headless_step(host: u64) -> u64 = "switchblade_mac_headless_step"

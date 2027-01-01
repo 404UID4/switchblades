@@ -750,7 +750,7 @@ static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float 
     return wm_sway_reply_ok(reply, rlen) ? 1u : 0u;
 }
 
-// Standalone WM tests link only the existing compositor adapters.
+// Weak references let standalone window manager tests link without the dial host.
 extern uint64_t gui2_linux_kde_dial_window_metrics(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
 extern uint64_t gui2_linux_kde_dial_window_frame(uint64_t, uint64_t, uint64_t,
                                                 float, float, float, float, uint64_t) __attribute__((weak));

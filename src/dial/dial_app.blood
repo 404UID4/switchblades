@@ -1,4 +1,4 @@
-/// Only this layer hands a selected snapshot to Switchblade. Neither hover nor drawing invokes actions.
+/// Mouse Dial session lifecycle and action dispatch.
 namespace switchblade
 
 priv fn dial_sync_binding(mut st: LauncherState, host: HostHandle) needs { Input } {
@@ -29,8 +29,7 @@ priv fn dial_detach(mut st: LauncherState, host: HostHandle) needs { Panel } {
 
 priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, gesture: DialGesture, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if gesture.serial == 0 { dial_cancel_hold(mut st, host) }
-    // The next press owns the host frame already. Clearing an older session must
-    // not call the host's cancel hook on the newly captured button.
+    // Detaching here would cancel the press that just captured the panel.
     if !(st.dial.g.phase is DialPhase.Closed) { dial_clear(mut st) }
     if !st.visible {
         st.panel.reset_to_root_on_show = true
@@ -50,13 +49,13 @@ priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     }
     st.dial.g = gesture
     st.dial.motion = DialMotion { time_ns: now_ns }
-    // Present the complete ring on the first recognized frame. The candidate stays hidden.
+    // Start a recognized hold with the entire ring visible.
     if gesture.left_hold { st.dial.motion.opening = ui.motion.rest(0.18) }
     st.dial.items = dial_items(st, false, now_epoch_s())
     st.dirty = true
 }
 
-/// Rehearsal stays on the editor page, with no desktop capture or launcher query.
+/// Practice leaves the settings editor and its query intact.
 priv fn dial_start_practice(mut st: LauncherState) {
     dial_clear(mut st)
     st.dial.practice = true
@@ -84,8 +83,7 @@ priv fn dial_refresh_query(mut st: LauncherState, now_s: i64) {
     st.dirty = true
 }
 
-/// Use the same identity check as the Actions popover. A queued release on a vanished result
-/// must never activate whatever moved into that position during the closing animation.
+/// The result at this slot can change while the dial closes. Recheck its identity before dispatch.
 priv fn dial_resolve_choice(st: LauncherState, choice: DialChoice, slot: u64, now_s: i64) -> Option<DisplayRow> {
     let row = choice.row ?? return .None
     if st.dial.query != st.query { return .None }
@@ -130,8 +128,7 @@ priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
         }
     }
     if action == primary {
-        // The control socket's row runner already handles script and command
-        // confirmations, staged arguments, usage tracking and restoring Root.
+        // Use Root's execution path for confirmations, staged arguments and usage tracking.
         let timer = r.kind is DisplayRowKind.Timer
         let query = if timer && !from_search { r.copy_text.clone() } else { st.query.clone() }
         app_exec_ctl_root_row(mut st, mut vs, host, r, query, now_ns)

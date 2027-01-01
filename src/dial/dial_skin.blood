@@ -33,7 +33,7 @@ priv fn dial_pack_id(kind: DialSkinKind) -> str {
 }
 
 priv fn dial_parse_pack(id: str) -> Option<DialSkinKind> {
-    // Older files saved the original glow even when only the hold delay was edited.
+    // Only "prism" opts into Glow. A saved "glow" can be an implicit default.
     if id == "glow" { return .Some(.Arc) }
     for kind in DIAL_PACKS {
         if dial_pack_id(kind) == id { return .Some(kind) }

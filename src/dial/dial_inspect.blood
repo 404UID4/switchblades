@@ -1,7 +1,7 @@
-/// Publish labeled points inside each curved target to the existing offscreen inspector.
+/// Dial hit targets, selection announcements and motion checks.
 namespace switchblade
 
-/// Keep a spoken selection stable while springs animate or pointer moves within a sector.
+/// Announce a selection once, even when the pointer moves within the sector.
 priv fn dial_speak(mut d: DialSession, hint: str) -> str {
     if hint == d.announced { return "" }
     d.announced = hint.clone()
@@ -61,7 +61,7 @@ priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
     }
 }
 
-/// Drive the springs at 120 Hz through an opening, two rapid direction changes, fan and close.
+/// Trace a sweep across the last and first slots, then open the fan and close the dial.
 priv fn ma_trace_dial() -> MotionTrace {
     let st = ma_demo_state()
     let vs = LauncherViewState.new()

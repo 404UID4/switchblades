@@ -124,7 +124,7 @@ test "Left Hold stays invisible right up to the deadline in every theme pack" {
             dial_update(mut st, mut vs, host, 300_000_005)
             assert st.visible && st.dial.g.phase == DialPhase.Wheel
             assert st.dial.motion.opening.x > 0.0 && st.dial.g.slot is .None
-            // Inspect live-style draw commands, with the headless proof background omitted.
+            // Exclude the headless backdrop from the transparency checks.
             st.headless = false
             render_dial(mut vs, st)
             assert vs.icons.len() == 8

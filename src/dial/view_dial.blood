@@ -1,9 +1,8 @@
 /// Both the editor and the live launcher render a projection of the same eight items.
 namespace switchblade
 
-/// Rasterize short slanted labels as a monochrome symbol in the native icon atlas.
-/// The key contains an angle in 2-degree steps and a relative type size, both printable bytes.
-/// Cache by final geometry so a spring never rasterizes a new glyph mask on every frame.
+/// Encode the angle in two-degree steps and relative font size as printable bytes
+/// in the icon atlas key. See sb_dial_label in libs/ui/dial_label.h.
 priv fn dial_tangent(mut vs: LauncherViewState, label: str, x: f32, y: f32, t: f32, width: f32,
     size: f32, weight: u8, color: ThemeRgba, alpha: f32) {
     if label.is_empty() || alpha < 0.01 { return () }
@@ -90,8 +89,7 @@ priv fn dial_hub_lines(mut vs: LauncherViewState, c: DialCanvas, title: str, det
     dial_text(mut vs, detail, c.x, c.y + DIAL_CAPTION_Y * k, w - DIAL_TEXT_PAD, c.skin.m.caption * k, ui.FACE_MEDIUM, c.skin.quiet, c.alpha)
 }
 
-/// Size the atlas entry at the fan's final radius so labels keep a safe inset
-/// on compact arcs and do not churn the glyph cache during the reveal.
+/// Use the final arc width to reuse the same glyph mask throughout the animation.
 @budget(max_heap_allocs: 0)
 priv fn dial_action_width(s: DialSector, m: DialMetrics) -> f32 {
     let length = s.span * ui.motion.TAU * (s.inner + s.edge) * 0.5
@@ -179,7 +177,6 @@ priv fn dial_preview(mut vs: LauncherViewState, st: LauncherState, cx: f32, cy: 
     dial_ring(mut vs, DialCanvas { x: cx, y: cy, scale, skin }, g, p, dial_items(st, false, 0), "")
 }
 
-/// Headless fixtures deliberately use the production model and geometry.
 priv fn dial_proof(mut st: LauncherState, scene: str) {
     if !scene.ends_with("-dark") { st.panel.custom_theme.appearance = .Some(.Light) }
     for part in std.text.split(scene, "-") {

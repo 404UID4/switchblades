@@ -1,5 +1,4 @@
-// Rotated dial text goes through the existing tintable icon atlas. Keep the
-// mask grayscale so subpixel color is never rotated into the desktop surface.
+// A grayscale mask avoids colored subpixel fringes when the label rotates.
 #pragma once
 #include "../../ui/dial_label.h"
 #include <math.h>

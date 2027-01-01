@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Offscreen integration test. KWin owns the real seat and a private, unmapped
-// client cancels its click on a standalone leave. Script the compositor edges
-// around the same press gate as the effect. No desktop or input device is used.
+// Test the effect's press gate on a private KWin seat. An unmapped Wayland
+// client cancels its click on wl_pointer.leave without using desktop input.
 #include "hold_handoff.h"
 
 #include <QCoreApplication>

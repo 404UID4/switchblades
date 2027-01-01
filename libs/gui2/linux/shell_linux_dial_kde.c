@@ -204,8 +204,8 @@ static bool bool_reply(SbDialKde *k, SbDBusMsg *reply) {
     return value != 0;
 }
 
-// Limit the subscription to an explicit list of desktop IDs. Keep malformed
-// environment strings out of libdbus, which expects UTF-8.
+// Restrict click cancellation to a comma-separated list of KWin resourceClass
+// values. The ASCII check also keeps invalid UTF-8 out of libdbus.
 static bool valid_handoff_apps(const char *apps) {
     static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.,";
     size_t len = strnlen(apps, 1025u);
@@ -414,8 +414,8 @@ void sb_sh_kde_dial_cancel(LinuxShell *s) {
     if (k->loaded) (void)signal_helper(k, "Cancel", NULL);
 }
 
-// Blood has recognized the hold and the Wayland panel has a usable GPU surface.
-// Never wait for a reply. A release racing this request wins at the compositor.
+// Send a one-way handoff request once the panel is visible.
+// KWin ignores the request if the button was released in the meantime.
 void sb_sh_kde_dial_shown(LinuxShell *s) {
     SbDialKde *k = s->dial.kde;
     if (!k || !k->handoff_id[0] || !k->pressed || !k->presented_press ||
@@ -437,8 +437,7 @@ void sb_sh_kde_dial_shown(LinuxShell *s) {
 
 void sb_sh_kde_dial_panel_closed(LinuxShell *s) {
     SbDialKde *k = s->dial.kde;
-    // Blood closes the dial before invoking a selected command. Keep only that brief
-    // dispatch's foreground snapshot available to the generic window command.
+    // Window commands run after the panel closes, so retain the captured target briefly.
     if (s->dial.panel && k && k->window_token) {
         k->window_deadline = sb_sh_mono_ns() + 250000000uLL;
     }

@@ -302,7 +302,7 @@ uint64_t switchblade_mac_start_file_drag(uint64_t host, const uint8_t *path, uin
 uint64_t switchblade_mac_reset_panel_position(uint64_t host);
 // Present the dial over its captured press or restore the usual panel frame and chrome.
 uint64_t switchblade_mac_dial_panel(uint64_t host, uint64_t enabled);
-// 1 when applied, 2 while calibrating, 0 if unavailable. Button 0 disarms the trigger.
+// Button 0 disables the binding. Returns 1 when applied, 2 while setup is pending, or 0 if unavailable.
 uint64_t switchblade_mac_dial_bind(uint64_t host, uint64_t button);
 uint64_t switchblade_mac_headless_step(uint64_t host);
 uint64_t switchblade_mac_sync_frame(uint64_t host);

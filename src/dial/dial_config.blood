@@ -22,7 +22,7 @@ pub struct DialConfig {
     pub button: u64 = DIAL_BUTTON_LEFT_HOLD
     pub hold_ms: u64 = DIAL_HOLD_DEFAULT_MS
     pub skin: DialSkinKind = .Arc
-    /// Populated on the first edit or when a saved layout is loaded.
+    /// An empty list uses the built-in layout until a slot is edited or loaded.
     pub slots: Vec<DialSlotConfig> = []
     pub source: Option<str> = .None
     pub read_failed: bool = false

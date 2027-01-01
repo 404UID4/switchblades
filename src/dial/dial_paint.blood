@@ -1,5 +1,4 @@
-/// The existing GPU arc profile accepts a corner radius in end_w.y and gutter in arc.w.
-/// Every primitive here uses logical points. Preview and launcher use the same encoder.
+/// Drawing primitives use logical points in both the dial and its settings preview.
 namespace switchblade
 
 priv const DIAL_CLIP: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
@@ -31,13 +30,13 @@ priv fn dial_arc(mut vs: LauncherViewState, c: DialCanvas, face: DialSector, gap
     let sweep = face.span * ui.motion.TAU
     if hw <= 0.05 || alpha * c.alpha <= 0.001 { return () }
     let k = std.num.min(hw, std.num.min(corner * c.scale, (0.5 * sweep * face.inner - gap) * c.scale))
+    // The arc shader reads the corner radius from end_w.y and the gap from arc.w.
     vs.buffers.strokes.push(ui.stroke_inst(c.x, c.y, start, start + sweep,
         r, std.num.max(k, 0.0), hw, r * sweep, 0.0, 1.0, 0.0, gap * c.scale, 255,
         ui.STROKE_ARC, 0, ink.to_ui(), c.alpha * alpha, ui.NO_CLIP))
 }
 
-/// A stationary, single-color falloff shares the face's rounded arc geometry.
-/// Keep it inside the gutters, even during a fan reveal or rapid retarget.
+/// Limit the halo to the gap between adjacent sectors.
 @budget(max_heap_allocs: 0)
 priv fn dial_halo(mut vs: LauncherViewState, c: DialCanvas, s: DialSector, corner: f32, alpha: f32) {
     let m = c.skin.m
@@ -65,8 +64,6 @@ priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, 
     dial_arc(mut vs, c, inside, m.gap + m.rim, corner - m.rim, ink, alpha)
 }
 
-/// Fill and shadow travel together in one rounded quad. The live canvas outside
-/// the control stays transparent even if the desktop has a different appearance.
 @budget(max_heap_allocs: 0)
 priv fn dial_surface(mut vs: LauncherViewState, c: DialCanvas, r: ui.Rect, corner: f32, color: ThemeRgba, opacity: f32, lift: f32) {
     encode_quad(mut vs.buffers, r, DIAL_CLIP, ui.QUAD_RECT, 0, corner, 0.8 * c.scale,

@@ -36,8 +36,7 @@ pub struct DialSession {
 
 pub fn DialChoice.enabled(c: DialChoice) -> bool { c.search || c.row is .Some }
 
-/// The dial only surfaces direct actions. Commands requiring another picker or confirmation
-/// continue through the launcher's normal interaction, with all permissions checked there.
+/// Offer supported row actions in unassigned outer slots. Root handles confirmations.
 priv fn dial_context(st: LauncherState, row: DisplayRow, now_s: i64) -> Vec<RowAction> {
     let actions = build_actions_for_row(row, st.idx, st.catalog.usage, st.overrides, std.text.lower(st.query), now_s, st.platform)
     filter_platform_actions(mut actions, row, st.platform)

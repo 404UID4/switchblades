@@ -1,5 +1,5 @@
-// Monochrome text mask carried by an icon run. The host atlas already keys on
-// source, weight, and pixel dimensions, so this needs no shader or ABI change.
+// The two bytes after "sb.dial:" encode rotation and relative font size.
+// The remaining bytes are the UTF-8 label.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

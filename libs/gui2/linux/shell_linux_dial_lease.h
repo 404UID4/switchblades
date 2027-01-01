@@ -20,8 +20,8 @@ static int open_lease(void) {
     return fd;
 }
 
-// The detached child owns a duplicate of the same flock. When the launcher exits, the
-// write end closes and the child can safely restore the exact binding in its lease.
+// The guard inherits the lease lock. When the launcher closes the pipe,
+// the guard removes the mapping only if it still matches Switchblade's value.
 static bool start_guard(SbDialKde *k) {
     static const char script[] =
         "(\n"

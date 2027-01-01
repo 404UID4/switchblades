@@ -22,7 +22,7 @@ ctest --test-dir .build/kwin-left-hold -V
 
 The subscriber identity test creates a private install tree beside the test executable to check file identity, permissions and launcher replacement. If you reuse a build directory, it must belong to the user running the test and deny write access to the group and others.
 
-The seat test uses a private Wayland socket, a real KWin seat and an unmapped cooperating client. It scripts focus transitions and button timestamps for a click, a drag, the hold and the first click afterwards. The full effect and individual app toolkits still need checking in Plasma.
+The seat test uses a private Wayland socket and a KWin seat to simulate a click, a drag, a canceled hold and the next click. It covers one cooperating client. Test the installed effect in Plasma with each app you enable for click cancellation.
 
 For a local install, run `sudo cmake --install .build/kwin-left-hold`. For an RPM, stage with `DESTDIR` and package the resulting `switchbladelefthold.so` under the system Qt 6 plugin directory at `kwin/effects/plugins/`. Depend on the matching KWin package version. Switchblade and the effect run in the user's session after install. After replacing the effect, start a new Plasma session so KWin loads the new version.
 
