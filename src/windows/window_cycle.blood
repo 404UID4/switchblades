@@ -285,6 +285,42 @@ priv fn win_span_bounds(displays: Vec<WinDisplay>, idx: u64, r: ui.Rect) -> ui.R
     ui.Rect { x: x_lo, y: y_lo, w: ui.nonneg_f32(x_hi - x_lo), h: ui.nonneg_f32(y_hi - y_lo) }
 }
 
+/// The display whose frame most intersects r, using squared center distance to break ties.
+priv fn win_display_index_for(displays: Vec<WinDisplay>, r: ui.Rect) -> u64 {
+    win_display_for_window(displays, r, 0)
+}
+
+/// Prefer a compositor assignment for wid, falling back to the frame's overlap and center distance.
+priv fn win_display_for_window(displays: Vec<WinDisplay>, r: ui.Rect, wid: u64) -> u64 {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let best: u64 = 0
+    let best_area: f32 = 0.0
+    let best_dist2: f32 = -1.0
+    for i: u64 in 0..displays.len() {
+        if wid != 0 && displays[i].assigned_wid == wid { return i }
+        let d = displays[i].frame
+        let iw = std.num.min(r.right(), d.right()) - std.num.max(r.x, d.x)
+        let ih = std.num.min(r.bottom(), d.bottom()) - std.num.max(r.y, d.y)
+        let area = if iw > 0.0 && ih > 0.0 { iw * ih } else { 0.0 }
+        let v = displays[i].visible
+        let dx = cx - (v.x + v.w * 0.5)
+        let dy = cy - (v.y + v.h * 0.5)
+        let dist2 = dx * dx + dy * dy
+        let better: bool = if area > best_area {
+            true
+        } else if area == best_area && area > 0.0 && dist2 < best_dist2 {
+            true
+        } else if best_area == 0.0 && (best_dist2 < 0.0 || dist2 < best_dist2) {
+            true
+        } else {
+            false
+        }
+        if better { best = i; best_area = area; best_dist2 = dist2 }
+    }
+    best
+}
+
 @budget(max_heap_allocs: 0)
 priv fn win_display_before_y(displays: Vec<WinDisplay>, i: u64, j: u64) -> bool {
     let a = displays[i].frame

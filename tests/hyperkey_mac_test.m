@@ -166,6 +166,25 @@ static uint64_t now = 10 * NSEC_PER_SEC;
 #define IONotificationPortSetDispatchQueue(port, q) fakePortSetQueue(port, q)
 #define IONotificationPortDestroy(port) fakePortDestroy(port)
 #define IOServiceAddMatchingNotification(p, t, m, cb, rc, it) fakeAddMatching(p, t, m, cb, rc, it)
+static bool fakeCapsLockOn = false;
+static int capsLockGets = 0, capsLockSets = 0;
+static io_service_t fakeGetMatchingService(mach_port_t p, CFDictionaryRef m) {
+    (void)p; if (m) CFRelease(m); liveObjects++; return nextFakeObj++;
+}
+static kern_return_t fakeServiceOpen(io_service_t s, task_port_t t, uint32_t ty, io_connect_t *c) {
+    (void)s; (void)t; (void)ty; *c = 0x77; return KERN_SUCCESS;
+}
+static kern_return_t fakeGetModLock(io_connect_t c, int sel, bool *state) {
+    assert(c == 0x77 && sel == kIOHIDCapsLockState); capsLockGets++; *state = fakeCapsLockOn; return KERN_SUCCESS;
+}
+static kern_return_t fakeSetModLock(io_connect_t c, int sel, bool state) {
+    assert(c == 0x77 && sel == kIOHIDCapsLockState); capsLockSets++; fakeCapsLockOn = state; return KERN_SUCCESS;
+}
+#define IOServiceGetMatchingService(p, m) fakeGetMatchingService(p, m)
+#define IOServiceOpen(s, t, ty, c) fakeServiceOpen(s, t, ty, c)
+#define IOServiceClose(c) ((void)(c), KERN_SUCCESS)
+#define IOHIDGetModifierLockState(c, sel, st) fakeGetModLock(c, sel, st)
+#define IOHIDSetModifierLockState(c, sel, st) fakeSetModLock(c, sel, st)
 #define IOIteratorNext(it) fakeIterNext(it)
 #define IOObjectRelease(obj) fakeObjectRelease(obj)
 #define HK_WATCH_RETRY_NS (20ULL * NSEC_PER_MSEC)
@@ -220,12 +239,12 @@ static bool marked(void) { return [NSFileManager.defaultManager fileExistsAtPath
 // In-memory events only. Exercise each real HID mapping and both tap representations
 // of F18, through the exact panel conversion and the modifier bits registered on save.
 static void test_recorder(void) {
-    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E5 };
-    assert(hk_source(4) == nil);
-    NSArray *leftShift = @[@{ @"HIDKeyboardModifierMappingSrc": @0x7000000E1,
-                              @"HIDKeyboardModifierMappingDst": @0x70000006D }];
-    assert(!hk_matches(leftShift, @[], 3) && !hk_replaceable(leftShift, @[]));
-    for (unsigned key = 0; key < 4; key++) {
+    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E5, 0x7000000E0, 0x7000000E4, 0x7000000E3, 0x7000000E2, 0x7000000E1 };
+    assert(hk_source(9) == nil);
+    NSArray *f1Map = @[@{ @"HIDKeyboardModifierMappingSrc": @0x70000003A,
+                          @"HIDKeyboardModifierMappingDst": @0x70000006D }];
+    assert(!hk_matches(f1Map, @[], 3) && !hk_replaceable(f1Map, @[]));
+    for (unsigned key = 0; key < 9; key++) {
         NSArray *map = @[@{ @"HIDKeyboardModifierMappingSrc": @(usages[key]),
                              @"HIDKeyboardModifierMappingDst": @0x70000006D }];
         assert(hk_matches(map, @[], key));
@@ -295,6 +314,14 @@ static void test_options_and_hardware(void) {
     int rshiftWrites = attempts;
     assert(finish(rshiftCfg | SWITCHBLADE_HYPERKEY_SHIFT, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && shiftOn && attempts == rshiftWrites);
     assert(finish(rshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && !shiftOn && attempts == rshiftWrites);
+    // Switch to Left Ctrl (key 4, 0x7000000E0) and Left Shift (key 8, 0x7000000E1): stays clear of POLL (bit 8).
+    NSString *lctrl = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E0,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    uint64_t lctrlCfg = SWITCHBLADE_HYPERKEY_ON | (4uLL << 4);
+    assert(finish(lctrlCfg, nil, nil) == SWITCHBLADE_HYPERKEY_READY && finish(lctrlCfg, lctrl, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(lctrl)]);
+    NSString *lshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E1,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    uint64_t lshiftCfg = SWITCHBLADE_HYPERKEY_ON | (8uLL << 4);
+    assert(finish(lshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_READY && finish(lshiftCfg, lshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(lshift)]);
+    assert(finish(rshiftCfg, rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(rshift)]);
     assert(guards == 1);
     // A fresh keyboard has no map; recheck must inspect it as well as the first.
     second = @[];
@@ -557,10 +584,10 @@ static void test_unrelated_external_remaps(void) {
     assert(finish(0, nil, nil) == 0 && !armed && !marked());
     assert([current isEqual:[hk_decode(restore) arrayByAddingObjectsFromArray:isoSwap]]);
 
-    // Crash recovery also infers and restores a stale Right Shift -> F18 mapping.
-    NSString *rshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E5,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    // Crash recovery also infers and restores a stale Left Ctrl (key 4) -> F18 mapping.
+    NSString *rshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E0,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
     current = hk_decode(restore);
-    assert(finish(SWITCHBLADE_HYPERKEY_ON | (3uLL << 4), rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
+    assert(finish(SWITCHBLADE_HYPERKEY_ON | (4uLL << 4), rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
     current = [hk_decode(rshift) arrayByAddingObjectsFromArray:isoSwap];
     dispatch_sync(hk_queue(), ^{
         g_hk_apply = g_hk_restore = nil;
@@ -776,6 +803,28 @@ int main(void) {
         drain();
         assert(pollStatus(1) == SWITCHBLADE_HYPERKEY_READY);
         assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
+        assert(finish(0, nil, nil) == 0 && [current isEqual:hk_decode(restore)] && !marked());
+        // Latched Caps Lock (e.g. pressed during boot before remap) is cleared when arming Caps Lock
+        // without Quick Press: Caps Lock, preserved when Quick Press is Caps Lock or on other keys,
+        // and not polled on routine health checks.
+        fakeCapsLockOn = true; capsLockGets = capsLockSets = 0;
+        assert(finish(SWITCHBLADE_HYPERKEY_ON | SWITCHBLADE_HYPERKEY_QUICK_CAPS, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(fakeCapsLockOn && capsLockGets == 0 && capsLockSets == 0);
+        assert(finish(SWITCHBLADE_HYPERKEY_ON | SWITCHBLADE_HYPERKEY_QUICK_ESCAPE, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(!fakeCapsLockOn && capsLockGets == 1 && capsLockSets == 1);
+        g_hk_next_check = 0; (void)pollStatus(SWITCHBLADE_HYPERKEY_ON | SWITCHBLADE_HYPERKEY_QUICK_ESCAPE); drain();
+        assert(capsLockGets == 1 && capsLockSets == 1);
+        assert(finish(0, nil, nil) == 0);
+        NSString *rightOnly = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E7,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+        fakeCapsLockOn = true; capsLockGets = capsLockSets = 0;
+        assert(finish(SWITCHBLADE_HYPERKEY_ON | (1uLL << 4), rightOnly, restore) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(fakeCapsLockOn && capsLockGets == 0 && capsLockSets == 0);
+        assert(finish(0, nil, nil) == 0);
+        fakeCapsLockOn = true; capsLockGets = capsLockSets = 0;
+        assert(finish(SWITCHBLADE_HYPERKEY_ON, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(!fakeCapsLockOn && capsLockSets == 1);
+        switchblade_hyperkey_toggle_caps_lock(); drain();
+        assert(fakeCapsLockOn && capsLockSets == 2);
         assert(finish(0, nil, nil) == 0 && [current isEqual:hk_decode(restore)] && !marked());
         assert(!g_hk_watch_active && portsCreated == portsDestroyed && liveObjects == 0);
         assert([NSFileManager.defaultManager removeItemAtPath:dir error:nil]);
