@@ -14,13 +14,15 @@ Choose a style in **Settings → General → More → Mouse Dial → Theme Pack*
 
 ### Install from the launcher RPM and effect source RPM
 
+For Left Hold, run the package-installed `/usr/bin/switchblade`. The effect checks that the running executable matches this root-owned file. Restart the launcher after an upgrade. If you run a portable build, use **Open Mouse Dial**, a keyboard shortcut or a dedicated mouse button.
+
 Run these commands in the directory containing both packages. The [builddep command](https://dnf5.readthedocs.io/en/latest/dnf5_plugins/builddep.8.html) installs build dependencies. Build as your regular user.
 
 ```sh
 sudo dnf install rpm-build dnf5-plugins
-sudo dnf builddep ./switchblade-kwin-left-hold-1.1-1.src.rpm
-rpmbuild --rebuild --define "_rpmdir $PWD/rpms" ./switchblade-kwin-left-hold-1.1-1.src.rpm
-sudo dnf install ./switchblade-0.1.0-linux-x64.rpm ./rpms/x86_64/switchblade-kwin-left-hold-1.1-1*.x86_64.rpm
+sudo dnf builddep ./switchblade-kwin-left-hold-1.1-2.src.rpm
+rpmbuild --rebuild --define "_rpmdir $PWD/rpms" ./switchblade-kwin-left-hold-1.1-2.src.rpm
+sudo dnf install ./switchblade-0.1.0-linux-x64.rpm ./rpms/x86_64/switchblade-kwin-left-hold-1.1-2*.x86_64.rpm
 ```
 
 If an earlier local build already has the same version and release, use `sudo dnf reinstall ./switchblade-0.1.0-linux-x64.rpm` to replace it. Start a fresh Plasma session and run `switchblade --background`. Select **Left Hold** if your previous configuration used another trigger. If KWin cannot load the effect, use **Open Mouse Dial**, your configured shortcut or `switchblade ctl dial`. After an incompatible KWin upgrade, rebuild the companion with updated headers and reinstall it.
@@ -53,6 +55,12 @@ Only the original top-level surface of a listed native Wayland app is eligible. 
 2. Hold on empty desktop space, release after the wheel appears and click a tool. Try near a monitor edge at different display scales.
 3. Hold again, move eight logical points before the delay expires and stop. The wheel should stay closed until a fresh press.
 4. Choose **Off**, then **Left Hold**. Check that Escape cancels a visible wheel and that locking the session cancels a pending hold.
+
+### Check window actions
+
+Assign **Maximize** and **Restore** to the dial. Maximize a window, then open the dial again and restore it. Each window keeps its own previous frame, even when two windows belong to the same app.
+
+On a multi-monitor desktop, try **Next Display**, **Previous Display** and **Display Below**. The dial opens on the pointer's monitor. Window commands act on the window captured at the start of the gesture and respect the destination monitor's usable area.
 
 ## Dedicated buttons
 

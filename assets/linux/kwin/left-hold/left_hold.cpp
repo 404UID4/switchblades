@@ -13,6 +13,7 @@
 #include <window.h>
 
 #include "hold_handoff.h"
+#include "subscriber_identity.h"
 
 #include <QDBusConnection>
 #include <QDBusContext>
@@ -20,7 +21,6 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusServiceWatcher>
-#include <QFileInfo>
 #include <QPointer>
 #include <QVariantMap>
 
@@ -44,13 +44,8 @@ bool isSwitchbladeProcess(const QDBusPendingReply<QVariantMap> &reply)
     bool hasUid = false;
     const uint uid = credentials.value(QStringLiteral("UnixUserID")).toUInt(&hasUid);
     const uint pid = credentials.value(QStringLiteral("ProcessID")).toUInt();
-    if (!hasUid || uid != getuid() || pid == 0) {
-        return false;
-    }
-
-    const QFileInfo executable(QStringLiteral("/proc/%1/exe").arg(pid));
-    const QString name = QFileInfo(executable.symLinkTarget()).fileName();
-    return name == QStringLiteral("switchblade") || name == QStringLiteral("switchblade (deleted)");
+    return hasUid && uid == getuid()
+        && SubscriberIdentity::matchesInstalledExecutable(pid, "/", 0);
 }
 }
 

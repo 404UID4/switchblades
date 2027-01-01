@@ -19,13 +19,13 @@ cmake --build .build/kwin-left-hold --parallel
 ctest --test-dir .build/kwin-left-hold -V
 ```
 
-The test uses a private Wayland socket, a real KWin seat and an unmapped cooperating client. It checks a click, a drag, the hold and the first click afterwards. It scripts focus transitions and button timestamps. The full effect and individual app toolkits still need checking in Plasma.
+The subscriber identity test uses a temporary install tree and ordinary processes to check file identity, permissions and launcher replacement. The seat test uses a private Wayland socket, a real KWin seat and an unmapped cooperating client. It scripts focus transitions and button timestamps for a click, a drag, the hold and the first click afterwards. The full effect and individual app toolkits still need checking in Plasma.
 
-For a local install, run `sudo cmake --install .build/kwin-left-hold`. For an RPM, stage with `DESTDIR` and package the resulting `switchbladelefthold.so` under the system Qt 6 plugin directory at `kwin/effects/plugins/`. Depend on the matching KWin package version. Switchblade and the effect run in the user's session after install. After replacing the binary, start a new Plasma session so KWin loads the new version.
+For a local install, run `sudo cmake --install .build/kwin-left-hold`. For an RPM, stage with `DESTDIR` and package the resulting `switchbladelefthold.so` under the system Qt 6 plugin directory at `kwin/effects/plugins/`. Depend on the matching KWin package version. Switchblade and the effect run in the user's session after install. After replacing the effect, start a new Plasma session so KWin loads the new version.
 
 ## Session interface
 
-The `org.kde.KWin` session-bus service hosts `org.anomalyco.Switchblade.LeftHold` at `/org/anomalyco/Switchblade/LeftHold`. `Watch()` accepts one caller whose session-bus credentials identify the same user and a `switchblade` executable. The subscriber's unique name is the sole recipient. Only that subscriber can call `Unwatch()` to detach, and its disconnect clears the subscription.
+The `org.kde.KWin` session-bus service hosts `org.anomalyco.Switchblade.LeftHold` at `/org/anomalyco/Switchblade/LeftHold`. `Watch()` and `WatchWithHandoff()` accept one caller with the compositor's user ID and a running executable whose device and inode match the installed `/usr/bin/switchblade`. The executable and each directory in its path must be root-owned and writable only by root. Restart Switchblade after upgrading the launcher package to subscribe with the current executable. The subscriber's unique name is the sole recipient. Only that subscriber can call `Unwatch()` to detach, and its disconnect clears the subscription.
 
 The effect sends directed `Report(string)` calls to `org.anomalyco.Switchblade.Dial` at `/org/anomalyco/Switchblade/Dial`. The payload is `left-down`, `left-up`, or `left-cancel`. Locking, loss of session activity, pressing another mouse button, or adding a modifier cancels a pending hold. Input delivery stays with KWin throughout.
 

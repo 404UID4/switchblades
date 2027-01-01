@@ -1,6 +1,6 @@
 Name:           switchblade-kwin-left-hold
 Version:        1.1
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Primary button hold support for Switchblade on Plasma Wayland
 License:        MIT
 URL:            https://github.com/anomalyco/switchblade

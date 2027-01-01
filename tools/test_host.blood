@@ -337,8 +337,10 @@ priv fn run_linux_in(cc_prog: str, work: str) needs { std.sys.Env, std.sys.Fs, s
         let cpp = Compiler { tag: LINUX_TAG.clone(), prog: cxx, prefix: [], work: work.clone(),
             cflags: ["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"] }
         run_suite(cpp, mut counts, "dial_handoff_test", ["tests/dial_handoff_test.cpp"])?
+        run_suite(cpp, mut counts, "dial_subscriber_identity_test", ["assets/linux/kwin/left-hold/subscriber_identity_test.cpp"])?
     } else {
         skip_suite(mut counts, "dial_handoff_test", "requires a C++17 compiler")
+        skip_suite(mut counts, "dial_subscriber_identity_test", "requires a C++17 compiler")
     }
     if env.has_wgpu {
         run_suite_parts(cc, mut counts, "frost_linux_test",

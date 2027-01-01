@@ -18,9 +18,14 @@ target_link_libraries(switchbladelefthold PRIVATE KWin::kwin Qt6::DBus)
 
 install(TARGETS switchbladelefthold LIBRARY DESTINATION "${KDE_INSTALL_PLUGINDIR}/kwin/effects/plugins")
 
-option(BUILD_TESTING "Check KWin pointer delivery over an isolated Wayland socket" OFF)
+option(BUILD_TESTING "Build the isolated subscriber identity and KWin seat tests" OFF)
 if(BUILD_TESTING)
     enable_testing()
+    add_executable(switchblade-subscriber-identity-test subscriber_identity_test.cpp)
+    target_compile_features(switchblade-subscriber-identity-test PRIVATE cxx_std_17)
+    add_test(NAME left-hold-subscriber-identity COMMAND switchblade-subscriber-identity-test)
+    set_tests_properties(left-hold-subscriber-identity PROPERTIES TIMEOUT 10)
+
     find_package(Wayland REQUIRED COMPONENTS Client)
     add_executable(switchblade-seat-test seat_test.cpp)
     target_compile_features(switchblade-seat-test PRIVATE cxx_std_23)

@@ -16,7 +16,7 @@ Use **Settings → General → More → Mouse Dial → Try Dial** to rehearse se
 
 | Desktop | Activation |
 | --- | --- |
-| Fedora KDE Plasma on Wayland | Left Hold requires the [matching KWin effect](DIAL-KDE.md). Middle, Back and Forward use a separately approved Plasma shortcut. |
+| Fedora KDE Plasma on Wayland | Left Hold requires the [matching KWin effect and installed launcher](DIAL-KDE.md) at `/usr/bin/switchblade`. Middle, Back and Forward use a separately approved Plasma shortcut. |
 | X11 | Left Hold uses the XInput extension. The dedicated buttons use a passive grab that can conflict with another binding. |
 | Other Wayland sessions | Use **Open Mouse Dial** or bind the control command in the desktop. The compositor controls placement when pointer coordinates are unavailable. |
 | macOS | Left Hold uses AppKit mouse monitors. Dedicated buttons need Privacy & Security → Accessibility permission. |
