@@ -24,8 +24,9 @@ static void require(bool ok, const char *message)
 class TestRoot
 {
 public:
+    // Both runners build in an executable work directory. Keep the fixture there too.
     TestRoot()
-        : path((fs::temp_directory_path() / "switchblade-subscriber-XXXXXX").string())
+        : path((fs::canonical("/proc/self/exe").parent_path() / "switchblade-subscriber-XXXXXX").string())
     {
         require(mkdtemp(path.data()), "could not create a temporary install root");
     }
