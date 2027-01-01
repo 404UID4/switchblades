@@ -15,6 +15,7 @@ priv fn app_hotkey_missing(st: LauncherState, key: str) -> bool {
     if key.starts_with("ext:") { return st.catalog.exts.find_id(key) is .None }
     if key.starts_with("ql:") { return quicklink_find_idx(st.catalog.quicklinks, key[3..key.len()]) is .None }
     if key.starts_with("snip:") { return !snippet_has_key(st.catalog.snippets, key) }
+    if key.starts_with("script:") { return !script_has_key(st.catalog.scripts, key) }
     for k in st.catalog.missing_hotkey_apps { if k == key { return true } }
     false
 }
@@ -645,8 +646,9 @@ priv fn app_ax_primer_if_untrusted(mut st: LauncherState, host: HostHandle, text
     if host_ax_is_trusted() {
         false
     } else {
-        let _ = host_write_clipboard(host, text)
-        st.overlay.card = PanelCard.AxPrimer { copied: if emoji { text.clone() } else { "it" }, emoji, window_mgmt: false }
+        let ok = host_write_clipboard(host, text)
+        let copied = if !ok { "" } else if emoji { text.clone() } else { "it" }
+        st.overlay.card = PanelCard.AxPrimer { copied, emoji: ok && emoji, window_mgmt: false }
         st.dirty = true
         true
     }
@@ -657,8 +659,8 @@ priv fn app_ax_primer_if_untrusted_image(mut st: LauncherState, host: HostHandle
     if host_ax_is_trusted() {
         false
     } else {
-        let _ = host_write_clipboard_image(host, path)
-        st.overlay.card = PanelCard.AxPrimer { copied: "the image", emoji: false, window_mgmt: false }
+        let ok = host_write_clipboard_image(host, path)
+        st.overlay.card = PanelCard.AxPrimer { copied: if ok { "the image" } else { "" }, emoji: false, window_mgmt: false }
         st.dirty = true
         true
     }
