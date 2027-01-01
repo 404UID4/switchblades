@@ -118,14 +118,18 @@ test "KDE dial moves between the usable areas of adjacent and stacked outputs" {
     assert win_plan_command(mut WindowLayoutState {}, WinCommand.DisplayBelow, below, 0.0, 1) is WinPlan.NoOp
 }
 
-test "KDE uses the assigned output for a spanning window until a display move takes precedence" {
-    // KWin owns this window on the right even though more of its frame lies on the left.
-    let raw = std.text.join([
+/// KWin assigns this window to the right output even though more of its frame lies on the left.
+priv fn lin_dial_spanning() -> str {
+    std.text.join([
         "WINFRAME_LINUX_V1\nBACKEND\tx11\nSELF\t4242\n",
         "SCR\t1920\t500\t1920\t1080\t1920\t532\t1920\t1048\t42\n",
         "SCR\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t0\n",
         "ACTIVE\t42\nWIN\t42\t5021\t1510\t160\t900\t800\t0\t0\n",
     ], "")
+}
+
+test "KDE uses the assigned output for a spanning window until a display move takes precedence" {
+    let raw = lin_dial_spanning()
     let g = lin_geom(raw)
     assert win_display_index_for(g.displays, lin_target(g).frame) == 0
     assert g.displays[1].assigned_wid == 42
@@ -136,6 +140,19 @@ test "KDE uses the assigned output for a spanning window until a display move ta
     assert plan_set_rect(mut layout, WinCommand.Maximize, g, 0.0, 2) == g.displays[0].visible
     let different = lin_geom(std.text.replace(raw, "1048\t42", "1048\t99"))
     assert plan_set_rect(mut WindowLayoutState {}, WinCommand.Maximize, different, 0.0, 1) == different.displays[0].visible
+}
+
+test "KDE nudges and resizes a spanning window without snapping it to the lower output" {
+    let g = lin_geom(lin_dial_spanning())
+    let frame = lin_target(g).frame
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveUp, g, 0.0, 1) == frame.offset(0.0, -40.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveDown, g, 0.0, 1) == frame.offset(0.0, 40.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveLeft, g, 0.0, 1) == frame.offset(-40.0, 0.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveRight, g, 0.0, 1) == frame.offset(40.0, 0.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeLarger, g, 0.0, 1) == ui.Rect.new(1490.0, 140.0, 940.0, 840.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeSmaller, g, 0.0, 1) == ui.Rect.new(1530.0, 180.0, 860.0, 760.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MoveToTopEdge, g, 0.0, 1) == ui.Rect.new(1510.0, 0.0, 900.0, 800.0)
+    assert plan_set_rect(mut WindowLayoutState {}, WinCommand.MaximizeHeight, g, 0.0, 1) == ui.Rect.new(1510.0, 0.0, 900.0, 1040.0)
 }
 
 priv fn lin_hypr_fixture() -> str {
