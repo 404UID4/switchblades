@@ -137,6 +137,41 @@ test "Mouse Dial excludes its own launcher command from saved assignments" {
     assert dial_slot_row(st, 0, 0) is .None
 }
 
+test "Mouse Dial hides disabled OpenCode commands and restores saved assignments when re-enabled" {
+    let st = dial_settings_fixture(Platform.Linux)
+    st.catalog.exts = ExtRegistry.demo_for(st.platform)
+    let ask = cmd_slug(SystemAction.OpenChat)
+    let model = cmd_slug(SystemAction.EditAiModel)
+    let prompt = "ext:ai/explain"
+    let _ = OverrideStore.toggle_pin(mut st.overrides, ask)
+    let _ = OverrideStore.toggle_pin(mut st.overrides, prompt)
+    dial_assign(mut st.dial_config, 0, 0, ask)
+    dial_assign(mut st.dial_config, 0, 1, model)
+    dial_assign(mut st.dial_config, 0, 2, prompt)
+    let saved = dial_encode(st.dial_config)
+
+    st.overrides.opencode_enabled = false
+    for scope in [DialPickerScope.All, DialPickerScope.Commands] {
+        for query in ["", "Ask AI", "AI model", "Explain"] {
+            for item in dial_picker_items(st, scope, query, 0) {
+                assert item.key != ask && item.key != model && item.key != prompt
+            }
+        }
+    }
+    let disabled = dial_item(st, 0, false, 0)
+    assert !disabled.primary.enabled() && !disabled.children[0].enabled() && !disabled.children[1].enabled()
+    assert dial_resolve_row(st, "cmd:clipboard", 0) is .Some
+    assert dial_encode(st.dial_config) == saved
+
+    st.overrides.opencode_enabled = true
+    let enabled = dial_item(st, 0, false, 0)
+    assert enabled.primary.enabled() && enabled.children[0].enabled() && enabled.children[1].enabled()
+    let items = dial_picker_items(st, DialPickerScope.Commands, "", 0)
+    for key in [ask, model, prompt] {
+        assert items.any(|item: DialPickItem| -> bool { item.key == key })
+    }
+}
+
 test "Mouse Dial Settings can assign a file with files excluded from Root, move the wedge and reset the layout" {
     provide { std.sys.Host, AppTest } {
         let st = dial_settings_fixture(Platform.MacOS)

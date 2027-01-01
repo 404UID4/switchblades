@@ -131,8 +131,7 @@ priv fn dial_picker_items(st: LauncherState, scope: DialPickerScope, query: str,
             for i: u64 in 0..st.catalog.cmds.len() {
                 let cmd = st.catalog.cmds[i]
                 if OverrideStore.is_key_hidden_on(st.overrides, cmd.slug, st.platform) { continue }
-                let row = row_from_cmd_rc(st.catalog.cmds, CmdId { raw: i.to_u32() }, false, RankReceipt {})
-                dial_picker_push(mut items, mut seen, row, scope)
+                if dial_command_row(st, i, false) is .Some(row) { dial_picker_push(mut items, mut seen, row, scope) }
             }
         }
     }

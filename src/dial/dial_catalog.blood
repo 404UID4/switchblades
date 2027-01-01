@@ -53,6 +53,11 @@ priv fn dial_slot_action_has_target(st: LauncherState, slot: u64, action: u64) -
     slot < DIAL_SLOT_COUNT && dial_action_key(st.dial_config.slot(slot), action).len() > 0
 }
 
+priv fn dial_command_row(st: LauncherState, i: u64, pinned: bool) -> Option<DisplayRow> {
+    if !st.overrides.opencode_enabled && cmd_is_opencode(st.catalog.cmds[i].action) { return .None }
+    .Some(row_from_cmd_rc(st.catalog.cmds, CmdId { raw: i.to_u32() }, pinned, RankReceipt {}))
+}
+
 priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<DisplayRow> {
     if key.len() == 0 || key == cmd_slug(SystemAction.OpenMouseDial) || OverrideStore.is_key_hidden_on(st.overrides, key, st.platform) { return .None }
     let pinned = OverrideStore.is_pinned(st.overrides, key)
@@ -76,6 +81,7 @@ priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<Disp
         }
     } else if key.starts_with("ext:") && OverrideStore.ext_allows(st.overrides, key) {
         if ExtRegistry.find_uri(st.catalog.exts, key) is .Some(cmd) {
+            if !st.overrides.opencode_enabled && ext_cmd_is_opencode(cmd) { return .None }
             return .Some(row_from_ext(cmd, RowBuildFlags { pinned, has_sel: app_script_selection(st).len() > 0 }, rc))
         }
     } else if key.starts_with("snip:") {
@@ -94,9 +100,7 @@ priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<Disp
         }
     } else {
         for i: u64 in 0..st.catalog.cmds.len() {
-            if st.catalog.cmds[i].slug == key {
-                return .Some(row_from_cmd_rc(st.catalog.cmds, CmdId { raw: i.to_u32() }, pinned, rc))
-            }
+            if st.catalog.cmds[i].slug == key { return dial_command_row(st, i, pinned) }
         }
     }
     .None
