@@ -12,6 +12,7 @@ sudo dnf install gcc-c++ cmake extra-cmake-modules pkgconf-pkg-config kwin-devel
   wayland-devel libX11-devel libxcb-devel libepoxy-devel libdrm-devel vulkan-loader-devel
 rpm -q kwin kwin-devel
 kwin_wayland --version
+mkdir -p -m 0700 .build/kwin-left-hold
 cmake -S assets/linux/kwin/left-hold -B .build/kwin-left-hold \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DKDE_INSTALL_USE_QT_SYS_PATHS=ON -DSWITCHBLADE_KWIN_VERSION=6.8.4 -DBUILD_TESTING=ON
@@ -19,7 +20,9 @@ cmake --build .build/kwin-left-hold --parallel
 ctest --test-dir .build/kwin-left-hold -V
 ```
 
-The subscriber identity test uses a temporary install tree and ordinary processes to check file identity, permissions and launcher replacement. The seat test uses a private Wayland socket, a real KWin seat and an unmapped cooperating client. It scripts focus transitions and button timestamps for a click, a drag, the hold and the first click afterwards. The full effect and individual app toolkits still need checking in Plasma.
+The subscriber identity test creates a private install tree beside the test executable to check file identity, permissions and launcher replacement. If you reuse a build directory, it must belong to the user running the test and deny write access to the group and others.
+
+The seat test uses a private Wayland socket, a real KWin seat and an unmapped cooperating client. It scripts focus transitions and button timestamps for a click, a drag, the hold and the first click afterwards. The full effect and individual app toolkits still need checking in Plasma.
 
 For a local install, run `sudo cmake --install .build/kwin-left-hold`. For an RPM, stage with `DESTDIR` and package the resulting `switchbladelefthold.so` under the system Qt 6 plugin directory at `kwin/effects/plugins/`. Depend on the matching KWin package version. Switchblade and the effect run in the user's session after install. After replacing the effect, start a new Plasma session so KWin loads the new version.
 

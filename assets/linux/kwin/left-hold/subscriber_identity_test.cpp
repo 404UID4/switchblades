@@ -23,11 +23,17 @@ static void require(bool ok, const char *message)
 
 class TestRoot
 {
+    const Switchblade::SubscriberIdentity::FileDescriptor m_buildDir;
+
 public:
-    // Both runners build in an executable work directory. Keep the fixture there too.
     TestRoot()
-        : path((fs::canonical("/proc/self/exe").parent_path() / "switchblade-subscriber-XXXXXX").string())
+        : m_buildDir(open(fs::canonical("/proc/self/exe").parent_path().c_str(),
+                          O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
     {
+        require(Switchblade::SubscriberIdentity::trustedDirectory(m_buildDir.get(), getuid()),
+                "use a build directory owned by the test user without group or other write access");
+        // Keep creation, execution and cleanup relative to the same checked directory, even if renamed.
+        path = "/proc/self/fd/" + std::to_string(m_buildDir.get()) + "/switchblade-subscriber-XXXXXX";
         require(mkdtemp(path.data()), "could not create a temporary install root");
     }
 
@@ -97,6 +103,8 @@ static void installFixture(const fs::path &path)
 static void testSubscriberIdentity()
 {
     const TestRoot root;
+    constexpr auto shared = fs::perms::group_all | fs::perms::others_all;
+    require((fs::status(root.path).permissions() & shared) == fs::perms::none, "fixture root is not private");
     const auto bin = fs::path(root.path) / "usr/bin";
     const auto installed = bin / "switchblade";
     const auto otherBin = fs::path(root.path) / "elsewhere";
