@@ -58,10 +58,18 @@ priv fn dial_context_label(a: RowAction) -> str {
 }
 
 priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialItem {
-    let target = if results { st.rows.get_cloned(i) } else { dial_slot_row(st, i, now_s) }
-    let search = !results && dial_slot_is_search(st, i)
-    let title = if !results { dial_slot_title(st, i) } else if target is .Some(r) { r.title.clone() } else { "" }
-    let symbol = if results { "" } else { dial_slot_symbol(st, i) }
+    let targets = if results { DialTargets {} } else { dial_targets(st.dial_config, i) }
+    let target = if results { st.rows.get_cloned(i) } else { dial_resolve_row(st, targets.key, now_s) }
+    let search = targets.key == DIAL_SEARCH_KEY
+    let title = if !targets.title.is_empty() { targets.title.clone() }
+        else if search { "Search" }
+        else if target is .Some(row) { row.title.clone() }
+        else if results { "" }
+        else {
+            let tail = alias_key_tail(targets.key)
+            if targets.key.starts_with("app:") || targets.key.starts_with("file:") { path_basename(tail, st.platform) } else { tail }
+        }
+    let symbol = targets.symbol.clone()
     let icon = ""
     let value = title.clone()
     let detail = if search { "everything" } else { "Unavailable" }
@@ -70,8 +78,11 @@ priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialI
         if symbol.len() == 0 { symbol = if row.sf_symbol.len() > 0 { row.sf_symbol.clone() } else { "circle" } }
         if row.kind is DisplayRowKind.App { icon = row.copy_text.clone() }
         detail = row.kind_label.clone()
-        if results || !dial_slot_action_has_target(st, i, 0) || !dial_slot_action_has_target(st, i, 1) || !dial_slot_action_has_target(st, i, 2) {
-            context = dial_context(st, row, now_s)
+        for pos: u64 in 0..DIAL_ACTION_COUNT {
+            if targets.actions[pos].is_empty() {
+                context = dial_context(st, row, now_s)
+                break
+            }
         }
         if !results {
             match row.uri_key {
@@ -89,11 +100,11 @@ priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialI
         value = "Find"
         detail = "All sources"
     }
-    let children: Vec<DialChoice> = []
-    for a: u64 in 0..3 {
-        if !results && dial_slot_action_has_target(st, i, a) {
-            let alt = dial_slot_action_row(st, i, a, now_s)
-            let name = dial_action_title(st, i, a)
+    let children: Vec<DialChoice> = Vec.with_capacity(DIAL_ACTION_COUNT)
+    for a: u64 in 0..DIAL_ACTION_COUNT {
+        if !targets.actions[a].is_empty() {
+            let alt = dial_resolve_row(st, targets.actions[a], now_s)
+            let name = targets.labels[a].clone()
             if name.is_empty() {
                 name = if alt is .Some(row) { row.title.clone() } else { "Unavailable" }
             }
@@ -119,8 +130,8 @@ priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialI
 }
 
 priv fn dial_items(st: LauncherState, results: bool, now_s: i64) -> Vec<DialItem> {
-    let items: Vec<DialItem> = Vec.with_capacity(8)
-    for i: u64 in 0..8 { items.push(dial_item(st, i, results, now_s)) }
+    let items: Vec<DialItem> = Vec.with_capacity(DIAL_SLOT_COUNT)
+    for i: u64 in 0..DIAL_SLOT_COUNT { items.push(dial_item(st, i, results, now_s)) }
     items
 }
 

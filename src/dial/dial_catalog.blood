@@ -3,54 +3,45 @@ namespace switchblade
 
 priv const DIAL_SEARCH_KEY: str = "dial:search"
 
-priv struct DialBuiltin {
-    title: str
-    symbol: str
-    key: str
-    actions: [str; 3]
-    labels: [str; 3]
+priv struct DialTargets {
+    title: str = ""
+    symbol: str = ""
+    key: str = ""
+    actions: [str; 3] = ["", "", ""]
+    labels: [str; 3] = ["", "", ""]
 }
 
-priv const DIAL_BUILTINS: [DialBuiltin; 8] = [
-    DialBuiltin { title: "Clipboard", symbol: "doc.on.clipboard.fill", key: "cmd:clipboard",
+priv const DIAL_BUILTINS: [DialTargets; 8] = [
+    DialTargets { title: "Clipboard", symbol: "doc.on.clipboard.fill", key: "cmd:clipboard",
         actions: ["cmd:snippets", "cmd:paste_deck", "cmd:create_snippet"], labels: ["Snippets", "Paste Deck", "New Snippet"] },
-    DialBuiltin { title: "Windows", symbol: "macwindow.on.rectangle", key: "cmd:window_center",
+    DialTargets { title: "Windows", symbol: "macwindow.on.rectangle", key: "cmd:window_center",
         actions: ["cmd:window_left_half", "cmd:window_maximize", "cmd:window_right_half"], labels: ["Left Half", "Maximize", "Right Half"] },
-    DialBuiltin { title: "Media", symbol: "play.circle.fill", key: "cmd:media_play_pause",
+    DialTargets { title: "Media", symbol: "play.circle.fill", key: "cmd:media_play_pause",
         actions: ["cmd:media_prev", "cmd:audio_mute", "cmd:media_next"], labels: ["Previous", "Mute", "Next"] },
-    DialBuiltin { title: "Scratchpad", symbol: "square.and.pencil", key: "cmd:scratchpad",
+    DialTargets { title: "Scratchpad", symbol: "square.and.pencil", key: "cmd:scratchpad",
         actions: ["cmd:create_snippet", "cmd:translate", "cmd:dictionary"], labels: ["New Snippet", "Translate", "Dictionary"] },
-    DialBuiltin { title: "Files", symbol: "folder.fill", key: "cmd:search_files",
+    DialTargets { title: "Files", symbol: "folder.fill", key: "cmd:search_files",
         actions: ["cmd:copy_latest_download", "cmd:open_latest_download", "cmd:open_trash"], labels: ["Copy Latest", "Open Latest", "Trash"] },
-    DialBuiltin { title: "Emoji", symbol: "face.smiling.inverse", key: "cmd:emoji",
+    DialTargets { title: "Emoji", symbol: "face.smiling.inverse", key: "cmd:emoji",
         actions: ["cmd:gif", "cmd:pick_color", "cmd:screen_ocr"], labels: ["GIFs", "Pick Color", "Screen OCR"] },
-    DialBuiltin { title: "Timer", symbol: "timer", key: "dial:timer:25m",
+    DialTargets { title: "Timer", symbol: "timer", key: "dial:timer:25m",
         actions: ["dial:timer:5m", "cmd:timers", "dial:timer:45m"], labels: ["5 min", "Timers", "45 min"] },
-    DialBuiltin { title: "Search", symbol: "magnifyingglass", key: DIAL_SEARCH_KEY,
+    DialTargets { title: "Search", symbol: "magnifyingglass", key: DIAL_SEARCH_KEY,
         actions: ["cmd:dictionary", "cmd:calc_history", "cmd:edit_quicklinks"], labels: ["Dictionary", "Calc History", "Quicklinks"] },
 ]
 
-priv fn dial_builtin(slot: DialSlotConfig) -> DialBuiltin {
-    DIAL_BUILTINS[std.num.min(slot.builtin, DIAL_SLOT_COUNT - 1)].clone()
-}
-
-priv fn dial_primary_key(slot: DialSlotConfig) -> str {
-    if slot.key.len() > 0 { slot.key.clone() } else { dial_builtin(slot).key }
-}
-
-priv fn dial_action_key(slot: DialSlotConfig, action: u64) -> str {
-    if action >= DIAL_ACTION_COUNT { return "" }
-    if slot.actions[action].len() > 0 { return slot.actions[action].clone() }
-    if slot.key.len() > 0 { return "" }
-    dial_builtin(slot).actions[action].clone()
-}
-
-priv fn dial_slot_is_search(st: LauncherState, slot: u64) -> bool {
-    slot < DIAL_SLOT_COUNT && dial_primary_key(st.dial_config.slot(slot)) == DIAL_SEARCH_KEY
-}
-
-priv fn dial_slot_action_has_target(st: LauncherState, slot: u64, action: u64) -> bool {
-    slot < DIAL_SLOT_COUNT && dial_action_key(st.dial_config.slot(slot), action).len() > 0
+/// An overridden primary gets its own context actions, never the old tool's defaults.
+priv fn dial_targets(cfg: DialConfig, index: u64) -> DialTargets {
+    let slot = cfg.slot(index)
+    if !slot.key.is_empty() { return DialTargets { key: slot.key, actions: slot.actions } }
+    let targets = DIAL_BUILTINS[std.num.min(slot.builtin, DIAL_SLOT_COUNT - 1)].clone()
+    for i: u64 in 0..DIAL_ACTION_COUNT {
+        if !slot.actions[i].is_empty() {
+            targets.actions[i] = slot.actions[i].clone()
+            targets.labels[i] = ""
+        }
+    }
+    targets
 }
 
 priv fn dial_command_row(st: LauncherState, i: u64, pinned: bool) -> Option<DisplayRow> {
@@ -108,37 +99,10 @@ priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<Disp
 
 priv fn dial_slot_row(st: LauncherState, slot: u64, now_s: i64) -> Option<DisplayRow> {
     if slot >= DIAL_SLOT_COUNT { return .None }
-    dial_resolve_row(st, dial_primary_key(st.dial_config.slot(slot)), now_s)
+    dial_resolve_row(st, dial_targets(st.dial_config, slot).key, now_s)
 }
 
 priv fn dial_slot_action_row(st: LauncherState, slot: u64, action: u64, now_s: i64) -> Option<DisplayRow> {
-    if slot >= DIAL_SLOT_COUNT { return .None }
-    dial_resolve_row(st, dial_action_key(st.dial_config.slot(slot), action), now_s)
-}
-
-priv fn dial_key_label(st: LauncherState, key: str) -> str {
-    if key == DIAL_SEARCH_KEY { return "Search" }
-    if dial_resolve_row(st, key, 0) is .Some(row) { return row.title.clone() }
-    let tail = alias_key_tail(key)
-    if key.starts_with("app:") || key.starts_with("file:") { path_basename(tail, st.platform) }
-    else { tail }
-}
-
-priv fn dial_slot_title(st: LauncherState, slot: u64) -> str {
-    if slot >= DIAL_SLOT_COUNT { return "" }
-    let s = st.dial_config.slot(slot)
-    if s.key.len() > 0 { dial_key_label(st, s.key) } else { dial_builtin(s).title }
-}
-
-priv fn dial_slot_symbol(st: LauncherState, slot: u64) -> str {
-    if slot >= DIAL_SLOT_COUNT { return "" }
-    let s = st.dial_config.slot(slot)
-    if s.key.len() == 0 { dial_builtin(s).symbol } else { "" }
-}
-
-priv fn dial_action_title(st: LauncherState, slot: u64, action: u64) -> str {
-    if slot >= DIAL_SLOT_COUNT || action >= DIAL_ACTION_COUNT { return "" }
-    let s = st.dial_config.slot(slot)
-    if s.actions[action].len() > 0 || s.key.len() > 0 { "" }
-    else { dial_builtin(s).labels[action].clone() }
+    if slot >= DIAL_SLOT_COUNT || action >= DIAL_ACTION_COUNT { return .None }
+    dial_resolve_row(st, dial_targets(st.dial_config, slot).actions[action], now_s)
 }

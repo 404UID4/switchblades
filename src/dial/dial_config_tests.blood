@@ -76,14 +76,15 @@ test "Mouse Dial defaults resolve across platforms and timer choices can run thr
         let st = dial_config_fixture(platform)
         assert st.dial_config.skin is DialSkinKind.Arc
         for slot: u64 in 0..DIAL_SLOT_COUNT {
-            assert dial_slot_title(st, slot).len() > 0 && dial_slot_symbol(st, slot).len() > 0
+            let item = dial_item(st, slot, false, 1000)
+            assert !item.primary.title.is_empty() && !item.symbol.is_empty()
             if slot < 7 { assert dial_slot_row(st, slot, 1000) is .Some }
             for action: u64 in 0..DIAL_ACTION_COUNT {
-                assert dial_slot_action_has_target(st, slot, action)
+                assert item.children[action].explicit && item.children[action].enabled()
                 assert dial_slot_action_row(st, slot, action, 1000) is .Some
             }
         }
-        assert dial_slot_is_search(st, 7) && dial_slot_row(st, 7, 1000) is .None
+        assert dial_item(st, 7, false, 1000).primary.search && dial_slot_row(st, 7, 1000) is .None
         assert dial_slot_row(st, 6, 1000) is .Some(DisplayRow { copy_text: "timer 25m", .. })
         assert dial_slot_action_row(st, 6, 0, 1000) is .Some(DisplayRow { copy_text: "timer 5m", .. })
         assert dial_slot_action_row(st, 6, 2, 1000) is .Some(DisplayRow { copy_text: "timer 45m", .. })
@@ -97,16 +98,16 @@ test "Mouse Dial assignments resolve exact catalog keys and retain positions whe
     assert dial_can_assign(st, key, 0) && !dial_can_assign(st, "Meeting Notes.txt", 0)
     dial_assign(mut st.dial_config, 3, 0, key)
     dial_assign(mut st.dial_config, 3, 2, "cmd:clipboard")
-    assert dial_slot_title(st, 3) == "Meeting Notes.txt"
+    assert dial_item(st, 3, false, 0).primary.title == "Meeting Notes.txt"
     assert dial_slot_row(st, 3, 0) is .Some(DisplayRow { copy_text: "/sample/Meeting Notes.txt", .. })
-    assert !dial_slot_action_has_target(st, 3, 0)
-    assert dial_slot_action_has_target(st, 3, 1)
+    assert !dial_item(st, 3, false, 0).children[0].explicit
+    assert dial_item(st, 3, false, 0).children[1].explicit
     st.catalog.cmds = []
-    assert dial_slot_action_has_target(st, 3, 1) && dial_slot_action_row(st, 3, 1, 0) is .None
+    assert dial_item(st, 3, false, 0).children[1].explicit && dial_slot_action_row(st, 3, 1, 0) is .None
     assert SearchIndex.remove_path(mut st.idx, "/sample/Meeting Notes.txt")
     assert !dial_can_assign(st, key, 0)
     assert dial_slot_row(st, 3, 0) is .None && st.dial_config.slot(3).key == key
-    assert dial_slot_title(st, 3) == "Meeting Notes.txt"
+    assert dial_item(st, 3, false, 0).primary.title == "Meeting Notes.txt"
 }
 
 test "Mouse Dial resolves dynamic commands by their catalog slug" {
