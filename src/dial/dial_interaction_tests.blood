@@ -23,6 +23,37 @@ test "Mouse Dial shortcut opens the wheel with the mouse off and toggles closed"
     }
 }
 
+test "Mouse Dial search pastes on explicit Paste and copies on Return when Copy is the default" {
+    for paste in [true, false] {
+        provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.visible = true
+            st.platform = .Linux
+            st.overrides.clip_enter_action = .Copy
+            st.clipboard.enter_action = .Copy
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "juniper trail", now_epoch_s())
+            app_set_query_plain(mut st, "juniper")
+            app_refresh_results(mut st, mut vs, host)
+            dial_refresh_query(mut st, now_epoch_s())
+            assert st.rows[0].kind is DisplayRowKind.Clipboard
+            if paste {
+                for key in [KEY_TAB, KEY_DOWN, KEY_RIGHT] {
+                    dial_test_event(mut st, mut vs, 7, key.to_i32(), 0, 0, 100)
+                }
+                assert dial_selected(st.dial) is .Some(choice) && choice.action is .Some(RowActionKind.PasteClip)
+            }
+            dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 110)
+            dial_update(mut st, mut vs, host, 300_000_000)
+            let writes = ClipboardSimControl.writes()
+            let expected = if paste { "paste" } else { "text" }
+            assert writes.len() == 1 && writes[0].tag == expected && writes[0].value == "juniper trail"
+        } }
+    }
+}
+
 test "Mouse Dial traversal skips unavailable targets in both rings and stops on an empty ring" {
     let real = DialChoice { title: "Search", search: true }
     let missing = DialChoice {}

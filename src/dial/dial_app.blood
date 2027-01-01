@@ -118,7 +118,7 @@ priv fn dial_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
     if choice.search { return () }
     let r = row ?? return app_hide(mut st, host)
     if r.uri_key == "cmd:mouse_dial" { return () }
-    let primary = primary_action_for_row(r, false)
+    let primary = primary_action_for_row_for(r, false, st.overrides.clip_enter_action)
     let action = choice.action ?? primary
     if r.kind is DisplayRowKind.Command && !row_is_cmd_fallback(r) && r.uri_key.starts_with("cmd:") {
         if r.cmd_id.raw.to_u64() >= st.catalog.cmds.len() { return app_hide(mut st, host) }
