@@ -610,8 +610,9 @@ pub layer GifPanelSpy: Panel needs { GifSpyControl } {
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
-    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.saved.len(); true }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.presets.len(); true }
     fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
+    fn read_glass_preset_name(host: HostHandle) -> str { let _ = host; "" }
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
     fn origin(host: HostHandle) -> Option<(f32, f32)> { let _ = host; .None }
     fn set_origin(host: HostHandle, x: f32, y: f32) -> bool { let _ = host; let _ = x; let _ = y; false }
@@ -724,6 +725,49 @@ test "GIF playback lifecycle: slots 241..=256, Reduce Motion, zero idle wakeups,
                 app_gif_anim_tick(mut demo, host, t0)
                 assert demo.live.gif.anim.entries.len() == 0
                 assert gif_anim_wait_ms(demo, 60_000, t0) == 60_000
+            }
+        }
+    }
+}
+
+test "GIF grid keeps real-time speed above 25 fps while capping uploads and stall catch-up (#1763)" {
+    provide { std.sys.Host, AppTest } {
+        for cs: u32 in [5u32, 3, 2] {
+            provide { GifSpyStore() } {
+                provide { GifPanelSpy } {
+                    let tmp = "${std.sys.temp_dir()}/sb-gif-rt-$cs-${std.sys.Process.pid()}"
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let home = resolve_store_home(tmp, "$tmp/sb")
+                    let lib = host_config_path(home, "gifs")
+                    std.sys.Fs.make_dir_all(lib)?
+                    std.sys.Fs.write("$lib/fast.gif", gif_make_two_frame(cs, true, 0))?
+                    let host = HostHandle { raw: 1 }
+                    let st = test_launcher(ViewMode.Gif, false)
+                    st.home = home
+                    st.rt.user_home = tmp.clone()
+                    st.visible = true
+                    app_gif_tick(mut st)
+                    let t0: u64 = 1_000_000_000
+                    for i: u64 in 0..201 {
+                        app_gif_anim_tick(mut st, host, t0 + i * 10_000_000)
+                    }
+                    let d = st.live.gif.anim.entries[0].decoder
+                    let frames = d.loops_done.to_u64() * 2 + d.frame_index
+                    let played_ms = frames * cs.to_u64() * 10
+                    assert played_ms + 40 >= 2000 && played_ms <= 2040
+                    let (ups, _) = GifSpyControl.snapshot()
+                    // 2 s at the 25 fps grid cap is at most 50 advances plus initial frame 0.
+                    assert ups.len() <= 51
+
+                    // A huge stall caps catch-up decodes and drops excess backlog.
+                    let before = frames
+                    let jump = t0 + 12_000_000_000
+                    app_gif_anim_tick(mut st, host, jump)
+                    let d2 = st.live.gif.anim.entries[0].decoder
+                    let after = d2.loops_done.to_u64() * 2 + d2.frame_index
+                    assert after - before <= GIF_MAX_CATCHUP_PER_ENTRY
+                    assert st.live.gif.anim.entries[0].frame_due_ns > jump
+                }
             }
         }
     }

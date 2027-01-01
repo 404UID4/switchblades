@@ -132,6 +132,8 @@ pub struct OverrideStore {
     pub app_icon: str = DEFAULT_APP_ICON
     pub app_icon_blood: bool = false
     pub ui_scale: str = "default"
+    /// Enable the OpenCode integration (`OE` row only when false).
+    pub opencode_enabled: bool = true
     pub opencode_url: str = ""
     /// Settings › OpenCode › Default AI Command Model (`provider/model[#variant]`); "" uses each command's default.
     pub ai_model: str = ""
@@ -156,7 +158,7 @@ pub struct OverrideStore {
     pub window_cycling: WinHalfCycle = WinHalfCycle.Sizes
     /// Keep the panel out of screen shares and recordings (`NSWindowSharingNone`).
     pub screen_share_private: bool = false
-    /// Download and install signed release updates automatically when idle.
+    /// Check for release updates in the background, and download and install signed updates automatically when idle.
     pub auto_updates: bool = true
     pub auto_updates_set: bool = false
     /// Whether Clipboard History records new copies across restarts (`V` row; defaults to true).
@@ -169,6 +171,8 @@ pub struct OverrideStore {
     pub files_in_search: bool = true
     /// Index executables on PATH as Script Commands on Linux (`SP` row; defaults to false).
     pub scripts_scan_path: bool = false
+    /// Record copied and pasted calculations and conversions in Calculator History (`CH` row only when false).
+    pub record_calc_history: bool = true
     /// The fiat code money converts to when a query names no target (`DC` row once explicitly chosen).
     pub default_currency: str = DEFAULT_CURRENCY
     pub default_currency_set: bool = false
@@ -344,6 +348,12 @@ pub fn cmd_key_is_builtin_manageable(key: str) -> bool {
     std.text.starts_with(key, "cmd:") && key != "cmd:update_install"
 }
 
+/// True for persistent Switchblade setting and OS pane keys shown in Root search.
+@budget(max_heap_allocs: 0)
+pub fn pane_key_is_manageable(key: str) -> bool {
+    std.text.starts_with(key, "setting:") || std.text.starts_with(key, "pane:")
+}
+
 @budget(max_heap_allocs: 0)
 /// Root leaves `key` out when the user hid it.
 pub fn OverrideStore.is_hidden(o: OverrideStore, key: str) -> bool {
@@ -378,16 +388,29 @@ pub fn OverrideStore.clip_ignored(o: OverrideStore, bundle: str, name: str) -> b
     (b.len() > 0 && o.clip_ignore_set.contains(b)) || (n.len() > 0 && o.clip_ignore_set.contains(n))
 }
 
+priv const CLIP_IGNORE_MAX: u64 = 64
+priv const IGNORE_LIST_FULL_NOTE: str = "Ignore list is full (64 max)"
+
 /// Ignore clips from a bundle ID or app name: trimmed, lowercased, unique, and capped at 64 entries.
 pub fn OverrideStore.ignore_clip_source(mut o: OverrideStore, raw: str) -> bool {
     let s = std.text.lower(std.text.trim(raw))
-    if s.len() < 1 || s.len() > 128 || o.clip_ignore.len() >= 64 || o.clip_ignore_set.contains(s) {
+    if s.len() < 1 || s.len() > 128 || o.clip_ignore.len() >= CLIP_IGNORE_MAX || o.clip_ignore_set.contains(s) {
         false
     } else {
         o.clip_ignore_set.insert(s.clone(), true)
         o.clip_ignore.push(s)
         o.ignored_apps_custom = true
         true
+    }
+}
+
+/// User-facing reason `ignore_clip_source` refused `raw` in the Settings editor.
+priv fn clip_source_refusal_note(o: OverrideStore, raw: str) -> str {
+    let s = std.text.lower(std.text.trim(raw))
+    if s.len() >= 1 && s.len() <= 128 && !o.clip_ignore_set.contains(s) && o.clip_ignore.len() >= CLIP_IGNORE_MAX {
+        IGNORE_LIST_FULL_NOTE
+    } else {
+        "Already ignored, or not a valid ID"
     }
 }
 
@@ -407,7 +430,7 @@ pub fn OverrideStore.unignore_clip_source(mut o: OverrideStore, raw: str) -> boo
 /// Add a clipboard ignore pattern: sanitized of `\t`/`\r`/`\n`, trimmed, unique, and capped at 64 entries.
 pub fn OverrideStore.ignore_clip_pattern(mut o: OverrideStore, raw: str) -> bool {
     let s = normalize_clip_pattern(raw)
-    if s.len() < 1 || s.len() > 128 || o.ignored_patterns.len() >= 64 || !clip_pattern_has_body(s) {
+    if s.len() < 1 || s.len() > 128 || o.ignored_patterns.len() >= CLIP_IGNORE_MAX || !clip_pattern_has_body(s) {
         return false
     }
     for existing in o.ignored_patterns {
@@ -415,6 +438,16 @@ pub fn OverrideStore.ignore_clip_pattern(mut o: OverrideStore, raw: str) -> bool
     }
     o.ignored_patterns.push(s)
     true
+}
+
+/// User-facing reason `ignore_clip_pattern` refused `raw` in the Settings editor.
+priv fn clip_pattern_refusal_note(o: OverrideStore, raw: str) -> str {
+    let s = normalize_clip_pattern(raw)
+    if s.len() >= 1 && s.len() <= 128 && clip_pattern_has_body(s) && !o.ignored_patterns.contains(s) && o.ignored_patterns.len() >= CLIP_IGNORE_MAX {
+        IGNORE_LIST_FULL_NOTE
+    } else {
+        "Already ignored, or empty pattern"
+    }
 }
 
 /// Drop one clipboard ignore pattern; false when it was not listed.

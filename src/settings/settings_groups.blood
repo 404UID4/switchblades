@@ -88,7 +88,7 @@ pub fn SettingRow.parent_group(r: SettingRow) -> Option<SettingsGroup> {
         .WindowGaps | .AlmostMaximizeSize | .WindowCycling => .Some(.WindowManagement)
         .Accessibility | .Camera | .Calendar | .Contacts | .NowPlaying => .Some(.Permissions)
         .AutoUpdates | .CheckUpdates | .SendFeedback => .Some(.Updates)
-        .DockIcon | .DefaultCurrency | .EmojiSkinTone | .ImportLauncher | .MouseLauncher => .Some(.More)
+        .DockIcon | .RecordCalcHistory | .DefaultCurrency | .EmojiSkinTone | .ImportLauncher | .MouseLauncher => .Some(.More)
         .FileIncludeFolders | .FileIgnorePatterns | .ScriptsScanPath | .LabsHideRowTypes | .LabsInlineGhost => .Some(.Indexing)
         .ClipMaxItems | .ClipMaxBytes | .ClipIgnoredPatterns | .ClipEncrypt => .Some(.Limits)
         .GlassKnobs | .LabsExpandMotion => .Some(.GlassMotion)
@@ -119,7 +119,7 @@ priv fn settings_group_rows(group: SettingsGroup, platform: Platform) -> Vec<Set
         .WindowManagement => [SettingRow.WindowGaps, SettingRow.AlmostMaximizeSize, SettingRow.WindowCycling]
         .Permissions => [SettingRow.Accessibility, SettingRow.Camera, SettingRow.Calendar, SettingRow.Contacts, SettingRow.NowPlaying]
         .Updates => [SettingRow.AutoUpdates, SettingRow.CheckUpdates, SettingRow.SendFeedback]
-        .More => [SettingRow.DockIcon, SettingRow.DefaultCurrency, SettingRow.EmojiSkinTone, SettingRow.ImportLauncher, SettingRow.MouseLauncher]
+        .More => [SettingRow.DockIcon, SettingRow.RecordCalcHistory, SettingRow.DefaultCurrency, SettingRow.EmojiSkinTone, SettingRow.ImportLauncher, SettingRow.MouseLauncher]
         .Indexing => [SettingRow.FileIncludeFolders, SettingRow.FileIgnorePatterns, SettingRow.ScriptsScanPath, SettingRow.LabsHideRowTypes, SettingRow.LabsInlineGhost]
         .Limits => [SettingRow.ClipMaxItems, SettingRow.ClipMaxBytes, SettingRow.ClipIgnoredPatterns, SettingRow.ClipEncrypt]
         .GlassMotion => [SettingRow.GlassKnobs, SettingRow.LabsExpandMotion]
@@ -162,7 +162,7 @@ priv fn settings_group_summary(group: SettingsGroup, s: SettingsSnapshot) -> str
             "$granted of $total granted"
         }
         .Updates => if s.update_pill.len() > 0 { s.update_pill.clone() } else { "v$SWITCHBLADE_VERSION · Local" }
-        .More => if s.platform.is_macos() { "Mouse Dial, Dock, currency, emoji, import" } else { "Mouse Dial, currency, emoji" }
+        .More => if s.platform.is_macos() { "Mouse Dial, Dock, calculator, emoji, import" } else { "Mouse Dial, calculator, currency, emoji" }
         .Indexing => "Folders, patterns, labels"
         .Limits => "${s.clip_max_items} items, ${s.clip_max_bytes}"
         .GlassMotion => if s.labs_expand_spring { "Spring" } else { "Instant" }
@@ -237,7 +237,7 @@ priv fn app_settings_group_key(mut st: LauncherState, mut vs: LauncherViewState,
     if key == KEY_ESCAPE {
         app_close_settings_page(mut st)
     } else if key == KEY_RETURN {
-        app_settings_activate(mut st, mut vs, host, now_ns)
+        if !m.repeat { app_settings_activate(mut st, mut vs, host, now_ns) }
     } else if plain && (key == KEY_LEFT || key == KEY_RIGHT) {
         if settings_selected_row(st) is .Some(r) && r.cycles_for(st.platform) {
             app_settings_step(mut st, host, key == KEY_RIGHT, now_ns)

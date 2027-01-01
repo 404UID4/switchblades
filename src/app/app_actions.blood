@@ -73,12 +73,16 @@ priv fn app_refresh_clip_keep_at(mut st: LauncherState, keep: Option<ClipId>, no
 /// primer opens instead (with `text` on the clipboard); when the paste itself fails `text` is copied
 /// and the toast says so. `label` names the text in toasts; demo and headless runs only toast.
 priv fn app_paste_back_text(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_paste_back_text_hide(mut st, host, text, label, emoji, true, now_ns)
+}
+
+priv fn app_paste_back_text_hide(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, hide: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted $label", now_ns)
     } else if app_ax_primer_if_untrusted(mut st, host, text, emoji) {
         ()
     } else if host_ax_paste_back(host, text) {
-        app_hide(mut st, host)
+        if hide { app_hide(mut st, host) }
     } else {
         app_copy_to_clipboard(mut st, host, text, "Copied $label", now_ns)
     }
@@ -106,8 +110,8 @@ priv fn app_paste_back_secret(mut st: LauncherState, host: HostHandle, text: str
     }
 }
 
-/// Paste the image at `path` into the previous frontmost app and hide; falls back to copying or the AX primer.
-priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+/// Paste the image at `path` into the previous frontmost app, hiding when `hide` is true; falls back to copying or the AX primer.
+priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted image", now_ns)
         true
@@ -116,7 +120,7 @@ priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str,
     } else if app_ax_primer_if_untrusted_image(mut st, host, path) {
         true
     } else if host_ax_paste_back_image(host, path) {
-        app_hide(mut st, host)
+        if hide { app_hide(mut st, host) }
         true
     } else if host_write_clipboard_image(host, path) {
         app_set_toast(mut st, "Copied image", now_ns)
@@ -126,8 +130,8 @@ priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str,
     }
 }
 
-/// Paste the file or folder at `path` into the previous frontmost app and hide; falls back to copying or the AX primer.
-priv fn app_paste_back_file(mut st: LauncherState, host: HostHandle, path: str, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+/// Paste the file or folder at `path` into the previous frontmost app, hiding when `hide` is true; falls back to copying or the AX primer.
+priv fn app_paste_back_file(mut st: LauncherState, host: HostHandle, path: str, label: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         host_haptic(host, HapticKind.Alignment)
         app_set_toast(mut st, "Pasted $label", now_ns)
@@ -143,7 +147,7 @@ priv fn app_paste_back_file(mut st: LauncherState, host: HostHandle, path: str, 
         }
     } else if host_ax_paste_back_file(host, path) {
         host_haptic(host, HapticKind.Alignment)
-        app_hide(mut st, host)
+        if hide { app_hide(mut st, host) }
         true
     } else if host_write_clipboard_file(host, path) {
         host_haptic(host, HapticKind.Alignment)
@@ -268,10 +272,11 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
 
 priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     app_rebuild_rows(mut st, host)
-    st.selected = 0
+    if !(st.mode is ViewMode.Plugin && plugin_keeps_query_selection(st.live.plugin, st.selected)) {
+        st.selected = 0; st.scroll_y = 0.0
+    }
     if st.mode is ViewMode.Tabs { st.live.tabs.selected = 0 }
     else if st.mode is ViewMode.Windows { st.live.windows.selected = 0 }
-    st.scroll_y = 0.0
     vs.hover_row = .None
     vs.row_flip = RootRowFlip {}
     vs.pin_drag = PinDrag {}
@@ -279,6 +284,7 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
 }
 
 priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_mode: ViewMode) needs { AppServices, std.sys.Clock } {
+    if next_mode is ViewMode.Chat && !st.overrides.opencode_enabled { app_set_toast(mut st, OC_DISABLED_TOAST, std.sys.Clock.now()); return () }
     dial_detach(mut st, host)
     app_discard_query_preedit(mut st, host)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
@@ -362,7 +368,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
             windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_epoch_s())
         }
         ViewMode.MenuItems => menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), st.query, false, now_epoch_s())
-        ViewMode.CalcHistory => if !st.is_live() && st.calc_history.items.len() == 0 {
+        ViewMode.CalcHistory => if !st.is_live() && st.overrides.record_calc_history && st.calc_history.items.len() == 0 {
             st.calc_history = CalcHistory.demo(now_epoch_s())
         }
         ViewMode.Dictionary => if !st.is_live() && st.dict.query.len() == 0 {
@@ -402,7 +408,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
             st.chat.configured_model = st.overrides.ai_model.clone()
             st.chat.picker = OcModelPicker {}
             st.chat.file_picker = ChatFilePicker {}
-            if st.is_live() { st.live.http.oc_pending_probe = true }
+            if st.is_live() && st.overrides.opencode_enabled { st.live.http.oc_pending_probe = true }
             if !st.demo && st.chat.turns.len() > 0 { ChatState.follow(mut st.chat, chat_viewport_h(st.chat)) }
         }
         ViewMode.Contacts => app_contacts_on_enter(mut st, host)
@@ -480,6 +486,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     st.overlay.confirm_kill = Option<PendingPortKill>.None
     st.overlay.confirm_script = Option<str>.None
     st.overlay.confirm_plugin = Option<PendingInlinePluginConfirm>.None
+    st.overlay.confirm_clear_clips = Option<u64>.None
     st.overlay.confirm_until_ns = 0
     if st.screenshots.active { app_leave_screenshots(mut st, host) }
     st.scope = SearchScope.Root
@@ -674,7 +681,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.JoinNextMeeting => app_join_next_meeting(mut st, mut vs, host, now_ns)
         SystemAction.CreateEvent => app_stage_create_event(mut st, mut vs, host, now_ns)
         SystemAction.OpenContacts => if st.platform.is_linux() { app_set_toast(mut st, "Unavailable on Linux", now_ns) } else { app_enter_mode(mut st, mut vs, host, ViewMode.Contacts) }
-        SystemAction.OpenChat => app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        SystemAction.OpenChat => if st.overrides.opencode_enabled { app_enter_mode(mut st, mut vs, host, ViewMode.Chat) } else { app_set_toast(mut st, OC_DISABLED_TOAST, now_ns) }
         SystemAction.OpenAudio => app_enter_mode(mut st, mut vs, host, ViewMode.Audio)
         SystemAction.OpenBluetooth => app_enter_mode(mut st, mut vs, host, ViewMode.Bluetooth)
         SystemAction.AudioToggleMute | SystemAction.AudioVolumeUp | SystemAction.AudioVolumeDown => app_run_audio_command(mut st, host, act, now_ns)
@@ -683,7 +690,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.ScreenOcr => app_start_screen_ocr(mut st, host, now_ns)
         SystemAction.OpenSnippets => app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
         SystemAction.CreateSnippet => app_snippet_from_root(mut st, mut vs, host, .None)
-        SystemAction.EditAiModel => {
+        SystemAction.EditAiModel => if !st.overrides.opencode_enabled { app_set_toast(mut st, OC_DISABLED_TOAST, now_ns) } else {
             app_return_to_settings(mut st, mut vs, host, SettingRow.AiCommandsModel)
             app_open_ai_model_page(mut st)
         }

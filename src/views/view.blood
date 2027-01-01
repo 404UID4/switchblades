@@ -139,7 +139,8 @@ priv fn view_emit_root_footer(
     query: str,
     selected: u64,
     tab_target: RootTabTarget,
-    glass: GlassConfig,
+    glass_label: str,
+    clip_enter: ClipEnterAction,
     opts: FrameOptions,
     toast: str,
     full_clip: ui.Rect,
@@ -147,7 +148,7 @@ priv fn view_emit_root_footer(
     let left_x: f32 = if opts.knobs_open {
         let pill_r = footer_glass_pill_rect()
         view_layer_box(mut vs, pill_r, full_clip, LAYER_OV, 10.0, 0.0, view_glass_themed(vs.th, GlassTone.Card), ui.Color.clear())
-        view_text(mut vs, pill_r, full_clip, glass_footer_pill_text(glass), size: TYPE_MICRO, weight: 1, align: 1 | RUN_OV, ink: Ink.Quiet)
+        view_text(mut vs, pill_r, full_clip, glass_footer_pill_text(glass_label), size: TYPE_MICRO, weight: 1, align: 1 | RUN_OV, ink: Ink.Quiet)
         let knobs_r = footer_knobs_pill_rect()
         view_layer_box(mut vs, knobs_r, full_clip, LAYER_OV, 10.0, RULE_W, view_glass_themed(vs.th, GlassTone.ControlRim), view_glass_themed(vs.th, GlassTone.ChipRim))
         view_emit_icon(
@@ -163,7 +164,7 @@ priv fn view_emit_root_footer(
         .Some(si) => if si < widgets.len() { Option<u64>.Some(si) } else { Option<u64>.None }
         .None => Option<u64>.None
     }
-    let is_ask = chat_has_ask_prefix(query)
+    let is_ask = (tab_target == RootTabTarget.AskStage || tab_target == RootTabTarget.AskSubmit) && chat_has_ask_prefix(query)
     let has_sel = selected < rows.len() && !rows[selected].is_quote_status()
     let is_ext_opt_arg = (tab_target is RootTabTarget.ExtEnterArg { .. }) && has_sel && rows[selected].ext_arg_optional
     let has_arg_tab = (tab_target is RootTabTarget.QuicklinkEnterArg { .. }) || (tab_target is RootTabTarget.ScriptEnterArg { .. }) || ((tab_target is RootTabTarget.ExtEnterArg { .. }) && !is_ext_opt_arg)
@@ -182,11 +183,11 @@ priv fn view_emit_root_footer(
         let fh = FooterHint { label: dict_tab_root_label(tab), keys: ["⇥"], primary: true }
         if has_sel { [fh, footer_actions_hint()] } else { [fh] }
     } else if (tab_target is RootTabTarget.PluginComplete || tab_target is RootTabTarget.PathComplete) && has_sel {
-        [FooterHint { label: row_primary_label(rows[selected]), keys: ["↵"], primary: true }, FooterHint { label: "Complete", keys: ["⇥"] }, footer_actions_hint()]
+        [FooterHint { label: row_primary_label_for(rows[selected], clip_enter), keys: ["↵"], primary: true }, FooterHint { label: "Complete", keys: ["⇥"] }, footer_actions_hint()]
     } else if is_dev_inspect_tab && has_sel {
-        [FooterHint { label: row_primary_label(rows[selected]), keys: ["↵"], primary: true }, FooterHint { label: "Inspect", keys: ["⇥"] }, footer_actions_hint()]
+        [FooterHint { label: row_primary_label_for(rows[selected], clip_enter), keys: ["↵"], primary: true }, FooterHint { label: "Inspect", keys: ["⇥"] }, footer_actions_hint()]
     } else if has_sel {
-        [FooterHint { label: row_primary_label(rows[selected]), keys: ["↵"], primary: true }, footer_actions_hint()]
+        [FooterHint { label: row_primary_label_for(rows[selected], clip_enter), keys: ["↵"], primary: true }, footer_actions_hint()]
     } else {
         []
     }
@@ -462,7 +463,7 @@ priv fn view_emit_root_body(
         let list_clip = raw_clip.with_h(std.num.max(clip_bot - raw_clip.y, 0.0))
         if has_widgets && root_widget_y(scroll_y) + lv.leading_h > list_clip.y {
             let strip_rule = lv.sections.len() == 0
-            view_emit_widget_strip(mut vs, widgets, strip_sel, glass, WidgetStripOptions { y_override: root_widget_y(scroll_y), actions_open: actions.open, show_rule: strip_rule }, now_s, list_clip)
+            view_emit_widget_strip(mut vs, widgets, strip_sel, glass, WidgetStripOptions { y_override: root_widget_y(scroll_y), actions_open: actions.open, show_rule: strip_rule, now_subsec_ms: opts.now_subsec_ms }, now_s, list_clip)
         }
         if rows.len() == 0 {
             let q_trim = std.text.trim(query)
@@ -520,7 +521,7 @@ priv fn view_emit_root_body(
         let prev_hint = vs.hint_alpha
         vs.fade = prev_fade * footer_alpha
         vs.hint_alpha = prev_hint * footer_alpha
-        view_emit_root_footer(mut vs, st.overlay.feedback.phase, rows, widgets, strip_sel, query, selected, tab_target, glass, opts, toast, full_clip)
+        view_emit_root_footer(mut vs, st.overlay.feedback.phase, rows, widgets, strip_sel, query, selected, tab_target, st.panel.glass_slots.preset_name(glass.preset), st.overrides.clip_enter_action, opts, toast, full_clip)
         vs.fade = prev_fade
         vs.hint_alpha = prev_hint
     }
@@ -540,6 +541,7 @@ priv fn render_launcher(
     vs.text.clear()
     vs.hover_rects.clear()
     vs.footer_hits.clear()
+    vs.chat_links.clear()
     vs.scrollbar_hits.clear()
     vs.settings_tabs.clear()
     vs.alias_rows.clear()
@@ -678,7 +680,7 @@ priv fn render_launcher(
             false
         }
         ViewMode.CalcHistory => {
-            render_calc_history_view(mut vs, st.panel.glass, st.calc_history, st.query, st.input.query_w, st.selected, sy, now_s, options, st.overlay.actions, st.overlay.toast, full_clip)
+            render_calc_history_view(mut vs, st.panel.glass, st.calc_history, st.overrides.record_calc_history, st.query, st.input.query_w, st.selected, sy, now_s, options, st.overlay.actions, st.overlay.toast, full_clip)
             false
         }
         ViewMode.Contacts => {
@@ -686,7 +688,7 @@ priv fn render_launcher(
             false
         }
         ViewMode.Translate => {
-            render_translator_view(mut vs, st.live.translator, st.query, st.input.query_cursor, st.input.query_anchor, st.overlay.actions.open, st.overlay.toast, full_clip)
+            render_translator_view(mut vs, st.live.translator, st.query, st.input.query_cursor, st.input.query_anchor, st.overlay.actions.open, st.overrides.opencode_enabled, st.overlay.toast, full_clip)
             false
         }
         ViewMode.Scratchpad => {
@@ -717,7 +719,7 @@ priv fn render_launcher(
             render_chat_view(mut vs, st.chat, st.query, st.input.query_w, options, st.overlay.actions, st.overlay.toast, ChatClock { t_ns, motion: !options.headless && !options.reduced_motion }, full_clip)
         }
         ViewMode.Widgets => {
-            render_widgets_view(mut vs, st, sy, now_s, full_clip)
+            render_widgets_view(mut vs, st, sy, now_s, options.now_subsec_ms, full_clip)
             false
         }
         ViewMode.Snippets => {
@@ -765,6 +767,7 @@ priv fn render_launcher(
         view_emit_actions_popover(mut vs, st.overlay.actions, full_clip)
     }
     if vs.text_drag is .Some && !app_text_drag_valid(st, vs) { vs.text_drag = .None }
+    if vs.chat_drag is .Some && !app_chat_drag_valid(st) { vs.chat_drag = .None }
     if vs.text_click is .Some(c) && !app_text_target_matches(st, c.target, c.mode, c.settings_tab) { vs.text_click = .None }
     let sb_fading = !options.headless && !vs.hover_scrollbar && (vs.sb_drag is .None) && scrollbar_animating(st.input.scroll_last_ns, t_ns)
     vs.any_active = vs.any_active || body_moving || pop_moving || sb_fading || panel_moving || mode_moving
