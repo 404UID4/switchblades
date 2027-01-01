@@ -2,10 +2,6 @@
 /// and radial extent as the sector returned to pointer tracking and inspection.
 namespace switchblade
 
-priv const DIAL_TILE_COLORS: [u32; 8] = [
-    0x5362cc, 0x197fb5, 0xc63c66, 0xc17920, 0x297bcd, 0x047e71, 0xc24e32, 0x804ac2,
-]
-
 @budget(max_heap_allocs: 0)
 priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, slot: u64, s: DialSector, selected: bool, alpha: f32) {
     let m = c.skin.m
@@ -26,12 +22,10 @@ priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialIte
     }
     dial_surface(mut vs, c, r, corner, bg, opacity, lift)
     if tiles && item.app_icon.is_empty() {
-        let tone = dial_rgb(DIAL_TILE_COLORS[slot])
-        let top = theme_mix_rgba(tone, dial_rgb(0xffffff), 0.22)
-        let bottom = theme_mix_rgba(tone, dial_rgb(0x000000), 0.12)
+        let (top, bottom, glyph) = dial_tile_gradient(slot)
         let a = c.alpha * opacity
         view_gradient(mut vs, r, DIAL_CLIP, 0, corner, top.to_ui_alpha(a), bottom.to_ui_alpha(a), true, k, 0.28)
-        ink = dial_rgb(0xffffff)
+        ink = glyph
     }
     let magnify = (s.edge - s.inner) / (m.edge - m.inner)
     if !item.symbol.is_empty() || !item.app_icon.is_empty() {

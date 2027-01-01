@@ -101,49 +101,19 @@ pub struct DialSkin {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn dial_rgb(rgb: u32) -> ThemeRgba { theme_unpack_rgba((rgb << 8) | 255, false) }
-
-@budget(max_heap_allocs: 0)
-priv fn dial_contrast(fg: ThemeRgba, bg: ThemeRgba) -> ThemeRgba {
-    let a = fg.luminance() + 0.05
-    let b = bg.luminance() + 0.05
-    if std.num.max(a, b) >= 4.5 * std.num.min(a, b) { return fg }
-    if b > 0.23 { dial_rgb(0x000000) } else { dial_rgb(0xffffff) }
-}
-
-@budget(max_heap_allocs: 0)
 priv fn dial_skin(kind: DialSkinKind, th: Palette) -> DialSkin {
-    let light = th.mode == Theme.Light
     let m = dial_pack_metrics(kind)
-    let dark = kind is DialSkinKind.Disc || (!light && !(kind is DialSkinKind.Frost | DialSkinKind.Chrome))
-    let base = th.custom.get(.Surface) ?? dial_rgb(if dark { 0x1e2026 } else { 0xfdfdfe })
-    let ink = dial_contrast(th.custom.get(.Text) ?? dial_rgb(if dark { 0xf7f8fe } else { 0x171a21 }), base)
-    let tile = th.custom.get(.SurfaceElevated) ?? dial_rgb(if dark { 0x383b43 } else { 0xe8ebf0 })
-    let accent = th.custom.get(.Accent) ?? dial_rgb(match kind {
-        .Disc => 0xabefd3
-        .Orbit => 0x6558de
-        .Frost => 0x295dc7
-        .Chrome => 0xb75038
-        .Glow => 0x29b9ff
-        _ => if dark { 0xf6f7fa } else { 0x15171c }
-    })
-    let active = th.custom.get(.Selection) ?? match kind {
-        .Disc | .Orbit | .Frost => accent
-        .Glow => dial_rgb(0x122840)
-        _ => ink
-    }
-    let face = match kind {
-        .Outline | .Orbit => base
-        .Frost => th.custom.get(.SurfaceElevated) ?? dial_rgb(0xf9fcff)
-        .Chrome => th.custom.get(.SurfaceElevated) ?? dial_rgb(0xe3e6ec)
-        _ => tile
-    }
+    let p = dial_palette(kind, th)
+    let base = p.custom.get(.Surface) ?? dial_rgb(p.surface_row(.Base, .Rest).srgb)
+    let ink = dial_contrast(p.custom.get(.Text) ?? dial_rgb(p.ink_row(.Text, .Rest).srgb), base)
+    let accent = dial_accent(kind, p)
+    let active = p.custom.get(.Selection) ?? dial_selection(kind, ink, accent)
     DialSkin {
         m: if dial_valid(m) { m } else { DialMetrics {} },
-        hub: base, tile: face, selected: active, ink, accent,
-        rim: th.custom.get(.Border) ?? ink,
-        quiet: dial_contrast(th.custom.get(.TextMuted) ?? theme_mix_rgba(ink, base, 0.35), base),
-        inverse: dial_contrast(th.custom.get(.AccentText) ?? dial_rgb(0xffffff), active),
+        hub: base, tile: dial_tile_color(kind, p, base, ink), selected: active, ink, accent,
+        rim: p.custom.get(.Border) ?? dial_rgb(p.border_row(.Strong, .Rest).srgb),
+        quiet: dial_contrast(p.custom.get(.TextMuted) ?? dial_rgb(p.ink_row(.Quiet, .Rest).srgb), base),
+        inverse: dial_contrast(p.custom.get(.AccentText) ?? dial_rgb(p.ink_row(.OnAccent, .Rest).srgb), active),
     }
 }
 

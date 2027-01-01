@@ -202,6 +202,44 @@ test "Mouse Dial refuses a changed assignment and Escape interrupts the closing 
     }
 }
 
+test "Mouse Dial inherits the launcher palette and keeps each pack's appearance" {
+    for mode in [Theme.Light, Theme.Dark] {
+        for preset in [AccentPreset.Sapphire, AccentPreset.Copper, AccentPreset.Teal, AccentPreset.Monochrome] {
+            let th = Palette { mode, accent: preset }
+            let arc = dial_skin(.Arc, th)
+            assert arc.hub.srgb_u32() == th.surface_row(.Base, .Rest).srgb
+            if mode == Theme.Light {
+                assert arc.tile.srgb_u32() == th.surface_row(.Raised, .Rest).srgb
+            } else {
+                assert arc.tile.luminance() > arc.hub.luminance() + 0.02
+            }
+            assert arc.ink.srgb_u32() == th.ink_row(.Text, .Rest).srgb
+            assert arc.accent.srgb_u32() == th.ink_row(.Accent, .Rest).srgb
+            assert dial_skin(.Disc, th).hub.srgb_u32() == Theme.Dark.surface_row(.Base, .Rest).srgb
+            for kind in [DialSkinKind.Frost, DialSkinKind.Chrome] {
+                assert dial_skin(kind, th).hub.srgb_u32() == Theme.Light.surface_row(.Base, .Rest).srgb
+            }
+        }
+    }
+}
+
+test "Mouse Dial partial theme overrides take precedence over pack colors" {
+    let th = Palette { mode: .Dark }
+    let accent = ThemeRgba { r: 82, g: 37, b: 121 }
+    let selection = ThemeRgba { r: 29, g: 58, b: 90, a: 220, has_alpha: true }
+    let face = ThemeRgba { r: 44, g: 52, b: 61 }
+    th.custom.set(.Accent, accent)
+    assert dial_skin(.Orbit, th).selected == accent
+    th.custom.set(.Selection, selection)
+    th.custom.set(.SurfaceElevated, face)
+    for kind in DIAL_PACKS {
+        let skin = dial_skin(kind, th)
+        assert skin.selected == selection && skin.accent == accent
+        if !(kind is DialSkinKind.Outline | DialSkinKind.Orbit) { assert skin.tile == face }
+        assert skin.hub == dial_skin(kind, Palette { mode: .Dark }).hub
+    }
+}
+
 test "Mouse Dial skins meet text contrast and motion retargeting bounds" {
     for appearance in [Theme.Light, Theme.Dark] {
         for kind in DIAL_PACKS {
