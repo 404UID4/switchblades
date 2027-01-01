@@ -28,7 +28,7 @@ Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage 
 
 ## What’s inside
 
-- **[Mouse Dial](docs/MOUSE-DIAL.md)** opens after a stationary left hold of 300 ms by default. On Plasma Wayland, install the [KWin effect](docs/DIAL-KDE.md) for Left Hold. The **Open Mouse Dial** command also works independently. Choose a tool, pull outward for more actions, or type to search. Configure it in Settings → General → More → Mouse Dial.
+- **[Mouse Dial](docs/MOUSE-DIAL.md)** puts eight shortcuts at the pointer. Run **Open Mouse Dial** or hold the left button still for 300 ms. Left Hold on Plasma Wayland needs the [KWin effect](docs/DIAL-KDE.md).
 - **Search:** apps, files, settings and commands, ranked by what you use most.
 - **Answers:** type `20% off 150`, `72 F to C` or `3pm pst in est` and press Return to copy the result.
 - **Clipboard history:** find a clip by app or by day, or queue several and paste them together. It stays in files only your account can read, and skips password managers.
