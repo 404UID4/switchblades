@@ -40,6 +40,7 @@ All paths below are under `~/.config/switchblade`.
 | `glass.tsv` | Glass preset parameters | Chosen Liquid Glass preset | At boot |
 | `glass-presets.tsv` | `GLASS_PRESETS_V1` header then one named preset per line | Saved named Glass Studio presets (up to 64; legacy `glass-custom-1.tsv` through `glass-custom-6.tsv` are imported only when `glass-presets.tsv` does not exist) | At boot |
 | `mouse-launcher.tsv` | Versioned TSV | [Mouse Dial](MOUSE-DIAL.md) theme, slot order and targets. Keep local if file paths differ. | When the dial opens |
+| `mouse-dial.json` | JSON array | Optional [Mouse Dial themes](MOUSE-DIAL.md#add-a-theme) and overrides | When the dial opens |
 | `theme.toml` | Flat TOML (also accepts `[colors]` and `[theme]` tables) | Optional runtime color overrides (and `follow_omarchy` on Linux) | On summon |
 | `window-layouts.tsv` | `SWITCHBLADE_WIN_LAYOUTS_V1` header then `L` and `S` rows (app identifiers and relative frames, no titles or PIDs) | Saved named Switch Window layouts (macOS) | Lazily on first use |
 | `scripts/` | Flat folder of executable files | Script Commands | At boot, or `switchblade run cmd:reload_scripts` |

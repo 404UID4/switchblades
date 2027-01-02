@@ -2,12 +2,12 @@
 
 Run **Open Mouse Dial** or `switchblade ctl dial` to see eight shortcuts in the launcher. Press **F1** to practice a selection without running it.
 
-[Watch the keyboard and pointer demo](images/mouse-dial/mouse-dial.mp4?raw=true) · [Browse the eight themes](#theme-packs)
+[Watch Windows → Maximize](images/mouse-dial/mouse-dial.mp4?raw=true) · [Browse nine themes](#theme-packs) · [Add a theme](#add-a-theme)
 
 ## Hold a shortcut
 
 1. In **Settings → Hotkeys**, assign **Open Mouse Dial** an unused key combination such as **Ctrl+Alt+D**. On macOS, try **Option+D**.
-2. Press the shortcut and keep its modifiers down. Move to **Clipboard** for history, or continue outward to **Paste Deck**.
+2. Press the shortcut, keep its modifiers down and move toward **Windows**. The inner mark follows your pointer and the nearest sector lights up. Continue outward to **Maximize**.
 3. Release the modifiers to run the highlighted action. Move back to the center before releasing to cancel.
 
 Tapping the shortcut leaves the dial open. Click a tool, drag to an outer action, or hold **Shift** while aiming and release to choose. **Esc** cancels. Typing or navigating with the keyboard disarms a pending release.
@@ -31,7 +31,7 @@ Your theme and shortcuts live in [`mouse-launcher.tsv`](SYNC.md). Copy that file
 
 ## Theme packs
 
-Arc is the default. Disc stays dark, Frost and Chrome stay light, and the other packs follow the system appearance. All eight respect [theme overrides](THEMES.md) and reduced motion. These examples show **Windows → Maximize**.
+Arc is the default. Disc stays dark, Frost and Chrome stay light, and the other packs follow the system appearance. All nine packs respect [theme overrides](THEMES.md) and reduced motion. These examples show **Windows → Maximize**.
 
 | Pack | Light background | Dark background |
 | --- | :---: | :---: |
@@ -43,10 +43,30 @@ Arc is the default. Disc stays dark, Frost and Chrome stay light, and the other 
 | **Chrome**<br>Graduated bezel | ![Chrome, copper pointer on light](images/mouse-dial/chrome-light.webp) | ![Chrome, copper pointer on dark](images/mouse-dial/chrome-dark.webp) |
 | **Outline**<br>Thin borders | ![Outline, dark strokes on light](images/mouse-dial/outline-light.webp) | ![Outline, light strokes on dark](images/mouse-dial/outline-dark.webp) |
 | **Glow**<br>Illuminated selection | ![Glow, blue rim on light](images/mouse-dial/glow-light.webp) | ![Glow, blue rim on dark](images/mouse-dial/glow-dark.webp) |
+| **Liquid Glass**<br>Glass hub and curved petals | ![Liquid Glass, light](images/mouse-dial/liquid-light.webp) | ![Liquid Glass, dark](images/mouse-dial/liquid-dark.webp) |
 
-## Appearance and extension points
+## Add a theme
 
-Register a pack in [dial_skin.blood](../src/dial/dial_skin.blood). Define its `DialMetrics` in [design.blood](../src/ui/design.blood) and colors in [theme.blood](../src/ui/theme.blood). Rendering and hit testing share the same [geometry](../src/dial/dial_geometry.blood). Keep gesture handling independent of the pack.
+Save a JSON array as `mouse-dial.json` beside `mouse-launcher.tsv` in [your config directory](SYNC.md). On Linux the default path is `~/.config/switchblade/mouse-dial.json`. Reopen the dial and press **Page Up** from Arc to try the last pack.
+
+```json
+[
+  {
+    "id": "lagoon",
+    "name": "Lagoon",
+    "metrics": { "shape": "liquid", "icon": 22, "gap": 3 },
+    "colors": { "accent": "#176F74", "selected": "accent" },
+    "dark": { "accent": "#77DAD6", "selected": "accent" }
+  }
+]
+```
+
+- Use a unique lowercase ID beginning with a letter, up to 32 letters, digits or hyphens. An existing ID replaces that pack. Glow uses `prism` because `glow` is reserved for older layouts.
+- Start from the [bundled JSON](../assets/mouse-dial.json). Omitted metrics use the [shared defaults](../src/ui/design.blood). Set `mode` to `auto`, `light` or `dark`. In dark mode, `dark` replaces `colors` when present.
+- Use `#RRGGBB` colors. You can also set `tile` to `hub`, `accent` to `ink` or `selected` to `accent`. Launcher color overrides still apply.
+- Use a regular file of up to 64 KiB with at most 32 packs. If validation fails, the dial uses the bundled catalog and preserves the saved ID.
+
+To change the bundled themes, edit [assets/mouse-dial.json](../assets/mouse-dial.json) and run `blood run tools/gen_dial_skins.blood`. Local themes need no build.
 
 ## Check a change
 
@@ -59,4 +79,4 @@ After a Linux build, run these checks from the checkout.
 ./.build/switchblade --demo --light --headless-card dial-actions-arc --headless-render .build/arc-light.png
 ```
 
-For the [gallery](#theme-packs), substitute the lowercase pack name. Use `--dark --headless-card dial-actions-arc-dark` for the dark variant. Save each capture as lossless WebP.
+For the [gallery](#theme-packs), use the pack ID, such as `liquid` for Liquid Glass or `prism` for Glow. Use `--dark --headless-card dial-actions-arc-dark` for the dark variant. Save each capture as lossless WebP.
