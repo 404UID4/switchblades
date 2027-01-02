@@ -532,7 +532,7 @@ test "New Quicklink scrolls the full catalog, follows hover and clicks the exact
             assert vs.hover_row is .Some(62)
             let snap = qow_snapshot(st, mut vs)
             assert snap.audit_warnings.len() == 0
-            assert snap.max_scroll == lv.max_scroll() && snap.selected == 62
+            assert snap.max_scroll == lv.max_scroll() && snap.selected == .Some(62)
             let found = false
             for el in snap.elements {
                 if el.ref_id == "ql:app:62" {

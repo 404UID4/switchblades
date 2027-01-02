@@ -46,14 +46,14 @@ priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
         if item.primary.title.is_empty() { continue }
         let selected = g.slot == .Some(i)
         els.push(UiElement { ref_id: "dial:slot:$i", role: .Button, selected: selected && !g.fan,
-            label: ui_redact_text(redact, item.primary.title),
+            label: ui_redact_text(redact, item.primary.title), disabled: !item.primary.enabled(),
             rect: dial_inspect_rect(dial_sector(st.dial.motion, m, i)) })
         if selected && g.fan {
             for j: u64 in 0..item.children.len() {
-                let title = item.children[j].title
-                if !title.is_empty() {
+                let choice = item.children[j]
+                if !choice.title.is_empty() {
                     els.push(UiElement { ref_id: "dial:action:$j", role: .Button, selected: g.action == .Some(j),
-                        label: ui_redact_text(redact, title),
+                        label: ui_redact_text(redact, choice.title), disabled: !choice.enabled(),
                         rect: dial_action_rect(dial_fan(m, i, j), m).offset(DIAL_CX, DIAL_CY) })
                 }
             }

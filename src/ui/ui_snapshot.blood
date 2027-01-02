@@ -188,7 +188,7 @@ pub struct UiSnapshot {
     pub mode: ViewMode
     pub visible: bool
     pub query: str
-    pub selected: u64
+    pub selected: Option<u64>
     pub scroll_y: f32
     pub max_scroll: f32
     pub knobs_open: bool
@@ -516,7 +516,11 @@ priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapsho
     }
     ui.audit_frame(vs.buffers, vs.icons.view_of(), advs.view_of(), audit_items.view_of(), cfg, mut warnings)
 
-    let sel_idx: u64 = if dial { st.dial.g.slot ?? 0 } else if st.mode is ViewMode.Timers { st.live.timers.selected } else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { st.overlay.dev_inspect.selected } else { st.selected }
+    let sel_idx: Option<u64> = if dial {
+        if els.any(|el: UiElement| -> bool { el.selected }) { st.dial.g.slot } else { .None }
+    } else if st.mode is ViewMode.Timers { .Some(st.live.timers.selected) }
+    else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { .Some(st.overlay.dev_inspect.selected) }
+    else { .Some(st.selected) }
     let q_val: str = if ql_picker_open(st) { st.overlay.ql_editor.picker.query.clone() } else { ui_redacted_query(st, redact_clip) }
     UiSnapshot {
         mode: st.mode,
@@ -582,7 +586,8 @@ priv fn ui_snapshot_json(snap: UiSnapshot) -> str {
     buf.push_str("{\"mode\":${jstr(ctl_mode_name(snap.mode))}")
     buf.push_str(",\"visible\":${jbool(snap.visible)}")
     buf.push_str(",\"query\":${jstr(snap.query)}")
-    buf.push_str(",\"selected\":${snap.selected}")
+    let selected = if snap.selected is .Some(i) { "$i" } else { "null" }
+    buf.push_str(",\"selected\":$selected")
     buf.push_str(",\"scroll_y\":${ui_fmt_f32(snap.scroll_y)}")
     buf.push_str(",\"max_scroll\":${ui_fmt_f32(snap.max_scroll)}")
     buf.push_str(",\"knobs_open\":${jbool(snap.knobs_open)}")
