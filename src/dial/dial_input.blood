@@ -83,10 +83,14 @@ priv fn dial_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHan
         dial_navigate(mut st.dial, key, mods, m)
     } else if st.dial.practice {
         return ()
+    } else if key == KEY_BACKSPACE && st.query.is_empty() && st.scope is SearchScope.Files {
+        let _ = app_pop_root_pill(mut st, mut vs, host)
+        app_clear_toast(mut st)
     } else if key == KEY_BACKSPACE || key == KEY_DELETE || (key == 'v' && (mods & (MOD_CTRL | MOD_CMD)) != 0) {
         let edit = ti_field_key(mut st, host, st.query, st.input.query_cursor, st.input.query_anchor,
             DIAL_QUERY_MAX, key, KeyMods.from_bits(mods), now_ns)
         if edit is TiKeyResult.Edited { text, caret, anchor } {
+            if text.is_empty() { st.scope = .Root }
             app_commit_query_edit(mut st, mut vs, host, (text, caret, anchor))
         }
     } else if key == ' ' && st.query.is_empty() && st.scope is SearchScope.Root {

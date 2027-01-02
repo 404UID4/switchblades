@@ -537,6 +537,8 @@ priv fn ctl_dispatch_live(
             }
             let (top, aff_q) = resolved ?? return ctl_err_json("no matching command, app, or quicklink for: $q_target")
             if json_bool(req, "reveal", false) && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            // The dial requires a visible panel. A silent run must leave focus with the caller.
+            if !st.visible && top.uri_key == cmd_slug(SystemAction.OpenMouseDial) { return ctl_run_reply_json(top, false) }
             let snap = top.clone()
             let prev_toast_gen = st.overlay.feedback.generation
             app_exec_ctl_root_row(mut st, mut vs, host, top, aff_q, now_ns)

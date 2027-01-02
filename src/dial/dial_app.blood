@@ -8,6 +8,7 @@ priv fn dial_detach(mut st: LauncherState) {
 }
 
 priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
     if st.visible { app_enter_mode(mut st, mut vs, host, .Root) }
     else { app_summon_mode(mut st, mut vs, host, .Root, now_ns) }
     if st.is_live() { st.dial_config = dial_load(st.home) }
