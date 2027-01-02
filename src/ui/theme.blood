@@ -702,7 +702,7 @@ priv fn dial_resolve_skin(pack: DialPack, colors: DialColors, p: Palette) -> Dia
             ?? (if p.mode == Theme.Dark { theme_mix_rgba(raised, ink, 0.17) } else { raised })
     }
     let skin = DialSkin {
-        m: pack.metrics, hub, tile, selected, ink, accent,
+        m: pack.metrics.clone(), hub, tile, selected, ink, accent,
         rim: p.custom.get(.Border) ?? parse_theme_hex(colors.rim) ?? dial_rgb(p.border_row(.Strong, .Rest).srgb),
         quiet: dial_contrast(p.custom.get(.TextMuted) ?? dial_rgb(p.ink_row(.Quiet, .Rest).srgb), hub),
         inverse: dial_contrast(p.custom.get(.AccentText) ?? dial_rgb(p.ink_row(.OnAccent, .Rest).srgb), selected),

@@ -87,7 +87,7 @@ test "Mouse Dial bearings survive every rapid retarget and the skin span limits"
     for i: u64 in 0..(packs.len() + 2) {
         let m = if i == packs.len() { narrow.clone() }
             else if i > packs.len() { wide.clone() }
-            else { packs[i].metrics }
+            else { packs[i].metrics.clone() }
         assert dial_valid(m)
         for from: u64 in 0..8 {
             let settled = DialMotion {}

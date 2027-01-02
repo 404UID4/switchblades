@@ -36,7 +36,7 @@ pub struct DialSession {
 
 @budget(max_heap_allocs: 0)
 pub fn DialSession.metrics(d: DialSession) -> DialMetrics {
-    d.packs[d.pack_index].metrics
+    d.packs[d.pack_index].metrics.clone()
 }
 
 pub fn DialChoice.enabled(c: DialChoice) -> bool { c.search || c.row is .Some }

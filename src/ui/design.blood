@@ -194,7 +194,7 @@ priv const DIAL_PROMPT_TEXT_W: f32 = 346.0
 
 /// Mouse Dial uses the same dimensions for drawing and pointer hit testing.
 /// Arc supplies the defaults. Distances are points, spans are degrees and timings are seconds.
-@derive(Copy, std.Json)
+@derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct DialMetrics {
     pub shape: DialShape = .Wedges
