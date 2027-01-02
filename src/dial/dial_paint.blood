@@ -23,16 +23,21 @@ pub fn DialCanvas.at(c: DialCanvas, turn: f32, r: f32) -> (f32, f32) {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn dial_arc_visible(s: DialSector, scale: f32, alpha: f32) -> bool {
+    0.5 * (s.edge - s.inner) * scale > 0.05 && alpha > 0.001
+}
+
+@budget(max_heap_allocs: 0)
 priv fn dial_arc(mut vs: LauncherViewState, c: DialCanvas, face: DialSector, gap: f32, corner: f32, ink: ThemeRgba, alpha: f32) {
+    if !dial_arc_visible(face, c.scale, alpha * c.alpha) { return () }
     let r = 0.5 * (face.edge + face.inner) * c.scale
     let hw = 0.5 * (face.edge - face.inner) * c.scale
     let start = (face.start - 0.25) * ui.motion.TAU
     let sweep = face.span * ui.motion.TAU
-    if hw <= 0.05 || alpha * c.alpha <= 0.001 { return () }
-    let k = std.num.min(hw, std.num.min(corner * c.scale, (0.5 * sweep * face.inner - gap) * c.scale))
+    let k = dial_arc_corner(face, gap, corner) * c.scale
     // The arc shader reads the corner radius from end_w.y and the gap from arc.w.
     vs.buffers.strokes.push(ui.stroke_inst(c.x, c.y, start, start + sweep,
-        r, std.num.max(k, 0.0), hw, r * sweep, 0.0, 1.0, 0.0, gap * c.scale, 255,
+        r, k, hw, r * sweep, 0.0, 1.0, 0.0, gap * c.scale, 255,
         ui.STROKE_ARC, 0, ink.to_ui(), c.alpha * alpha, ui.NO_CLIP))
 }
 

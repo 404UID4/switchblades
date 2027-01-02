@@ -36,19 +36,23 @@ pub fn DialGesture.clear_pick(mut g: DialGesture) {
 
 /// Capture what was drawn at press time. A press in a gap cannot open its own target.
 @budget(max_heap_allocs: 0)
-pub fn DialGesture.press(mut g: DialGesture, p: DialMotion, m: DialMetrics, dx: f32, dy: f32) {
+pub fn DialGesture.press(mut g: DialGesture, p: DialMotion, m: DialMetrics, items: Vec<DialItem>, dx: f32, dy: f32) {
     let parent = g.slot
-    let pills = g.fan && p.pill_alpha() * clamp_unit(p.opening.x) > 0.002
     g.clear_pick()
     let scale = p.scale()
     if scale == 0.0 { return () }
     let x = dx / scale
     let y = dy / scale
-    if pills && parent is .Some(i) {
-        for j: u64 in 0..DIAL_ACTION_COUNT {
+    g.turn = dial_wrap(std.f32.atan2(x, -y) / ui.motion.TAU)
+    if parent is .Some(i) && i < items.len() {
+        let r = std.f32.sqrt(x * x + y * y)
+        for j: u64 in 0..items[i].children.len() {
             let s = dial_fan(m, i, j)
+            let (band, _, label) = dial_action_face(s, p, items[i].children[j]) ?? continue
             let box = dial_action_rect(s, m)
-            if dial_inside_corner(std.num.max(box.x - x, x - box.right()), std.num.max(box.y - y, y - box.bottom()), box.h * 0.5) {
+            let pill = label > 0.0 && dial_inside_corner(std.num.max(box.x - x, x - box.right()),
+                std.num.max(box.y - y, y - box.bottom()), box.h * 0.5, 1.0)
+            if pill || dial_arc_hit(band, m.gap, DIAL_ACTION_BAND, r, g.turn, 0.0) {
                 g.slot = parent
                 g.fan = true
                 g.action = .Some(j)
@@ -57,7 +61,6 @@ pub fn DialGesture.press(mut g: DialGesture, p: DialMotion, m: DialMetrics, dx: 
             }
         }
     }
-    g.turn = dial_wrap(std.f32.atan2(x, -y) / ui.motion.TAU)
     g.slot = dial_primary_hit(p, m, x, y, g.turn)
 }
 

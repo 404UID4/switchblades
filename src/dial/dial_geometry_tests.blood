@@ -41,25 +41,46 @@ test "Click geometry follows opening scale, rounded buttons and visible pills" {
     let g = DialGesture { phase: .Wheel }
     let m = DialMetrics {}
     let (x, y) = dial_point(0.5 * DIAL_SLOT_WIDTH, 105.0)
-    g.press(p, m, x, y)
+    g.press(p, m, [], x, y)
     assert g.slot is .None
     p.opening = ui.motion.rest(0.25)
-    g.press(p, m, x, y)
+    g.press(p, m, [], x, y)
     assert g.slot is .None
-    g.press(p, m, x * p.scale(), y * p.scale())
+    g.press(p, m, [], x * p.scale(), y * p.scale())
     assert g.slot == .Some(0)
     let _ = p.step(g, m, 1, true)
     g.fan = true
     let (px, py) = dial_point(0.5 * DIAL_SLOT_WIDTH, m.fan_edge + DIAL_ACTION_OFFSET)
-    g.press(p, m, px, py)
+    let items: Vec<DialItem> = [DialItem { children: [DialChoice {}, DialChoice { title: "Action", search: true }] }]
+    g.press(p, m, items, px, py)
     assert g.slot is .None && g.action is .None
     for shape in [DialShape.Circles, DialShape.Tiles] {
         let metrics = DialMetrics { shape }
         let (cx, cy, size, _) = dial_button_geometry(dial_sector(p, metrics, 4), shape)
-        g.press(p, metrics, cx, cy)
+        g.press(p, metrics, [], cx, cy)
         assert g.slot == .Some(4)
-        g.press(p, metrics, cx + 0.49 * size, cy + 0.49 * size)
+        g.press(p, metrics, [], cx + 0.49 * size, cy + 0.49 * size)
         assert g.slot is .None
+    }
+}
+
+test "Action arcs follow the reveal without arming unseen labels or gaps" {
+    let items: Vec<DialItem> = [DialItem { children: [DialChoice {}, DialChoice { title: "Action", search: true }, DialChoice { title: "Next" }] }]
+    let m = DialMetrics { gap: 0.25 }
+    let p = DialMotion { opening: ui.motion.rest(0.25), reveal: ui.motion.rest(0.25) }
+    let fan = DialGesture { phase: .Wheel, slot: .Some(0), fan: true }
+    let s = dial_fan(m, 0, 1)
+    let mid = s.start + s.span * 0.5
+    let r = s.inner + DIAL_ACTION_BAND * 0.125
+    let (x, y) = dial_point(mid, r * p.scale())
+    let hit = fan
+    hit.press(p, m, items, x, y)
+    assert hit.action == .Some(1)
+    for (turn, radius) in [(s.start + s.span, r), (mid - s.span, r), (mid, s.inner + 7.0), (mid, s.edge + DIAL_ACTION_OFFSET)] {
+        let miss = fan
+        let (mx, my) = dial_point(turn, radius * p.scale())
+        miss.press(p, m, items, mx, my)
+        assert dial_release(miss) is DialOutcome.Cancel
     }
 }
 

@@ -129,9 +129,9 @@ test "Mouse Dial typing disarms a held press and a changed result never executes
     }
 }
 
-test "Mouse Dial cancellation, tap, primary and outer action use the panel event path" {
-    provide { std.sys.Host } {
-        provide { AppTest } {
+test "Mouse Dial cancellation, tap, action arc and label use the panel event path" {
+    provide { std.sys.Host, AppTest } {
+        for arc in [true, false] {
             let host = HostHandle { raw: 0 }
             let st = dial_fixture()
             let vs = LauncherViewState.new()
@@ -148,9 +148,11 @@ test "Mouse Dial cancellation, tap, primary and outer action use the panel event
             assert st.dial.g.action == .Some(1)
             dial_update(mut st, mut vs, host, 171)
             let m = st.dial.metrics()
-            let pill = dial_action_rect(dial_fan(m, 0, 1), m)
-            let x = ((DIAL_CX + pill.x + pill.w * 0.5) * 16.0).to_i32()
-            let y = ((DIAL_CY + pill.y + pill.h * 0.5) * 16.0).to_i32()
+            let s = dial_fan(m, 0, 1)
+            let r = if arc { s.inner + DIAL_ACTION_BAND * 0.5 } else { s.edge + DIAL_ACTION_OFFSET }
+            let (dx, dy) = dial_point(s.start + s.span * 0.5, r)
+            let x = ((DIAL_CX + dx) * 16.0).to_i32()
+            let y = ((DIAL_CY + dy) * 16.0).to_i32()
             dial_test_event(mut st, mut vs, ui.EV_DOWN, x, y, 0, 175)
             dial_test_event(mut st, mut vs, ui.EV_UP, x, y, 0, 180)
             dial_update(mut st, mut vs, host, 300_000_000)

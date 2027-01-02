@@ -121,11 +121,6 @@ pub fn DialMotion.scale(p: DialMotion) -> f32 {
 }
 
 @budget(max_heap_allocs: 0)
-pub fn DialMotion.pill_alpha(p: DialMotion) -> f32 {
-    clamp_unit(2.0 * p.reveal.x - 1.0)
-}
-
-@budget(max_heap_allocs: 0)
 priv fn dial_face_corner(s: DialSector, m: DialMetrics) -> f32 {
     std.num.min(m.corner, (s.edge - s.inner) * 0.28)
 }
@@ -138,12 +133,24 @@ priv fn dial_button_geometry(s: DialSector, shape: DialShape) -> (f32, f32, f32,
 }
 
 /// Signed distances from two straight edges, rounded as in the arc shader.
-/// Allow one point for antialiasing along the outline.
 @budget(max_heap_allocs: 0)
-priv fn dial_inside_corner(a: f32, b: f32, corner: f32) -> bool {
+priv fn dial_inside_corner(a: f32, b: f32, corner: f32, pad: f32) -> bool {
     let x = std.num.max(0.0, a + corner)
     let y = std.num.max(0.0, b + corner)
-    x * x + y * y <= (corner + 1.0) * (corner + 1.0)
+    x * x + y * y <= (corner + pad) * (corner + pad)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_arc_corner(s: DialSector, gap: f32, corner: f32) -> f32 {
+    let limit = 0.5 * s.span * ui.motion.TAU * s.inner - gap
+    std.num.max(0.0, std.num.min(0.5 * (s.edge - s.inner), std.num.min(corner, limit)))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_arc_hit(s: DialSector, gap: f32, corner: f32, r: f32, turn: f32, pad: f32) -> bool {
+    let along = (dial_wrap(turn - s.start - 0.5 * s.span + 0.5) - 0.5).abs()
+    let cut = (along - 0.5 * s.span) * ui.motion.TAU * r + gap
+    dial_inside_corner(std.num.max(s.inner - r, r - s.edge), cut, dial_arc_corner(s, gap, corner), pad)
 }
 
 @budget(max_heap_allocs: 0)
@@ -153,16 +160,14 @@ priv fn dial_primary_hit(p: DialMotion, m: DialMetrics, x: f32, y: f32, turn: f3
         for i: u64 in 0..DIAL_SLOT_COUNT {
             let slot = DIAL_SLOT_COUNT - 1 - i
             let (cx, cy, side, corner) = dial_button_geometry(dial_sector(p, m, slot), m.shape)
-            if dial_inside_corner((x - cx).abs() - 0.5 * side, (y - cy).abs() - 0.5 * side, corner) { return .Some(slot) }
+            if dial_inside_corner((x - cx).abs() - 0.5 * side, (y - cy).abs() - 0.5 * side, corner, 1.0) { return .Some(slot) }
         }
         return .None
     }
     let slot = dial_direction(p, turn)
     let s = dial_sector(p, m, slot)
     let r = std.f32.sqrt(x * x + y * y)
-    let along = (dial_wrap(turn - s.start - 0.5 * s.span + 0.5) - 0.5).abs()
-    let cut = (along - 0.5 * s.span) * ui.motion.TAU * r + m.gap
-    if dial_inside_corner(std.num.max(s.inner - r, r - s.edge), cut, dial_face_corner(s, m)) { .Some(slot) } else { .None }
+    if dial_arc_hit(s, m.gap, dial_face_corner(s, m), r, turn, 1.0) { .Some(slot) } else { .None }
 }
 
 @budget(max_heap_allocs: 0)
@@ -183,6 +188,19 @@ priv fn dial_action_width(s: DialSector, m: DialMetrics) -> f32 {
 priv fn dial_action_rect(s: DialSector, m: DialMetrics) -> ui.Rect {
     let (x, y) = dial_point(s.start + s.span * 0.5, s.edge + DIAL_ACTION_OFFSET)
     dial_rect(x, y, dial_action_width(s, m) + 2.0 * DIAL_ACTION_PILL_PAD, DIAL_ACTION_PILL_H)
+}
+
+/// The narrow band appears before its label. Drawing and clicks use the same reveal frame.
+@budget(max_heap_allocs: 0)
+priv fn dial_action_face(s: DialSector, p: DialMotion, choice: DialChoice) -> Option<(DialSector, f32, f32)> {
+    let reveal = clamp_unit(p.reveal.x)
+    if reveal <= 0.01 || choice.title.is_empty() { return .None }
+    let opacity: f32 = if choice.enabled() { 1.0 } else { 0.34 }
+    let band = DialSector { edge: s.inner + DIAL_ACTION_BAND * reveal, ..s }
+    let open = clamp_unit(p.opening.x)
+    if !dial_arc_visible(band, p.scale(), open * reveal * opacity) { return .None }
+    let label = clamp_unit(2.0 * reveal - 1.0) * opacity
+    .Some((band, reveal * opacity, if open * label > 0.002 { label } else { 0.0 }))
 }
 
 @budget(max_heap_allocs: 0)

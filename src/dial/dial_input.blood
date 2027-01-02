@@ -37,7 +37,7 @@ priv fn dial_pointer(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent, 
         st.dial.g.hold_mods = 0
         st.dial.g.local = true
         st.dial.g.hover = .Anchored { x, y }
-        st.dial.g.press(st.dial.motion, m, dx, dy)
+        st.dial.g.press(st.dial.motion, m, st.dial.items, dx, dy)
     } else if kind is HostEventKind.Up && !st.dial.g.local {
         return ()
     } else if (st.dial.g.local || st.dial.g.hold_mods != 0) && !switcher_hover_move(mut st.dial.g.hover, x, y) {

@@ -70,7 +70,7 @@ priv fn dial_hub_lines(mut vs: LauncherViewState, c: DialCanvas, title: str, det
 @budget(max_heap_allocs: 0)
 priv fn dial_action_pill(mut vs: LauncherViewState, c: DialCanvas, title: str, s: DialSector, selected: bool, alpha: f32) {
     let opacity = c.alpha * alpha
-    if opacity <= 0.002 { return () }
+    if alpha <= 0.0 { return () }
     let skin = c.skin
     let k = c.scale
     let box = dial_action_rect(s, skin.m)
@@ -95,18 +95,14 @@ priv fn dial_ring(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: D
         dial_tile(mut vs, c, items[i], i, face, g.slot == .Some(i), g.fan, proximity)
     }
     dial_aim(mut vs, c, p, strength)
-    if g.slot is .Some(i) && i < items.len() && p.reveal.x > 0.01 {
-        let reveal = clamp_unit(p.reveal.x)
-        let label_fade = p.pill_alpha()
+    if g.slot is .Some(i) && i < items.len() {
         for j: u64 in 0..items[i].children.len() {
             let child = items[i].children[j]
-            if child.title.is_empty() { continue }
             let s = dial_fan(m, i, j)
-            let opacity: f32 = if child.enabled() { 1.0 } else { 0.34 }
+            let (band, alpha, label) = dial_action_face(s, p, child) ?? continue
             let lit = g.action == .Some(j)
-            let face = DialSector { edge: s.inner + DIAL_ACTION_BAND * reveal, ..s }
-            dial_arc(mut vs, c, face, m.gap, DIAL_ACTION_BAND, if lit { c.skin.selected } else { c.skin.rim }, reveal * opacity)
-            dial_action_pill(mut vs, c, child.title, s, lit, label_fade * opacity)
+            dial_arc(mut vs, c, band, m.gap, DIAL_ACTION_BAND, if lit { c.skin.selected } else { c.skin.rim }, alpha)
+            dial_action_pill(mut vs, c, child.title, s, lit, label)
         }
     }
 }
