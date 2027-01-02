@@ -10,13 +10,15 @@ Run **Open Mouse Dial** or `switchblade ctl dial` to see eight shortcuts in the 
 2. Press the shortcut, keep its modifiers down and move toward **Windows**. The inner mark follows your pointer and the nearest sector lights up. Continue outward to **Maximize**.
 3. Release the modifiers to run the highlighted action. Move back to the center before releasing to cancel.
 
-Tapping the shortcut leaves the dial open. Click a tool, drag to an outer action, or hold **Shift** while aiming and release to choose. **Esc** cancels. Typing or navigating with the keyboard disarms a pending release.
+Tapping the shortcut leaves the dial open. Click a visible tool or action, drag outward, or hold **Shift** while aiming and release to choose. Sweep past a group’s last action to switch tools without returning to the center. **Esc** cancels. Typing or navigating with the keyboard disarms a pending release.
 
 Switchblade uses its regular global shortcut registration and panel placement. On Plasma Wayland, approve the shortcut if prompted. A lone Shift works inside the dial. Global shortcuts follow the launcher’s recorder and desktop support. If the panel receives no modifier updates, use click or Return.
 
 ## Search and customize
 
-Type to see up to eight launcher results. Press **Space** before typing to search files even when they’re excluded from general search. Use **Tab**, **Shift+Tab** or **←/→** to cycle through available items, **↓** to enter related actions, **↑** to go back and **Return** to choose. Clear the query to return to your layout.
+Type to see up to eight launcher results. Press **Space** before typing to search files even when they’re excluded from general search. Clear the query to return to your layout and resume general search. If you’ve only pressed **Space**, press **Backspace** to leave file search.
+
+Use **Tab**, **Shift+Tab** or **←/→** to cycle through available items, **↓** to enter related actions, **↑** to go back and **Return** to choose.
 
 Use **Shift+arrow** to reach empty or unavailable slots. On macOS, substitute **Cmd** for **Ctrl** below.
 
@@ -67,6 +69,8 @@ Save a JSON array as `mouse-dial.json` beside `mouse-launcher.tsv` in [your conf
 To change the bundled themes, edit [assets/mouse-dial.json](../assets/mouse-dial.json) and run `blood run tools/gen_dial_skins.blood`. Local themes need no build.
 
 ## Check a change
+
+To open a hidden panel, use `switchblade ctl dial` or `switchblade run cmd:mouse_dial --reveal`. A plain `run` keeps the panel hidden. While the dial is open, `ctl inspect` reports `selected` as `null` until a tool is selected. For a related action, the index identifies its parent tool.
 
 After a Linux build, run these checks from the checkout.
 
