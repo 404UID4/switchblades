@@ -80,9 +80,8 @@ priv fn dial_resolve_row(st: LauncherState, key: str, now_s: i64) -> Option<Disp
             if snippet_key(s) == key { return .Some(row_from_snippet(s, pinned, rc)) }
         }
     } else if key.starts_with("ql:") {
-        for q in st.catalog.quicklinks {
-            if quicklink_key(q) == key { return .Some(row_from_quicklink_rc(q, pinned, rc)) }
-        }
+        let i = quicklink_find_idx(st.catalog.quicklinks, key[3..key.len()]) ?? return .None
+        return .Some(row_from_quicklink_rc(st.catalog.quicklinks[i], pinned, rc))
     } else if key.starts_with("dial:timer:") {
         let duration = key["dial:timer:".len()..key.len()]
         let query = "timer $duration"

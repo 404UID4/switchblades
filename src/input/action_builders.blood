@@ -1,25 +1,6 @@
 /// Per-mode contextual Cmd+K action-list builders extracted from actions.blood.
 namespace switchblade
 
-/// Apply the same platform capabilities and titles in the action list and Mouse Dial.
-priv fn filter_platform_actions(mut out: Vec<RowAction>, row: DisplayRow, platform: Platform) {
-    if platform.is_windows() {
-        let is_packaged = is_win_apps_folder_path(row.copy_text)
-        let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
-        out.retain(|a: RowAction| -> bool {
-            if a.kind is RowActionKind.QuickLook { can_preview }
-            else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
-            else { true }
-        })
-    }
-    if platform.is_linux() {
-        out.retain(|a: RowAction| -> bool {
-            !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
-        })
-    }
-    act_apply_platform_labels(mut out, platform)
-}
-
 priv fn act_push_oc_perm_actions(mut out: Vec<RowAction>) {
     out.push(act_make_kw(RowActionKind.OcApprovePermission, ActionSpec { title: "Approve Permission", symbol: "checkmark.circle", shortcut: "", keywords: "allow once yes accept permission" }))
     out.push(act_make_kw(RowActionKind.OcDenyPermission, ActionSpec { title: "Deny Permission", symbol: "xmark.circle", shortcut: "", keywords: "reject refuse no block permission" }))

@@ -675,55 +675,45 @@ pub fn Theme.signal(th: Theme, s: Signal, st: State) -> ui.Color {
 
 // End of generated tables and lookups. Keep the app-specific palette below when regenerating.
 
-/// Disc uses a dark face and Frost and Chrome use light faces in either launcher appearance.
-@budget(max_heap_allocs: 0)
-priv fn dial_palette(kind: DialSkinKind, th: Palette) -> Palette {
-    let mode = match kind {
-        .Disc => Theme.Dark
-        .Frost | .Chrome => Theme.Light
-        _ => th.mode
-    }
-    Palette { mode, ..th }
-}
-
 @budget(max_heap_allocs: 0)
 priv fn dial_rgb(rgb: u32) -> ThemeRgba { theme_unpack_rgba((rgb << 8) | 255, false) }
 
-/// Prefer explicit theme colors and non-default launcher accents over a pack's signature tint.
 @budget(max_heap_allocs: 0)
-priv fn dial_accent(kind: DialSkinKind, p: Palette) -> ThemeRgba {
-    if p.custom.get(.Accent) is .Some(color) { return color }
-    let accent = p.ink_row(.Accent, .Rest).srgb
-    if p.accent != AccentPreset.Sapphire { return dial_rgb(accent) }
-    dial_rgb(match kind {
-        .Disc => 0xabefd3
-        .Orbit => 0x6558de
-        .Frost => 0x295dc7
-        .Chrome => 0xb75038
-        .Glow => 0x29b9ff
-        .Outline => p.ink_row(.Text, .Rest).srgb
-        _ => accent
-    })
+priv fn dial_skin(pack: DialPack, th: Palette) -> DialSkin {
+    let mode = match pack.mode { .Dark => Theme.Dark, .Light => Theme.Light, .Auto => th.mode }
+    let p = Palette { mode, ..th }
+    if mode == Theme.Dark && pack.dark is .Some(colors) { return dial_resolve_skin(pack, colors, p) }
+    dial_resolve_skin(pack, pack.colors, p)
 }
 
+/// Explicit launcher colors take precedence over pack defaults.
 @budget(max_heap_allocs: 0)
-priv fn dial_tile_color(kind: DialSkinKind, p: Palette, base: ThemeRgba, ink: ThemeRgba) -> ThemeRgba {
-    if kind is DialSkinKind.Outline | DialSkinKind.Orbit { return base }
-    if p.custom.get(.SurfaceElevated) is .Some(color) { return color }
-    if kind is DialSkinKind.Frost { return dial_rgb(0xf9fcff) }
-    if kind is DialSkinKind.Chrome { return dial_rgb(0xe3e6ec) }
-    // The freestanding dark wedges need separation from the desktop behind the dial.
+priv fn dial_resolve_skin(pack: DialPack, colors: DialColors, p: Palette) -> DialSkin {
+    let hub = p.custom.get(.Surface) ?? parse_theme_hex(colors.hub) ?? dial_rgb(p.surface_row(.Base, .Rest).srgb)
+    let text = dial_rgb(p.ink_row(.Text, .Rest).srgb)
+    let ink = dial_contrast(p.custom.get(.Text) ?? parse_theme_hex(colors.ink) ?? text, hub)
+    let tint = dial_rgb(p.ink_row(.Accent, .Rest).srgb)
+    let accent = p.custom.get(.Accent) ?? (if p.accent != AccentPreset.Sapphire { tint }
+        else if colors.accent == "ink" { text } else { parse_theme_hex(colors.accent) ?? tint })
+    let selected = p.custom.get(.Selection) ?? parse_theme_hex(colors.selected) ?? (if colors.selected == "accent" { accent } else { ink })
     let raised = dial_rgb(p.surface_row(.Raised, .Rest).srgb)
-    if p.mode == Theme.Dark { theme_mix_rgba(raised, ink, 0.17) } else { raised }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn dial_selection(kind: DialSkinKind, ink: ThemeRgba, accent: ThemeRgba) -> ThemeRgba {
-    match kind {
-        .Disc | .Orbit | .Frost => accent
-        .Glow => dial_rgb(0x122840)
-        _ => ink
+    let tile = if colors.tile == "hub" { hub } else {
+        p.custom.get(.SurfaceElevated) ?? parse_theme_hex(colors.tile)
+            ?? (if p.mode == Theme.Dark { theme_mix_rgba(raised, ink, 0.17) } else { raised })
     }
+    let skin = DialSkin {
+        m: pack.metrics, hub, tile, selected, ink, accent,
+        rim: p.custom.get(.Border) ?? parse_theme_hex(colors.rim) ?? dial_rgb(p.border_row(.Strong, .Rest).srgb),
+        quiet: dial_contrast(p.custom.get(.TextMuted) ?? dial_rgb(p.ink_row(.Quiet, .Rest).srgb), hub),
+        inverse: dial_contrast(p.custom.get(.AccentText) ?? dial_rgb(p.ink_row(.OnAccent, .Rest).srgb), selected),
+    }
+    if pack.metrics.shape is DialShape.Tiles {
+        for i: u64 in 0..DIAL_SLOT_COUNT {
+            let color = if i < pack.tiles.len() { parse_theme_hex(pack.tiles[i]) ?? accent } else { accent }
+            skin.tiles[i] = color.srgb_u32()
+        }
+    }
+    skin
 }
 
 @budget(max_heap_allocs: 0)
@@ -734,13 +724,9 @@ priv fn dial_contrast(fg: ThemeRgba, bg: ThemeRgba) -> ThemeRgba {
     if b > 0.23 { dial_rgb(0x000000) } else { dial_rgb(0xffffff) }
 }
 
-priv const DIAL_TILE_COLORS: [u32; 8] = [
-    0x5362cc, 0x197fb5, 0xc63c66, 0xc17920, 0x297bcd, 0x047e71, 0xc24e32, 0x804ac2,
-]
-
 @budget(max_heap_allocs: 0)
-priv fn dial_tile_gradient(slot: u64) -> (ThemeRgba, ThemeRgba, ThemeRgba) {
-    let tone = dial_rgb(DIAL_TILE_COLORS[slot])
+priv fn dial_tile_gradient(skin: DialSkin, slot: u64) -> (ThemeRgba, ThemeRgba, ThemeRgba) {
+    let tone = dial_rgb(skin.tiles[slot])
     let white = dial_rgb(0xffffff)
     (theme_mix_rgba(tone, white, 0.22), theme_mix_rgba(tone, dial_rgb(0x000000), 0.12), white)
 }

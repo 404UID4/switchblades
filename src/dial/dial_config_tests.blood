@@ -12,28 +12,29 @@ priv fn dial_config_fixture(platform: Platform) -> LauncherState {
 }
 
 test "Mouse Dial settings round-trip reordered groups and escaped catalog keys" {
-    let cfg = DialConfig { skin: DialSkinKind.Outline }
+    let cfg = DialConfig { skin: "outline" }
     let file = "file:C:\\Sample\\QA\tNotes.txt"
     dial_assign(mut cfg, 0, 0, file)
     dial_assign(mut cfg, 0, 2, "cmd:clipboard")
     assert dial_move_slot(mut cfg, 0, false) == 7
     let raw = dial_encode(cfg)
     let saved = dial_decode(raw)
-    assert !saved.read_failed && saved.skin is DialSkinKind.Outline
+    assert !saved.read_failed && saved.skin == "outline"
     assert saved.slot(7).builtin == 0 && saved.slot(7).key == file
     assert saved.slot(7).actions[0] == "" && saved.slot(7).actions[1] == "cmd:clipboard"
     assert saved.slot(0).builtin == 7 && dial_encode(saved) == raw
 }
 
 test "Mouse Dial saves each theme pack under a stable ID" {
-    let ids: [str; 8] = ["arc", "orbit", "tiles", "disc", "frost", "chrome", "outline", "prism"]
-    for i: u64 in 0..DIAL_PACKS.len() {
-        let skin = DIAL_PACKS[i]
+    let packs = dial_builtin_packs()
+    let ids: [str; 9] = ["arc", "orbit", "tiles", "disc", "frost", "chrome", "outline", "prism", "liquid"]
+    assert packs.len() == ids.len()
+    for i: u64 in 0..packs.len() {
         let id = ids[i]
-        let raw = dial_encode(DialConfig { skin })
+        let raw = dial_encode(DialConfig { skin: packs[i].id.clone() })
         assert raw.contains("\nskin\t$id\n")
         let loaded = dial_decode(raw)
-        assert !loaded.read_failed && loaded.skin == skin
+        assert !loaded.read_failed && loaded.skin == id
     }
 }
 
@@ -44,20 +45,20 @@ test "Mouse Dial migrates v1 layouts to the current format" {
     let updated = dial_encode(legacy)
     assert updated.starts_with("$DIAL_CONFIG_HEADER\nskin\toutline\n") && !updated.contains("\nbutton\t")
     let saved = dial_decode(updated)
-    assert !saved.read_failed && saved.skin is DialSkinKind.Outline
+    assert !saved.read_failed && saved.skin == "outline"
     assert saved.slot(2).builtin == 5 && saved.slot(2).key == "cmd:clipboard" && saved.slot(2).actions[1] == "cmd:snippets"
-    assert dial_decode("$DIAL_CONFIG_HEADER_V1\nbutton\t0\n").skin is DialSkinKind.Arc
+    assert dial_decode("$DIAL_CONFIG_HEADER_V1\nbutton\t0\n").skin == "arc"
 }
 
 test "Mouse Dial migrates v2 Glow to Arc and preserves positions and actions" {
     let raw = "$DIAL_CONFIG_HEADER_V2\nbutton\t2\nhold_ms\t725\nskin\tglow\nslot\t2\t5\tcmd:clipboard\t\tcmd:quit\t\n"
     let legacy = dial_decode(raw)
-    assert !legacy.read_failed && legacy.skin is DialSkinKind.Arc && legacy.source is .Some(source) && source == raw
+    assert !legacy.read_failed && legacy.skin == "arc" && legacy.source is .Some(source) && source == raw
     let updated = dial_encode(legacy)
     assert updated.starts_with("$DIAL_CONFIG_HEADER\nskin\tarc\n")
     assert !updated.contains("\nbutton\t") && !updated.contains("\nhold_ms\t")
     let saved = dial_decode(updated)
-    assert !saved.read_failed && saved.skin is DialSkinKind.Arc
+    assert !saved.read_failed && saved.skin == "arc"
     assert saved.slot(2).builtin == 5 && saved.slot(2).key == "cmd:clipboard" && saved.slot(2).actions[1] == "cmd:quit"
 }
 
@@ -65,7 +66,7 @@ test "Mouse Dial rejects unknown layouts and invalid saved slots and skins" {
     assert dial_decode("# switchblade-mouse-launcher v4\nskin\tarc\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER_V1\nslot\t0\t8\t\t\t\t\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER\nslot\t0\t0\t\t\t\t\n").read_failed
-    assert dial_decode("$DIAL_CONFIG_HEADER\nskin\tunknown\n").read_failed
+    assert dial_decode("$DIAL_CONFIG_HEADER\nskin\tbad id\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER\nskin\tarc\nskin\tprism\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER\nskin\tarc\nslot\t0\t0\t\t\t\t\nslot\t0\t1\t\t\t\t\n").read_failed
     assert dial_decode("$DIAL_CONFIG_HEADER\nskin\tarc\nbutton\t3\n").read_failed
@@ -74,7 +75,7 @@ test "Mouse Dial rejects unknown layouts and invalid saved slots and skins" {
 test "Mouse Dial defaults resolve across platforms and timer choices can run through Root" {
     for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
         let st = dial_config_fixture(platform)
-        assert st.dial_config.skin is DialSkinKind.Arc
+        assert st.dial_config.skin == "arc"
         for slot: u64 in 0..DIAL_SLOT_COUNT {
             let item = dial_item(st, slot, false, 1000)
             assert !item.primary.title.is_empty() && !item.symbol.is_empty()
@@ -153,4 +154,41 @@ test "Mouse Dial hides disabled OpenCode commands and restores saved assignments
     let enabled = dial_item(st, 0, false, 0)
     assert enabled.primary.enabled() && enabled.children[0].enabled() && enabled.children[1].enabled()
     for key in [ask, model, prompt] { assert dial_can_assign(st, key, 0) }
+}
+
+test "Mouse Dial bundles the editable theme catalog without changes" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("assets/mouse-dial.json")?
+        assert std.text.trim(source.replace("\r\n", "\n")) == DIAL_SKINS
+    }
+}
+
+test "Mouse Dial loads local packs and preserves an unavailable selection" {
+    let data = """
+        [
+          {"id":"arc","name":"Ink","colors":{"accent":"#763854"}},
+          {"id":"lagoon","name":"Lagoon","metrics":{"shape":"liquid","icon":21},"dark":{"ink":"#CCEEFF"}}
+        ]
+        """
+    let d = DialSession {}
+    dial_set_packs(mut d, "lagoon", dial_packs(std.bytes.of_str(data).view_of()))
+    assert d.packs.len() == 10 && d.packs[0].name == "Ink"
+    assert d.metrics().shape is DialShape.Liquid && d.metrics().icon == 21.0
+    assert dial_skin(d.packs[d.pack_index], Palette { mode: .Dark }).ink.srgb_u32() == 0xcceeff
+    let cfg = dial_decode("$DIAL_CONFIG_HEADER\nskin\tlagoon\n")
+    dial_set_packs(mut d, cfg.skin, [])
+    assert d.packs[d.pack_index].id == "arc" && !cfg.read_failed && dial_decode(dial_encode(cfg)).skin == "lagoon"
+}
+
+test "Invalid theme input cannot replace the built-in packs" {
+    for raw in [
+        "[{\"id\":\"bad\",\"name\":\"Bad\",\"metrics\":{\"inner\":12}}]",
+        "[{\"id\":\"bad\",\"name\":\"Bad\",\"colors\":{\"tile\":\"#FF00FF00\"}}]",
+        "[{\"id\":\"bad\",\"name\":\"Bad\",\"tiles\":[\"#AA00DD\"]}]",
+        "[{\"id\":\"bad\",\"name\":\"Bad\",\"command\":\"quit\"}]",
+        "[{\"id\":\"a\",\"name\":\"One\"},{\"id\":\"a\",\"name\":\"Two\"}]",
+        "[{\"id\":\"glow\",\"name\":\"Reserved\"}]",
+    ] {
+        assert dial_packs(std.bytes.of_str(raw).view_of()).is_empty()
+    }
 }

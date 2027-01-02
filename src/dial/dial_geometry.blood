@@ -12,6 +12,8 @@ priv const DIAL_REST: ui.motion.Value = ui.motion.Value { x: 0.0, v: 0.0, to: 0.
 
 pub struct DialMotion {
     pub time_ns: u64 = 0
+    pub aim_x: ui.motion.Value = DIAL_REST
+    pub aim_y: ui.motion.Value = DIAL_REST
     pub opening: ui.motion.Value = DIAL_REST
     pub reveal: ui.motion.Value = DIAL_REST
     shift: [f32; 8] = DIAL_REST_LAYOUT
@@ -81,9 +83,21 @@ pub fn DialMotion.step(mut p: DialMotion, g: DialGesture, m: DialMetrics, t_ns: 
     p.time_ns = t_ns
     let opened = g.phase is DialPhase.Wheel
     let moving = dial_advance(mut p.opening, if opened { 1.0 } else { 0.0 }, if opened { m.open_s } else { m.close_s }, dt, snap)
+    if dial_advance(mut p.aim_x, g.aim_x, m.select_s, dt, snap) { moving = true }
+    if dial_advance(mut p.aim_y, g.aim_y, m.select_s, dt, snap) { moving = true }
     if dial_advance(mut p.reveal, if g.fan && opened { 1.0 } else { 0.0 }, m.select_s, dt, snap) { moving = true }
     if dial_advance_layout(mut p, dial_target_layout(g.slot, m), m.select_s, dt, snap) { moving = true }
     moving
+}
+
+/// Project the pointer onto the inner rim. Blend adjacent sectors across a boundary.
+@budget(max_heap_allocs: 0)
+pub fn DialMotion.proximity(p: DialMotion, s: DialSector) -> f32 {
+    let r = std.f32.sqrt(p.aim_x.x * p.aim_x.x + p.aim_y.x * p.aim_y.x)
+    if r < 0.5 { return 0.0 }
+    let (dx, dy) = dial_point(s.start + 0.5 * s.span, 1.0)
+    let alignment = (p.aim_x.x * dx + p.aim_y.x * dy) / r
+    clamp_unit((alignment - 0.70) / 0.30) * clamp_unit(r / (s.inner * 0.6))
 }
 
 @budget(max_heap_allocs: 0)

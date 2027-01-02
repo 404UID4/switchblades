@@ -35,7 +35,7 @@ priv fn root_has_private_row(st: LauncherState) -> bool {
 
 /// True when the active view mode renders private user content.
 priv fn ui_mode_redacts(st: LauncherState) -> bool {
-    st.mode is ViewMode.Clipboard || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate
+    !(st.dial.g.phase is DialPhase.Closed) || st.mode is ViewMode.Clipboard || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate
         || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat
         || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage || st.mode is ViewMode.CalcHistory
         || st.mode is ViewMode.Timers || st.mode is ViewMode.Weather

@@ -31,7 +31,7 @@ priv fn dial_inspect_rect(s: DialSector) -> ui.Rect {
 }
 
 priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
-    let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
+    let m = st.dial.metrics()
     let g = st.dial.g
     if g.phase is DialPhase.Closing { return () }
     if st.dial.practice {
@@ -46,14 +46,14 @@ priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
         if item.primary.title.is_empty() { continue }
         let selected = g.slot == .Some(i)
         els.push(UiElement { ref_id: "dial:slot:$i", role: .Button, selected: selected && !g.fan,
-            label: if redact { REDACTED_CLIP } else { item.primary.title.clone() },
+            label: ui_redact_text(redact, item.primary.title),
             rect: dial_inspect_rect(dial_sector(st.dial.motion, m, i)) })
         if selected && g.fan {
             for j: u64 in 0..item.children.len() {
                 let title = item.children[j].title
                 if !title.is_empty() {
                     els.push(UiElement { ref_id: "dial:action:$j", role: .Button, selected: g.action == .Some(j),
-                        label: if redact { REDACTED_CLIP } else { title.clone() },
+                        label: ui_redact_text(redact, title),
                         rect: dial_action_rect(dial_fan(m, i, j), m).offset(DIAL_CX, DIAL_CY) })
                 }
             }
@@ -65,8 +65,9 @@ priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
 priv fn ma_trace_dial() -> MotionTrace {
     let st = ma_demo_state()
     let vs = LauncherViewState.new()
+    dial_set_packs(mut st.dial, st.dial_config.skin, [])
     st.dial.items = dial_items(st, false, MOTION_NOW_S)
-    let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
+    let m = st.dial.metrics()
     let g = DialGesture { phase: .Wheel }
     let p = DialMotion {}
     let report = MotionReport {

@@ -20,6 +20,8 @@ pub struct DialItem {
 }
 
 pub struct DialSession {
+    pub packs: Vec<DialPack> = []
+    pub pack_index: u64 = 0
     pub g: DialGesture = DialGesture {}
     pub motion: DialMotion = DialMotion {}
     pub moving: bool = false
@@ -30,6 +32,11 @@ pub struct DialSession {
     pub destination: Option<(u64, u64)> = .None
     pub announced: str = ""
     pub practice: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialSession.metrics(d: DialSession) -> DialMetrics {
+    d.packs[d.pack_index].metrics
 }
 
 pub fn DialChoice.enabled(c: DialChoice) -> bool { c.search || c.row is .Some }

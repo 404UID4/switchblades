@@ -67,15 +67,12 @@ priv fn dial_customize(mut st: LauncherState, key: u32, mods: u32, now_ns: u64) 
         return true
     }
     if plain && (key == KEY_PAGEUP || key == KEY_PAGEDOWN) {
+        let count = st.dial.packs.len()
+        if count == 0 { return true }
+        let next = (st.dial.pack_index + (if key == KEY_PAGEDOWN { 1u64 } else { count - 1 })) % count
         let cfg = st.dial_config.clone()
-        let step = if key == KEY_PAGEDOWN { 1u64 } else { DIAL_PACKS.len() - 1 }
-        for i: u64 in 0..DIAL_PACKS.len() {
-            if DIAL_PACKS[i] == cfg.skin {
-                cfg.skin = DIAL_PACKS[(i + step) % DIAL_PACKS.len()]
-                break
-            }
-        }
-        let _ = dial_save(mut st, cfg, now_ns)
+        cfg.skin = st.dial.packs[next].id.clone()
+        if dial_save(mut st, cfg, now_ns) { st.dial.pack_index = next }
         return true
     }
     if !KeyMods.from_bits(mods).only_cmd() { return false }

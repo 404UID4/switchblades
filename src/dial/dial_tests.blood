@@ -15,10 +15,8 @@ priv fn dial_test_event(mut st: LauncherState, mut vs: LauncherViewState, kind: 
 }
 
 test "Mouse Dial has eight continuous sectors and three reachable actions in every theme pack" {
-    for skin in DIAL_PACKS {
-        // Check the pack itself before the skin resolver can fall back to Arc.
-        assert dial_valid(dial_pack_metrics(skin))
-        let m = dial_skin(skin, Palette { mode: .Light }).m
+    for pack in dial_builtin_packs() {
+        let m = pack.metrics
         assert dial_valid(m)
         assert !dial_valid(DialMetrics { inner: 120.0, ..m.clone() })
         for i: u64 in 0..8 {
@@ -78,7 +76,8 @@ test "A shortcut tap, initial hover, small motion and unmatched releases never r
         dial_test_event(mut st, mut vs, 14, 0, 0, MOD_SHIFT, 6)
         dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 7)
         dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 8)
-        dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 9)
+        dial_test_event(mut st, mut vs, 3, 6464, 3504, 0, 9)
+        assert st.dial.g.slot is .None && st.dial.g.aim_x > 0.0
         dial_test_event(mut st, mut vs, 14, 0, 0, 0, 10)
         assert !st.visible && st.live.timers.items.len() == 0
     }
@@ -232,10 +231,11 @@ test "Mouse Dial refuses a changed assignment and Escape interrupts the closing 
 }
 
 test "Mouse Dial inherits the launcher palette and keeps each pack's appearance" {
+    let packs = dial_builtin_packs()
     for mode in [Theme.Light, Theme.Dark] {
         for preset in [AccentPreset.Sapphire, AccentPreset.Copper, AccentPreset.Teal, AccentPreset.Monochrome] {
             let th = Palette { mode, accent: preset }
-            let arc = dial_skin(.Arc, th)
+            let arc = dial_skin(packs[0], th)
             assert arc.hub.srgb_u32() == th.surface_row(.Base, .Rest).srgb
             if mode == Theme.Light {
                 assert arc.tile.srgb_u32() == th.surface_row(.Raised, .Rest).srgb
@@ -244,9 +244,9 @@ test "Mouse Dial inherits the launcher palette and keeps each pack's appearance"
             }
             assert arc.ink.srgb_u32() == th.ink_row(.Text, .Rest).srgb
             assert arc.accent.srgb_u32() == th.ink_row(.Accent, .Rest).srgb
-            assert dial_skin(.Disc, th).hub.srgb_u32() == Theme.Dark.surface_row(.Base, .Rest).srgb
-            for kind in [DialSkinKind.Frost, DialSkinKind.Chrome] {
-                assert dial_skin(kind, th).hub.srgb_u32() == Theme.Light.surface_row(.Base, .Rest).srgb
+            assert dial_skin(packs[3], th).hub.srgb_u32() == Theme.Dark.surface_row(.Base, .Rest).srgb
+            for i: u64 in 4..6 {
+                assert dial_skin(packs[i], th).hub.srgb_u32() == Theme.Light.surface_row(.Base, .Rest).srgb
             }
         }
     }
@@ -258,22 +258,23 @@ test "Mouse Dial partial theme overrides take precedence over pack colors" {
     let selection = ThemeRgba { r: 29, g: 58, b: 90, a: 220, has_alpha: true }
     let face = ThemeRgba { r: 44, g: 52, b: 61 }
     th.custom.set(.Accent, accent)
-    assert dial_skin(.Orbit, th).selected == accent
+    let packs = dial_builtin_packs()
+    assert dial_skin(packs[1], th).selected == accent
     th.custom.set(.Selection, selection)
     th.custom.set(.SurfaceElevated, face)
-    for kind in DIAL_PACKS {
+    for kind in packs {
         let skin = dial_skin(kind, th)
         assert skin.selected == selection && skin.accent == accent
-        if !(kind is DialSkinKind.Outline | DialSkinKind.Orbit) { assert skin.tile == face }
+        if kind.colors.tile != "hub" { assert skin.tile == face }
         assert skin.hub == dial_skin(kind, Palette { mode: .Dark }).hub
     }
 }
 
 test "Mouse Dial skins meet text contrast and motion retargeting bounds" {
     for appearance in [Theme.Light, Theme.Dark] {
-        for kind in DIAL_PACKS {
+        for kind in dial_builtin_packs() {
             let skin = dial_skin(kind, Palette { mode: appearance })
-            assert (skin.m.glow > 0.0) == (kind is DialSkinKind.Glow)
+            assert (skin.m.glow > 0.0) == (kind.id == "prism")
             for (ink, bg) in [(skin.ink, skin.hub), (skin.inverse, skin.selected), (skin.quiet, skin.hub)] {
                 let a = ink.luminance() + 0.05
                 let b = bg.luminance() + 0.05

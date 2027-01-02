@@ -194,6 +194,8 @@ priv const DIAL_PROMPT_TEXT_W: f32 = 346.0
 
 /// Mouse Dial uses the same dimensions for drawing and pointer hit testing.
 /// Arc supplies the defaults. Distances are points, spans are degrees and timings are seconds.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct DialMetrics {
     pub shape: DialShape = .Wedges
     pub hub: f32 = 62.0
@@ -220,47 +222,4 @@ pub struct DialMetrics {
     pub open_s: f32 = 0.25
     pub select_s: f32 = 0.12
     pub close_s: f32 = 0.15
-}
-
-/// Each pack overrides only the parts of the common scale that it needs.
-@budget(max_heap_allocs: 0)
-priv fn dial_pack_metrics(kind: DialSkinKind) -> DialMetrics {
-    match kind {
-        .Arc => DialMetrics {}
-        .Orbit => DialMetrics {
-            shape: .Circles, hub: 50.0, inner: 62.0, raised: 126.0,
-            fan_inner: 135.0, fan_edge: 171.0, span: 50.0, corner: 14.0, icon: 24.0,
-            open_s: 0.19, select_s: 0.10, close_s: 0.11,
-        }
-        .Tiles => DialMetrics {
-            shape: .Tiles, hub: 51.0, inner: 68.0, edge: 116.0, raised: 126.0,
-            fan_inner: 138.0, fan_edge: 174.0, span: 48.0, icon: 27.0,
-            open_s: 0.22, close_s: 0.13,
-        }
-        .Disc => DialMetrics {
-            shape: .Disc, hub: 47.0, inner: 52.0, edge: 127.0, raised: 127.0,
-            fan_inner: 133.0, fan_edge: 170.0, gap: 0.55, corner: 2.0, span: 48.0,
-            icon: ROW_ICON_SIZE, label: TYPE_MICRO - 0.5, weight: ui.FACE_MEDIUM, value: 20.0,
-            open_s: 0.18, close_s: 0.10,
-        }
-        .Frost => DialMetrics {
-            shape: .Frost, hub: 50.0, inner: 55.0, raised: 119.0,
-            fan_inner: 129.0, fan_edge: 165.0, gap: 1.0, corner: 6.0, span: 51.0,
-            icon: 24.0, weight: ui.FACE_MEDIUM, value: 22.0,
-            open_s: 0.17, select_s: 0.10, close_s: 0.12,
-        }
-        .Chrome => DialMetrics {
-            shape: .Chrome, hub: 60.0, inner: 76.0, edge: 115.0, raised: 115.0,
-            fan_inner: 139.0, fan_edge: 173.0, gap: 1.0, corner: RADIUS_ICON, span: 47.0,
-            icon: 20.0, value: 23.0,
-            open_s: 0.18, select_s: 0.11, close_s: 0.12,
-        }
-        .Outline => DialMetrics {
-            hub: 60.0, inner: 67.0, raised: 129.0, fan_inner: 136.0, fan_edge: 169.0,
-            corner: RADIUS_ICON, gap: 3.0, span: 75.0, fan_span: 75.0, rim: 1.1, tick_count: 48, tick_major: 3,
-            prompt: TYPE_UI, weight: ui.FACE_MEDIUM, icon_weight: ui.FACE_REGULAR, value: 27.0,
-            open_s: 0.14, select_s: 0.09, close_s: 0.1,
-        }
-        .Glow => DialMetrics { glow: 1.0, gap: 3.5, tick_count: 80 }
-    }
 }

@@ -19,8 +19,8 @@ priv fn dial_assert_bearings(p: DialMotion, m: DialMetrics, g: DialGesture) {
 }
 
 test "Mouse Dial retains all eight bearings and the selected span in reduced motion" {
-    for kind in DIAL_PACKS {
-        let m = dial_skin(kind, Palette { mode: .Light }).m
+    for pack in dial_builtin_packs() {
+        let m = pack.metrics
         let p = DialMotion {}
         let g = DialGesture { phase: .Wheel }
         dial_assert_bearings(p, m, g)
@@ -40,9 +40,25 @@ test "Mouse Dial retains all eight bearings and the selected span in reduced mot
     }
 }
 
+test "Aiming inside the hub previews the nearest sector without arming it" {
+    let p = DialMotion { time_ns: 1 }
+    let g = DialGesture { phase: .Wheel }
+    let m = DialMetrics {}
+    let (x, y) = dial_point(1.5 * DIAL_SLOT_WIDTH, m.hub - 8.0)
+    g.point(p, m, x, y)
+    assert g.slot is .None && dial_release(g) is DialOutcome.Cancel
+    assert p.step(g, m, 8_333_334, false) && p.aim_x.x > 0.0 && p.aim_x.x < x
+    assert !p.step(g, m, 16_666_667, true)
+    assert p.proximity(dial_sector(p, m, 1)) > 0.99
+    assert p.proximity(dial_sector(p, m, 5)) == 0.0
+    g.clear_pick()
+    assert !p.step(g, m, 25_000_000, true)
+    assert p.proximity(dial_sector(p, m, 1)) == 0.0
+}
+
 test "Mouse Dial opens and expands without moving its bearings" {
-    for kind in DIAL_PACKS {
-        let m = dial_skin(kind, Palette { mode: .Light }).m
+    for pack in dial_builtin_packs() {
+        let m = pack.metrics
         let p = DialMotion { time_ns: 1 }
         let g = DialGesture { phase: .Wheel }
         assert p.step(g, m, 8_333_334, false)
@@ -67,10 +83,11 @@ test "Mouse Dial opens and expands without moving its bearings" {
 test "Mouse Dial bearings survive every rapid retarget and the skin span limits" {
     let narrow = DialMetrics { span: 66.0, select_s: 0.3 }
     let wide = DialMetrics { span: 90.0, select_s: 0.05 }
-    for i: u64 in 0..(DIAL_PACKS.len() + 2) {
-        let m = if i == DIAL_PACKS.len() { narrow.clone() }
-            else if i > DIAL_PACKS.len() { wide.clone() }
-            else { dial_pack_metrics(DIAL_PACKS[i]) }
+    let packs = dial_builtin_packs()
+    for i: u64 in 0..(packs.len() + 2) {
+        let m = if i == packs.len() { narrow.clone() }
+            else if i > packs.len() { wide.clone() }
+            else { packs[i].metrics }
         assert dial_valid(m)
         for from: u64 in 0..8 {
             let settled = DialMotion {}

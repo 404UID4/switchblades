@@ -50,9 +50,8 @@ priv fn dial_halo(mut vs: LauncherViewState, c: DialCanvas, s: DialSector, corne
 }
 
 @budget(max_heap_allocs: 0)
-priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, selected: bool, luminous: bool, alpha: f32) {
+priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, fill: ThemeRgba, luminous: bool, alpha: f32) {
     let m = c.skin.m
-    let ink = if selected { c.skin.selected } else { c.skin.tile }
     let corner = std.num.min(m.corner, (sector.edge - sector.inner) * 0.28)
     if luminous && m.glow > 0.0 && sector.edge - sector.inner > 3.0 {
         dial_halo(mut vs, c, sector, corner, alpha * m.glow)
@@ -61,13 +60,39 @@ priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, 
         dial_arc(mut vs, c, sector, m.gap, corner, c.skin.rim, 0.7 * alpha)
     }
     let inside = DialSector { inner: sector.inner + m.rim, edge: sector.edge - m.rim, ..sector }
-    dial_arc(mut vs, c, inside, m.gap + m.rim, corner - m.rim, ink, alpha)
+    dial_arc(mut vs, c, inside, m.gap + m.rim, corner - m.rim, fill, alpha)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_preview_fill(c: DialCanvas, fill: ThemeRgba, proximity: f32) -> ThemeRgba {
+    if proximity <= 0.001 { return fill }
+    theme_mix_rgba(fill, c.skin.accent, 0.32 * proximity)
+}
+
+/// Draw a short catch-light on the inner lip at the pointer's bearing.
+@budget(max_heap_allocs: 0)
+priv fn dial_aim(mut vs: LauncherViewState, c: DialCanvas, p: DialMotion, strength: f32) {
+    if strength <= 0.005 { return () }
+    let turn = std.f32.atan2(p.aim_x.x, -p.aim_y.x) / ui.motion.TAU
+    let edge = c.skin.m.inner - 0.8
+    let span = (8.0 + 8.0 * strength) / (edge * ui.motion.TAU)
+    let s = DialSector { start: turn - 0.5 * span, span, inner: edge - 2.2, edge }
+    dial_arc(mut vs, c, s, 0.0, 1.1, c.skin.accent, strength)
 }
 
 @budget(max_heap_allocs: 0)
 priv fn dial_surface(mut vs: LauncherViewState, c: DialCanvas, r: ui.Rect, corner: f32, color: ThemeRgba, opacity: f32, lift: f32) {
     encode_quad(mut vs.buffers, r, DIAL_CLIP, ui.QUAD_RECT, 0, corner, 0.8 * c.scale,
         color.to_ui(), c.skin.rim.to_ui_alpha(0.13), lift * 2.5 * c.scale, lift * c.scale, 0.16, c.alpha * opacity)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_glass(mut vs: LauncherViewState, c: DialCanvas, r: ui.Rect, kind: u32, fill: ThemeRgba, opacity: f32) {
+    let rim = c.skin.rim
+    let light = ui.GlassRim { width: 1.15 * c.scale, glow_spread: 7.0 * c.scale,
+        glow: 0.12, prism: 0.09, sheen: 0.42, corner: 0.32, wash: 0.07 }
+    vs.buffers.quads.push(ui.glass_quad(r, DIAL_CLIP, kind, 0, r.h * 0.5, fill.to_ui(),
+        rim.to_ui_alpha(rim.alpha() * 0.64), light, 0.96 * c.alpha * opacity))
 }
 
 @budget(max_heap_allocs: 0)

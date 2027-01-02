@@ -497,6 +497,22 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     app_usage_flush(mut st)
 }
 
+/// Apply the same platform capabilities in the action list and Mouse Dial.
+priv fn filter_platform_actions(mut out: Vec<RowAction>, row: DisplayRow, platform: Platform) {
+    if platform.is_windows() {
+        let is_packaged = is_win_apps_folder_path(row.copy_text)
+        let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
+        out.retain(|a: RowAction| -> bool {
+            (!(a.kind is RowActionKind.QuickLook) || can_preview)
+                && (!(a.kind is RowActionKind.RevealInFinder) || !is_packaged)
+        })
+    } else if platform.is_linux() {
+        out.retain(|a: RowAction| -> bool {
+            !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
+        })
+    }
+}
+
 priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let now_s = now_epoch_s()
     let q_low = std.text.lower(std.text.trim(st.query))

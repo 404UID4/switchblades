@@ -1,48 +1,36 @@
 /// Presentation-only contract. A skin never owns an input threshold, action, or slot ID.
 namespace switchblade
 
-@derive(Eq, Copy)
-pub enum DialSkinKind { Arc, Orbit, Tiles, Disc, Frost, Chrome, Outline, Glow }
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum DialShape { Wedges, Circles, Tiles, Disc, Frost, Chrome, Liquid }
 
-priv const DIAL_PACKS: [DialSkinKind; 8] = [.Arc, .Orbit, .Tiles, .Disc, .Frost, .Chrome, .Outline, .Glow]
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum DialAppearance { Auto, Light, Dark }
 
-priv fn dial_pack_name(kind: DialSkinKind) -> str {
-    match kind {
-        .Arc => "Arc"
-        .Orbit => "Orbit"
-        .Tiles => "Tiles"
-        .Disc => "Disc"
-        .Frost => "Frost"
-        .Chrome => "Chrome"
-        .Outline => "Outline"
-        .Glow => "Glow"
-    }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DialColors {
+    pub hub: str = ""
+    pub tile: str = ""
+    pub ink: str = ""
+    pub selected: str = ""
+    pub rim: str = ""
+    pub accent: str = ""
 }
 
-priv fn dial_pack_id(kind: DialSkinKind) -> str {
-    match kind {
-        .Arc => "arc"
-        .Orbit => "orbit"
-        .Tiles => "tiles"
-        .Disc => "disc"
-        .Frost => "frost"
-        .Chrome => "chrome"
-        .Outline => "outline"
-        .Glow => "prism"
-    }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DialPack {
+    pub id: str
+    pub name: str
+    pub metrics: DialMetrics = DialMetrics {}
+    pub mode: DialAppearance = .Auto
+    pub colors: DialColors = DialColors {}
+    pub dark: Option<DialColors> = .None
+    pub tiles: Vec<str> = []
 }
-
-priv fn dial_parse_pack(id: str) -> Option<DialSkinKind> {
-    // Only "prism" opts into Glow. A saved "glow" can be an implicit default.
-    if id == "glow" { return .Some(.Arc) }
-    for kind in DIAL_PACKS {
-        if dial_pack_id(kind) == id { return .Some(kind) }
-    }
-    .None
-}
-
-@derive(Eq, Copy)
-pub enum DialShape { Wedges, Circles, Tiles, Disc, Frost, Chrome }
 
 @budget(max_heap_allocs: 0)
 priv fn dial_valid(m: DialMetrics) -> bool {
@@ -60,6 +48,73 @@ priv fn dial_valid(m: DialMetrics) -> bool {
         && m.close_s >= 0.05 && m.close_s <= 0.3
 }
 
+priv fn dial_pack_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 || id == "glow" { return false }
+    for i: u64 in 0..id.len() {
+        let c = id.byte(i)
+        if c >= 'a' && c <= 'z' { continue }
+        if i == 0 || !(std.text.is_ascii_digit(c) || c == '-') { return false }
+    }
+    true
+}
+
+priv fn dial_color_valid(s: str) -> bool { s.len() == 7 && parse_theme_hex(s) is .Some }
+
+priv fn dial_colors_valid(c: DialColors) -> bool {
+    (c.hub.is_empty() || dial_color_valid(c.hub))
+        && (c.ink.is_empty() || dial_color_valid(c.ink))
+        && (c.rim.is_empty() || dial_color_valid(c.rim))
+        && (c.tile.is_empty() || c.tile == "hub" || dial_color_valid(c.tile))
+        && (c.accent.is_empty() || c.accent == "ink" || dial_color_valid(c.accent))
+        && (c.selected.is_empty() || c.selected == "accent" || dial_color_valid(c.selected))
+}
+
+priv fn dial_packs(data: [u8]) -> Vec<DialPack> {
+    let packs = (try std.json.decode_bytes<Vec<DialPack>>(data)).ok() ?? return []
+    if packs.len() > 32 { return [] }
+    for i: u64 in 0..packs.len() {
+        let p = packs[i]
+        if !dial_pack_id_valid(p.id) || p.name.is_empty() || p.name != glass_sanitize_preset_name(p.name)
+            || !dial_valid(p.metrics) || !dial_colors_valid(p.colors) { return [] }
+        if p.dark is .Some(dark) && !dial_colors_valid(dark) { return [] }
+        if !p.tiles.is_empty() && p.tiles.len() != DIAL_SLOT_COUNT { return [] }
+        for tile in p.tiles { if !dial_color_valid(tile) { return [] } }
+        for j: u64 in 0..i { if packs[j].id == p.id { return [] } }
+    }
+    packs
+}
+
+priv fn dial_builtin_packs() -> Vec<DialPack> {
+    dial_packs(std.bytes.of_str(DIAL_SKINS).view_of())
+}
+
+priv fn dial_user_packs(home: str) -> Vec<DialPack> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if home.is_empty() { return [] }
+    let fd = std.sys.Fs.open(host_config_path(home, "mouse-dial.json"), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > 65536 { return [] }
+    let buf = std.bytes.Bytes.with_capacity(meta.len + 1)
+    if std.sys.Fs.read_at(fd, 0, meta.len + 1, mut buf)? != meta.len { return [] }
+    dial_packs(buf.view_of())
+}
+
+priv fn dial_pack_index(packs: Vec<DialPack>, id: str) -> Option<u64> {
+    for i: u64 in 0..packs.len() { if packs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A user pack with an existing ID replaces that entry without rearranging the cycle.
+priv fn dial_set_packs(mut d: DialSession, id: str, move custom: Vec<DialPack>) {
+    d.packs = dial_builtin_packs()
+    if d.packs.is_empty() { d.packs.push(DialPack { id: "arc", name: "Arc" }) }
+    for pack in move custom {
+        if dial_pack_index(d.packs, pack.id) is .Some(i) { d.packs[i] = move pack }
+        else { d.packs.push(move pack) }
+    }
+    d.pack_index = dial_pack_index(d.packs, id) ?? 0
+}
+
 pub struct DialSkin {
     pub m: DialMetrics
     pub hub: ThemeRgba
@@ -70,21 +125,5 @@ pub struct DialSkin {
     pub quiet: ThemeRgba
     pub inverse: ThemeRgba
     pub accent: ThemeRgba
-}
-
-@budget(max_heap_allocs: 0)
-priv fn dial_skin(kind: DialSkinKind, th: Palette) -> DialSkin {
-    let m = dial_pack_metrics(kind)
-    let p = dial_palette(kind, th)
-    let base = p.custom.get(.Surface) ?? dial_rgb(p.surface_row(.Base, .Rest).srgb)
-    let ink = dial_contrast(p.custom.get(.Text) ?? dial_rgb(p.ink_row(.Text, .Rest).srgb), base)
-    let accent = dial_accent(kind, p)
-    let active = p.custom.get(.Selection) ?? dial_selection(kind, ink, accent)
-    DialSkin {
-        m: if dial_valid(m) { m } else { DialMetrics {} },
-        hub: base, tile: dial_tile_color(kind, p, base, ink), selected: active, ink, accent,
-        rim: p.custom.get(.Border) ?? dial_rgb(p.border_row(.Strong, .Rest).srgb),
-        quiet: dial_contrast(p.custom.get(.TextMuted) ?? dial_rgb(p.ink_row(.Quiet, .Rest).srgb), base),
-        inverse: dial_contrast(p.custom.get(.AccentText) ?? dial_rgb(p.ink_row(.OnAccent, .Rest).srgb), active),
-    }
+    pub tiles: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
 }

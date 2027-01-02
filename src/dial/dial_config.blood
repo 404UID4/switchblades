@@ -16,7 +16,7 @@ pub struct DialSlotConfig {
 }
 
 pub struct DialConfig {
-    pub skin: DialSkinKind = .Arc
+    pub skin: str = "arc"
     /// An empty list uses the built-in layout until a slot is edited or loaded.
     pub slots: Vec<DialSlotConfig> = []
     pub source: Option<str> = .None
@@ -61,7 +61,7 @@ priv fn dial_move_slot(mut cfg: DialConfig, slot: u64, forward: bool) -> u64 {
 
 priv fn dial_encode(cfg: DialConfig) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("$DIAL_CONFIG_HEADER\nskin\t${dial_pack_id(cfg.skin)}\n")
+    out.push_str("$DIAL_CONFIG_HEADER\nskin\t${cfg.skin}\n")
     for i: u64 in 0..DIAL_SLOT_COUNT {
         let slot = cfg.slot(i)
         out.push_str("slot\t$i\t${slot.builtin}\t")
@@ -96,8 +96,10 @@ priv fn dial_decode(raw: str) -> DialConfig {
         // Migrate the layout even when an old mouse trigger is no longer usable.
         if cols.len() == 2 && (((v1 || v2) && cols[0] == "button") || (v2 && cols[0] == "hold_ms")) { continue }
         if cols.len() == 2 && cols[0] == "skin" {
-            if seen_skin { return dial_invalid_config() }
-            cfg.skin = dial_parse_pack(cols[1]) ?? return dial_invalid_config()
+            // The old default "glow" maps to Arc. Glow is now opt-in under "prism".
+            let id = if cols[1] == "glow" { "arc" } else { cols[1].clone() }
+            if seen_skin || !dial_pack_id_valid(id) { return dial_invalid_config() }
+            cfg.skin = id
             seen_skin = true
         } else if cols.len() == 7 && cols[0] == "slot" {
             let ix = std.num.parse_u64(cols[1]) ?? DIAL_SLOT_COUNT

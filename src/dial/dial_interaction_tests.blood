@@ -34,6 +34,7 @@ test "Mouse Dial search pastes on explicit Paste and copies on Return when Copy 
             assert ClipboardHistory.record(mut st.clipboard, "juniper trail", now_epoch_s())
             app_set_query_plain(mut st, "juniper")
             app_refresh_results(mut st, mut vs, host)
+            dial_set_packs(mut st.dial, st.dial_config.skin, [])
             dial_refresh_query(mut st, now_epoch_s())
             assert st.rows[0].kind is DisplayRowKind.Clipboard
             if paste {
@@ -146,9 +147,9 @@ test "Mouse Dial changes theme, reorders slots and assigns a search result witho
         let host = HostHandle { raw: 0 }
         dial_open(mut st, mut vs, host, 100)
         dial_test_event(mut st, mut vs, 7, KEY_PAGEDOWN.to_i32(), 0, 0, 101)
-        assert st.dial_config.skin is DialSkinKind.Orbit
+        assert st.dial_config.skin == "orbit"
         dial_test_event(mut st, mut vs, 7, KEY_PAGEUP.to_i32(), 0, 0, 102)
-        assert st.dial_config.skin is DialSkinKind.Arc
+        assert st.dial_config.skin == "arc"
         dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 103)
         dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, MOD_CMD, 104)
         assert st.dial.g.slot == .Some(1) && st.dial.items[1].primary.title == "Clipboard"

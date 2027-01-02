@@ -19,11 +19,16 @@ pub struct DialGesture {
     pub slot: Option<u64> = .None
     pub fan: bool = false
     pub action: Option<u64> = .None
+    // A bearing inside the hub is feedback only. Release still requires a slot.
+    pub aim_x: f32 = 0.0
+    pub aim_y: f32 = 0.0
     pub turn: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
 pub fn DialGesture.clear_pick(mut g: DialGesture) {
+    g.aim_x = 0.0
+    g.aim_y = 0.0
     g.slot = .None
     g.fan = false
     g.action = .None
@@ -34,6 +39,8 @@ pub fn DialGesture.clear_pick(mut g: DialGesture) {
 @budget(max_heap_allocs: 0)
 pub fn DialGesture.point(mut g: DialGesture, p: DialMotion, m: DialMetrics, x: f32, y: f32) {
     if !(g.phase is DialPhase.Wheel) { return () }
+    g.aim_x = 0.0
+    g.aim_y = 0.0
     if g.fan && g.slot is .Some(i) {
         for j: u64 in 0..DIAL_ACTION_COUNT {
             let sector = dial_fan(m, i, j)
@@ -47,6 +54,7 @@ pub fn DialGesture.point(mut g: DialGesture, p: DialMotion, m: DialMetrics, x: f
     let r = std.f32.sqrt(x * x + y * y)
     if !(r >= m.inner - 4.0 && r <= m.fan_edge + 12.0) {
         g.clear_pick()
+        if r < m.inner - 4.0 { g.aim_x = x; g.aim_y = y }
         return ()
     }
     let t = dial_wrap(std.f32.atan2(x, -y) / ui.motion.TAU)

@@ -11,6 +11,8 @@ priv fn dial_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     if st.visible { app_enter_mode(mut st, mut vs, host, .Root) }
     else { app_summon_mode(mut st, mut vs, host, .Root, now_ns) }
     if st.is_live() { st.dial_config = dial_load(st.home) }
+    let custom = if st.is_live() { (try dial_user_packs(st.home)).ok() ?? [] } else { [] }
+    dial_set_packs(mut st.dial, st.dial_config.skin, move custom)
     st.dial.g.phase = .Wheel
     st.dial.motion.time_ns = now_ns
     st.dial.items = dial_items(st, false, now_epoch_s())
@@ -137,9 +139,9 @@ priv fn dial_finish(mut st: LauncherState, host: HostHandle, result: DialOutcome
 }
 
 priv fn dial_update(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if !st.visible { return dial_detach(mut st) }
+    if !st.visible || st.dial.g.phase is DialPhase.Closed { return dial_detach(mut st) }
     if st.dirty { dial_sync_results(mut st) }
-    let m = dial_skin(st.dial_config.skin, app_effective_palette(st)).m
+    let m = st.dial.metrics()
     if st.dial.g.phase is DialPhase.Closing && (st.panel.reduced_motion || now_ns >= st.dial.close_ns + (m.close_s * 1000000000.0).to_u64()) {
         return dial_dispatch(mut st, mut vs, host, now_ns)
     }
