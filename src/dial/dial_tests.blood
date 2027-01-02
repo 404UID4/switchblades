@@ -144,13 +144,49 @@ test "Mouse Dial cancellation, tap, primary and outer action use the panel event
             assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
             dial_test_event(mut st, mut vs, 3, 6640, 2240, 0, 160)
             assert st.dial.g.slot == .Some(0)
-            dial_test_event(mut st, mut vs, 4, 6960, 1376, 0, 170)
+            dial_test_event(mut st, mut vs, ui.EV_MOVE, 6960, 1376, 0, 170)
             assert st.dial.g.action == .Some(1)
-            dial_test_event(mut st, mut vs, 5, 6960, 1376, 0, 180)
+            dial_update(mut st, mut vs, host, 171)
+            let m = st.dial.metrics()
+            let pill = dial_action_rect(dial_fan(m, 0, 1), m)
+            let x = ((DIAL_CX + pill.x + pill.w * 0.5) * 16.0).to_i32()
+            let y = ((DIAL_CY + pill.y + pill.h * 0.5) * 16.0).to_i32()
+            dial_test_event(mut st, mut vs, ui.EV_DOWN, x, y, 0, 175)
+            dial_test_event(mut st, mut vs, ui.EV_UP, x, y, 0, 180)
             dial_update(mut st, mut vs, host, 300_000_000)
             assert st.mode == ViewMode.Clipboard && st.overlay.paste_deck.open
             assert st.dial.g.phase == DialPhase.Closed
         }
+    }
+}
+
+test "Stationary clicks need a visible target but a drag can sweep into the action band" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for radius in [95.0f32, 132.0] {
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            st.dial_config.skin = "chrome"
+            dial_open(mut st, mut vs, host, 1)
+            dial_update(mut st, mut vs, host, 2)
+            let (dx, dy) = dial_point(1.5 * DIAL_SLOT_WIDTH, radius)
+            let x = ((DIAL_CX + dx) * 16.0).to_i32()
+            let y = ((DIAL_CY + dy) * 16.0).to_i32()
+            dial_test_event(mut st, mut vs, ui.EV_MOVE, x, y, 0, 3)
+            assert st.dial.g.slot == .Some(1)
+            dial_test_event(mut st, mut vs, ui.EV_DOWN, x, y, 0, 4)
+            dial_update(mut st, mut vs, host, 5)
+            dial_test_event(mut st, mut vs, ui.EV_UP, x + 1, y, 0, 6)
+            if radius > 115.0 { assert !st.visible && st.dial.g.phase is DialPhase.Closed }
+            else { assert st.dial.g.phase is DialPhase.Closing && st.dial.g.slot == .Some(1) }
+        }
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_open(mut st, mut vs, host, 7)
+        dial_update(mut st, mut vs, host, 8)
+        dial_test_event(mut st, mut vs, ui.EV_DOWN, 6640, 2240, 0, 9)
+        dial_test_event(mut st, mut vs, ui.EV_UP, 6960, 1376, 0, 10)
+        assert st.dial.g.phase is DialPhase.Closing && st.dial.g.slot == .Some(0) && st.dial.g.action == .Some(1)
     }
 }
 
@@ -216,6 +252,7 @@ test "Mouse Dial refuses a changed assignment and Escape interrupts the closing 
         for escape in [true, false] {
             app_begin_event_batch(mut st)
             dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 10)
+            dial_update(mut st, mut vs, host, 11)
             dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 12)
             dial_test_event(mut st, mut vs, 5, 6640, 2240, 0, 15)
             assert st.dial.g.phase == DialPhase.Closing

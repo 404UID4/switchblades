@@ -52,7 +52,7 @@ priv fn dial_halo(mut vs: LauncherViewState, c: DialCanvas, s: DialSector, corne
 @budget(max_heap_allocs: 0)
 priv fn dial_face(mut vs: LauncherViewState, c: DialCanvas, sector: DialSector, fill: ThemeRgba, luminous: bool, alpha: f32) {
     let m = c.skin.m
-    let corner = std.num.min(m.corner, (sector.edge - sector.inner) * 0.28)
+    let corner = dial_face_corner(sector, m)
     if luminous && m.glow > 0.0 && sector.edge - sector.inner > 3.0 {
         dial_halo(mut vs, c, sector, corner, alpha * m.glow)
     }

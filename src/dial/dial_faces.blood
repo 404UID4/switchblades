@@ -4,13 +4,15 @@ namespace switchblade
 @budget(max_heap_allocs: 0)
 priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, slot: u64, s: DialSector, selected: bool, proximity: f32) {
     let m = c.skin.m
-    let (x, y) = c.at(s.start + 0.5 * s.span, 0.5 * (s.edge + s.inner))
+    let (cx, cy, side, radius) = dial_button_geometry(s, m.shape)
     let k = c.scale
-    let size = (s.edge - s.inner) * k
+    let x = c.x + cx * k
+    let y = c.y + cy * k
+    let size = side * k
     let r = dial_rect(x, y, size, size)
     let opacity: f32 = if item.primary.enabled() { 1.0 } else { 0.35 }
     let tiles = m.shape is DialShape.Tiles
-    let corner = if tiles { size * DIAL_TILE_RADIUS_RATIO } else { size * 0.5 }
+    let corner = radius * k
     let bg = if selected { c.skin.selected } else { dial_preview_fill(c, c.skin.tile, proximity) }
     let ink = if selected { c.skin.inverse } else { dial_contrast(c.skin.ink, bg) }
     let lift: f32 = if selected { 4.5 } else { 2.5 }

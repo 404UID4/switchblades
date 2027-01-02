@@ -18,6 +18,51 @@ priv fn dial_assert_bearings(p: DialMotion, m: DialMetrics, g: DialGesture) {
     }
 }
 
+test "Outer sweeps retain the active fan until its angular boundary, including at twelve" {
+    let p = DialMotion {}
+    let m = DialMetrics { fan_span: 66.0 }
+    let g = DialGesture { phase: .Wheel, slot: .Some(7), fan: true }
+    let _ = p.step(g, m, 1, true)
+    let (x, y) = dial_point(6.0 / 360.0, 152.0)
+    g.point(p, m, x, y)
+    assert g.slot == .Some(7) && g.action == .Some(2)
+    // The expanded wedge reaches past this narrow fan's edge.
+    let (nx, ny) = dial_point(13.0 / 360.0, 152.0)
+    assert dial_direction(p, 13.0 / 360.0) == 7
+    g.point(p, m, nx, ny)
+    assert g.slot == .Some(0) && g.action == .Some(1) && dial_release(g) is DialOutcome.Commit
+    let (rx, ry) = dial_point(7.5 * DIAL_SLOT_WIDTH, 152.0)
+    g.point(p, m, rx, ry)
+    assert g.slot == .Some(7) && g.action == .Some(1)
+}
+
+test "Click geometry follows opening scale, rounded buttons and visible pills" {
+    let p = DialMotion {}
+    let g = DialGesture { phase: .Wheel }
+    let m = DialMetrics {}
+    let (x, y) = dial_point(0.5 * DIAL_SLOT_WIDTH, 105.0)
+    g.press(p, m, x, y)
+    assert g.slot is .None
+    p.opening = ui.motion.rest(0.25)
+    g.press(p, m, x, y)
+    assert g.slot is .None
+    g.press(p, m, x * p.scale(), y * p.scale())
+    assert g.slot == .Some(0)
+    let _ = p.step(g, m, 1, true)
+    g.fan = true
+    let (px, py) = dial_point(0.5 * DIAL_SLOT_WIDTH, m.fan_edge + DIAL_ACTION_OFFSET)
+    g.press(p, m, px, py)
+    assert g.slot is .None && g.action is .None
+    for shape in [DialShape.Circles, DialShape.Tiles] {
+        let metrics = DialMetrics { shape }
+        let (cx, cy, size, _) = dial_button_geometry(dial_sector(p, metrics, 4), shape)
+        g.press(p, metrics, cx, cy)
+        assert g.slot == .Some(4)
+        g.press(p, metrics, cx + 0.49 * size, cy + 0.49 * size)
+        assert g.slot is .None
+    }
+}
+
 test "Mouse Dial retains all eight bearings and the selected span in reduced motion" {
     for pack in dial_builtin_packs() {
         let m = pack.metrics

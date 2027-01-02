@@ -97,7 +97,7 @@ priv fn dial_ring(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture, p: D
     dial_aim(mut vs, c, p, strength)
     if g.slot is .Some(i) && i < items.len() && p.reveal.x > 0.01 {
         let reveal = clamp_unit(p.reveal.x)
-        let label_fade = clamp_unit(2.0 * reveal - 1.0)
+        let label_fade = p.pill_alpha()
         for j: u64 in 0..items[i].children.len() {
             let child = items[i].children[j]
             if child.title.is_empty() { continue }
@@ -150,9 +150,9 @@ priv fn render_dial(mut vs: LauncherViewState, st: LauncherState) needs { TextMe
     let g = st.dial.g
     let p = st.dial.motion
     vs.any_active = st.dial.moving || (g.phase is DialPhase.Closing)
-    if p.opening.x > 0.005 {
-        let open = clamp_unit(p.opening.x)
-        let canvas = DialCanvas { scale: 0.62 + 0.38 * open, alpha: open, ..c.clone() }
+    let scale = p.scale()
+    if scale > 0.0 {
+        let canvas = DialCanvas { scale, alpha: clamp_unit(p.opening.x), ..c.clone() }
         let query = if st.input.preedit.marked.is_empty() { st.dial.query } else { st.input.preedit.preview }
         dial_ring(mut vs, canvas, g, p, st.dial.items, query)
     }

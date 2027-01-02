@@ -116,6 +116,56 @@ priv fn dial_sector(p: DialMotion, m: DialMetrics, slot: u64) -> DialSector {
 }
 
 @budget(max_heap_allocs: 0)
+pub fn DialMotion.scale(p: DialMotion) -> f32 {
+    if p.opening.x <= 0.005 { 0.0 } else { 0.62 + 0.38 * clamp_unit(p.opening.x) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialMotion.pill_alpha(p: DialMotion) -> f32 {
+    clamp_unit(2.0 * p.reveal.x - 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_face_corner(s: DialSector, m: DialMetrics) -> f32 {
+    std.num.min(m.corner, (s.edge - s.inner) * 0.28)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_button_geometry(s: DialSector, shape: DialShape) -> (f32, f32, f32, f32) {
+    let (x, y) = dial_point(s.start + 0.5 * s.span, 0.5 * (s.edge + s.inner))
+    let side = s.edge - s.inner
+    (x, y, side, if shape is DialShape.Tiles { side * DIAL_TILE_RADIUS_RATIO } else { side * 0.5 })
+}
+
+/// Signed distances from two straight edges, rounded as in the arc shader.
+/// Allow one point for antialiasing along the outline.
+@budget(max_heap_allocs: 0)
+priv fn dial_inside_corner(a: f32, b: f32, corner: f32) -> bool {
+    let x = std.num.max(0.0, a + corner)
+    let y = std.num.max(0.0, b + corner)
+    x * x + y * y <= (corner + 1.0) * (corner + 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_primary_hit(p: DialMotion, m: DialMetrics, x: f32, y: f32, turn: f32) -> Option<u64> {
+    if m.shape is DialShape.Circles | DialShape.Tiles {
+        // Custom buttons can cross a sector boundary. Test in reverse paint order.
+        for i: u64 in 0..DIAL_SLOT_COUNT {
+            let slot = DIAL_SLOT_COUNT - 1 - i
+            let (cx, cy, side, corner) = dial_button_geometry(dial_sector(p, m, slot), m.shape)
+            if dial_inside_corner((x - cx).abs() - 0.5 * side, (y - cy).abs() - 0.5 * side, corner) { return .Some(slot) }
+        }
+        return .None
+    }
+    let slot = dial_direction(p, turn)
+    let s = dial_sector(p, m, slot)
+    let r = std.f32.sqrt(x * x + y * y)
+    let along = (dial_wrap(turn - s.start - 0.5 * s.span + 0.5) - 0.5).abs()
+    let cut = (along - 0.5 * s.span) * ui.motion.TAU * r + m.gap
+    if dial_inside_corner(std.num.max(s.inner - r, r - s.edge), cut, dial_face_corner(s, m)) { .Some(slot) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn dial_fan(m: DialMetrics, slot: u64, action: u64) -> DialSector {
     let span = m.fan_span / 360.0
     let start = (slot.to_f32() + 0.5) * DIAL_SLOT_WIDTH - 0.5 * span

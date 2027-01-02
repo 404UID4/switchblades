@@ -26,27 +26,30 @@ priv fn dial_pointer(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent, 
     let y = ev.b.to_f32() / 16.0
     if kind is HostEventKind.Move && !DIAL_CLIP.contains(x, y) {
         st.dial.g.clear_pick()
-        st.dial.g.hover = .Unanchored
+        st.dial.g.hover = if st.dial.g.local { .Armed } else { .Unanchored }
         st.dirty = true
         return ()
     }
     let m = st.dial.metrics()
+    let dx = x - DIAL_CX
+    let dy = y - DIAL_CY
     if kind is HostEventKind.Down {
         st.dial.g.hold_mods = 0
         st.dial.g.local = true
+        st.dial.g.hover = .Anchored { x, y }
+        st.dial.g.press(st.dial.motion, m, dx, dy)
     } else if kind is HostEventKind.Up && !st.dial.g.local {
         return ()
-    } else if st.dial.g.hold_mods != 0 && !switcher_hover_move(mut st.dial.g.hover, x, y) {
-        let dx = x - DIAL_CX
-        let dy = y - DIAL_CY
-        if dx * dx + dy * dy < m.hub * m.hub {
+    } else if (st.dial.g.local || st.dial.g.hold_mods != 0) && !switcher_hover_move(mut st.dial.g.hover, x, y) {
+        if !st.dial.g.local && dx * dx + dy * dy < m.hub * m.hub {
             st.dial.g.aim_x = dx
             st.dial.g.aim_y = dy
             st.dirty = true
         }
-        return ()
+        if !(kind is HostEventKind.Up) { return () }
+    } else {
+        st.dial.g.point(st.dial.motion, m, dx, dy)
     }
-    st.dial.g.point(st.dial.motion, m, x - DIAL_CX, y - DIAL_CY)
     st.dirty = true
     if kind is HostEventKind.Up { dial_finish(mut st, host, dial_release(st.dial.g), now_ns) }
 }
