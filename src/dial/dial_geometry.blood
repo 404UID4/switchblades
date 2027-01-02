@@ -1,0 +1,218 @@
+/// Clockwise turns from twelve o'clock. Adjacent sectors share their moving boundary.
+namespace switchblade
+
+priv const DIAL_CX: f32 = PANEL_W * 0.5
+priv const DIAL_CY: f32 = PANEL_H * 0.5
+priv const DIAL_SLOT_WIDTH: f32 = 0.125
+// A boundary may travel 19.5 degrees, keeping it at least 3 degrees from each neighboring bearing.
+priv const DIAL_MAX_GROWTH_DEG: f32 = 39.0
+priv const DIAL_MAX_SHIFT: f32 = 0.5 * DIAL_MAX_GROWTH_DEG / 360.0
+priv const DIAL_REST_LAYOUT: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+priv const DIAL_REST: ui.motion.Value = ui.motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+
+pub struct DialMotion {
+    pub time_ns: u64 = 0
+    pub aim_x: ui.motion.Value = DIAL_REST
+    pub aim_y: ui.motion.Value = DIAL_REST
+    pub opening: ui.motion.Value = DIAL_REST
+    pub reveal: ui.motion.Value = DIAL_REST
+    shift: [f32; 8] = DIAL_REST_LAYOUT
+    lead: [f32; 8] = DIAL_REST_LAYOUT
+}
+
+@derive(Copy)
+pub struct DialSector {
+    pub start: f32
+    pub span: f32
+    pub inner: f32
+    pub edge: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_wrap(t: f32) -> f32 { t - std.f32.floor(t) }
+
+@budget(max_heap_allocs: 0)
+priv fn dial_growth(m: DialMetrics) -> f32 {
+    std.num.min(m.span - 45.0, DIAL_MAX_GROWTH_DEG) / 360.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_target_layout(selected: Option<u64>, m: DialMetrics) -> [f32; 8] {
+    let slot = selected ?? return DIAL_REST_LAYOUT
+    let offsets: [f32; 8] = [-19.5, 19.5, 30.5, 25.5, 10.5, -10.5, -25.5, -30.5]
+    let scale = dial_growth(m) / DIAL_MAX_GROWTH_DEG
+    let target = DIAL_REST_LAYOUT
+    for i: u64 in 0..DIAL_SLOT_COUNT {
+        target[(i + slot) % DIAL_SLOT_COUNT] = std.num.clamp(offsets[i] * scale, -DIAL_MAX_SHIFT, DIAL_MAX_SHIFT)
+    }
+    target
+}
+
+/// Two cascaded exponential filters give the critically damped spring response.
+/// Shared weights blend whole layouts, preserving the bearing clearance and wedge widths on retarget.
+@budget(max_heap_allocs: 0)
+priv fn dial_advance_layout(mut p: DialMotion, target: [f32; 8], duration: f32, dt: f32, snap: bool) -> bool {
+    if !snap {
+        let elapsed = dt * ui.motion.omega(ui.motion.Spring { duration, bounce: 0.0 })
+        let keep = (-elapsed).exp()
+        let from_lead = elapsed * keep
+        let from_target = std.num.max(0.0, 1.0 - keep - from_lead)
+        let moving = false
+        for i: u64 in 0..DIAL_SLOT_COUNT {
+            p.shift[i] += (p.lead[i] - p.shift[i]) * from_lead + (target[i] - p.shift[i]) * from_target
+            p.lead[i] += (target[i] - p.lead[i]) * (1.0 - keep)
+            if (p.shift[i] - target[i]).abs() >= 0.0001 || (p.lead[i] - target[i]).abs() >= 0.0001 { moving = true }
+        }
+        if moving { return true }
+    }
+    p.shift = target
+    p.lead = target
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_advance(mut v: ui.motion.Value, target: f32, duration: f32, dt: f32, snap: bool) -> bool {
+    if snap { v = ui.motion.rest(target); return false }
+    v.to = target
+    ui.motion.advance(mut v, ui.motion.Spring { duration, bounce: 0.0 }, dt, 0.0001)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialMotion.step(mut p: DialMotion, g: DialGesture, m: DialMetrics, t_ns: u64, snap: bool) -> bool {
+    let dt = if p.time_ns == 0 || t_ns <= p.time_ns { 0.0 } else { std.num.min(0.033, (t_ns - p.time_ns).to_f32() * 0.000000001) }
+    p.time_ns = t_ns
+    let opened = g.phase is DialPhase.Wheel
+    let moving = dial_advance(mut p.opening, if opened { 1.0 } else { 0.0 }, if opened { m.open_s } else { m.close_s }, dt, snap)
+    if dial_advance(mut p.aim_x, g.aim_x, m.select_s, dt, snap) { moving = true }
+    if dial_advance(mut p.aim_y, g.aim_y, m.select_s, dt, snap) { moving = true }
+    if dial_advance(mut p.reveal, if g.fan && opened { 1.0 } else { 0.0 }, m.select_s, dt, snap) { moving = true }
+    if dial_advance_layout(mut p, dial_target_layout(g.slot, m), m.select_s, dt, snap) { moving = true }
+    moving
+}
+
+/// Project the pointer onto the inner rim. Blend adjacent sectors across a boundary.
+@budget(max_heap_allocs: 0)
+pub fn DialMotion.proximity(p: DialMotion, s: DialSector) -> f32 {
+    let r = std.f32.sqrt(p.aim_x.x * p.aim_x.x + p.aim_y.x * p.aim_y.x)
+    if r < 0.5 { return 0.0 }
+    let (dx, dy) = dial_point(s.start + 0.5 * s.span, 1.0)
+    let alignment = (p.aim_x.x * dx + p.aim_y.x * dy) / r
+    clamp_unit((alignment - 0.70) / 0.30) * clamp_unit(r / (s.inner * 0.6))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_boundary(p: DialMotion, i: u64) -> f32 {
+    i.to_f32() * DIAL_SLOT_WIDTH + p.shift[i % DIAL_SLOT_COUNT]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_sector(p: DialMotion, m: DialMetrics, slot: u64) -> DialSector {
+    let start = dial_boundary(p, slot)
+    let span = dial_boundary(p, slot + 1) - start
+    let amount = std.num.clamp((span - DIAL_SLOT_WIDTH) / dial_growth(m), -21.0 / DIAL_MAX_GROWTH_DEG, 1.0)
+    let shrink: f32 = if m.shape is DialShape.Wedges { 27.0 } else { 0.0 }
+    let rise = amount * (if amount >= 0.0 { m.raised - m.edge } else { shrink })
+    DialSector { start, span, inner: m.inner, edge: m.edge + rise }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialMotion.scale(p: DialMotion) -> f32 {
+    if p.opening.x <= 0.005 { 0.0 } else { 0.62 + 0.38 * clamp_unit(p.opening.x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_face_corner(s: DialSector, m: DialMetrics) -> f32 {
+    std.num.min(m.corner, (s.edge - s.inner) * 0.28)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_button_geometry(s: DialSector, shape: DialShape) -> (f32, f32, f32, f32) {
+    let (x, y) = dial_point(s.start + 0.5 * s.span, 0.5 * (s.edge + s.inner))
+    let side = s.edge - s.inner
+    (x, y, side, if shape is DialShape.Tiles { side * DIAL_TILE_RADIUS_RATIO } else { side * 0.5 })
+}
+
+/// Signed distances from two straight edges, rounded as in the arc shader.
+@budget(max_heap_allocs: 0)
+priv fn dial_inside_corner(a: f32, b: f32, corner: f32, pad: f32) -> bool {
+    let x = std.num.max(0.0, a + corner)
+    let y = std.num.max(0.0, b + corner)
+    x * x + y * y <= (corner + pad) * (corner + pad)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_arc_corner(s: DialSector, gap: f32, corner: f32) -> f32 {
+    let limit = 0.5 * s.span * ui.motion.TAU * s.inner - gap
+    std.num.max(0.0, std.num.min(0.5 * (s.edge - s.inner), std.num.min(corner, limit)))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_arc_hit(s: DialSector, gap: f32, corner: f32, r: f32, turn: f32, pad: f32) -> bool {
+    let along = (dial_wrap(turn - s.start - 0.5 * s.span + 0.5) - 0.5).abs()
+    let cut = (along - 0.5 * s.span) * ui.motion.TAU * r + gap
+    dial_inside_corner(std.num.max(s.inner - r, r - s.edge), cut, dial_arc_corner(s, gap, corner), pad)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_primary_hit(p: DialMotion, m: DialMetrics, x: f32, y: f32, turn: f32) -> Option<u64> {
+    if m.shape is DialShape.Circles | DialShape.Tiles {
+        // Custom buttons can cross a sector boundary. Test in reverse paint order.
+        for i: u64 in 0..DIAL_SLOT_COUNT {
+            let slot = DIAL_SLOT_COUNT - 1 - i
+            let (cx, cy, side, corner) = dial_button_geometry(dial_sector(p, m, slot), m.shape)
+            if dial_inside_corner((x - cx).abs() - 0.5 * side, (y - cy).abs() - 0.5 * side, corner, 1.0) { return .Some(slot) }
+        }
+        return .None
+    }
+    let slot = dial_direction(p, turn)
+    let s = dial_sector(p, m, slot)
+    let r = std.f32.sqrt(x * x + y * y)
+    if dial_arc_hit(s, m.gap, dial_face_corner(s, m), r, turn, 1.0) { .Some(slot) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_fan(m: DialMetrics, slot: u64, action: u64) -> DialSector {
+    let span = m.fan_span / 360.0
+    let start = (slot.to_f32() + 0.5) * DIAL_SLOT_WIDTH - 0.5 * span
+    DialSector { start: start + action.to_f32() * span / 3.0, span: span / 3.0, inner: m.fan_inner, edge: m.fan_edge }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_action_width(s: DialSector, m: DialMetrics) -> f32 {
+    let length = s.span * ui.motion.TAU * (s.inner + s.edge) * 0.5
+    std.num.min(DIAL_ACTION_LABEL_W, length - 2.0 * (m.gap + m.rim + DIAL_TEXT_PAD))
+}
+
+/// Logical coordinates relative to the hub, shared by drawing, input and inspection.
+@budget(max_heap_allocs: 0)
+priv fn dial_action_rect(s: DialSector, m: DialMetrics) -> ui.Rect {
+    let (x, y) = dial_point(s.start + s.span * 0.5, s.edge + DIAL_ACTION_OFFSET)
+    dial_rect(x, y, dial_action_width(s, m) + 2.0 * DIAL_ACTION_PILL_PAD, DIAL_ACTION_PILL_H)
+}
+
+/// The narrow band appears before its label. Drawing and clicks use the same reveal frame.
+@budget(max_heap_allocs: 0)
+priv fn dial_action_face(s: DialSector, p: DialMotion, choice: DialChoice) -> Option<(DialSector, f32, f32)> {
+    let reveal = clamp_unit(p.reveal.x)
+    if reveal <= 0.01 || choice.title.is_empty() { return .None }
+    let opacity: f32 = if choice.enabled() { 1.0 } else { 0.34 }
+    let band = DialSector { edge: s.inner + DIAL_ACTION_BAND * reveal, ..s }
+    let open = clamp_unit(p.opening.x)
+    if !dial_arc_visible(band, p.scale(), open * reveal * opacity) { return .None }
+    let label = clamp_unit(2.0 * reveal - 1.0) * opacity
+    .Some((band, reveal * opacity, if open * label > 0.002 { label } else { 0.0 }))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_direction(p: DialMotion, t: f32) -> u64 {
+    // Between fixed bearings, only the shared boundary between them can change the hit.
+    let turn = dial_wrap(t)
+    let boundary = ((turn + DIAL_SLOT_WIDTH * 0.5) / DIAL_SLOT_WIDTH).to_u64()
+    if turn < dial_boundary(p, boundary) { (boundary + DIAL_SLOT_COUNT - 1) % DIAL_SLOT_COUNT } else { boundary % DIAL_SLOT_COUNT }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_point(t: f32, radius: f32) -> (f32, f32) {
+    let a = t * ui.motion.TAU
+    (radius * std.f32.sin(a), -radius * std.f32.cos(a))
+}

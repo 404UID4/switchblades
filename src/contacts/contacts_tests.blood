@@ -527,7 +527,7 @@ test "Contacts selection follows the inspected hit region and keyboard into the 
         }
     }
     let snap = contacts_snap(st)
-    assert snap.selected == 1 && snap.audit_warnings.len() == 0
+    assert snap.selected == .Some(1) && snap.audit_warnings.len() == 0
     assert st.live.contacts.items[st.live.contacts.filtered[st.selected]].photo == ""
     let found = false
     for el in snap.elements {

@@ -1,0 +1,307 @@
+/// Exercise the production panel event path, including deferred releases.
+namespace switchblade
+
+test "Mouse Dial shortcut opens the wheel and toggles closed" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        st.visible = false
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
+        assert st.visible && st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
+        dial_test_event(mut st, mut vs, 7, KEY_LEFT.to_i32(), 0, 0, 110)
+        assert st.dial.g.slot == .Some(7)
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 120)
+        assert !st.visible && st.dial.g.phase == DialPhase.Closed
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 130)
+        dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 140)
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 150)
+        dial_update(mut st, mut vs, HostHandle { raw: 0 }, 300_000_000)
+        assert st.dial.g.phase == DialPhase.Closed && st.mode is ViewMode.Clipboard
+    }
+}
+
+test "Mouse Dial search pastes on explicit Paste and copies on Return when Copy is the default" {
+    for paste in [true, false] {
+        provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.visible = true
+            st.platform = .Linux
+            st.overrides.clip_enter_action = .Copy
+            st.clipboard.enter_action = .Copy
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "juniper trail", now_epoch_s())
+            app_set_query_plain(mut st, "juniper")
+            app_refresh_results(mut st, mut vs, host)
+            dial_set_packs(mut st.dial, st.dial_config.skin, [])
+            dial_refresh_query(mut st, now_epoch_s())
+            assert st.rows[0].kind is DisplayRowKind.Clipboard
+            if paste {
+                for key in [KEY_TAB, KEY_DOWN, KEY_RIGHT] {
+                    dial_test_event(mut st, mut vs, 7, key.to_i32(), 0, 0, 100)
+                }
+                assert dial_selected(st.dial) is .Some(choice) && choice.action is .Some(RowActionKind.PasteClip)
+            }
+            dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 110)
+            dial_update(mut st, mut vs, host, 300_000_000)
+            let writes = ClipboardSimControl.writes()
+            let expected = if paste { "paste" } else { "text" }
+            assert writes.len() == 1 && writes[0].tag == expected && writes[0].value == "juniper trail"
+        } }
+    }
+}
+
+test "Mouse Dial traversal skips unavailable targets in both rings and stops on an empty ring" {
+    let real = DialChoice { title: "Search", search: true }
+    let missing = DialChoice {}
+    let d = DialSession { items: [
+        DialItem {}, DialItem { primary: real.clone(), children: [missing.clone(), real.clone(), missing.clone()] },
+        DialItem {}, DialItem { primary: real, children: [missing.clone(), missing] },
+    ] }
+    let m = DialMetrics {}
+    dial_navigate(mut d, KEY_TAB, 0, m)
+    assert d.g.slot == .Some(1)
+    dial_navigate(mut d, KEY_DOWN, 0, m)
+    assert d.g.fan && d.g.action == .Some(1)
+    dial_navigate(mut d, KEY_LEFT, 0, m)
+    assert d.g.action == .Some(1)
+    dial_navigate(mut d, KEY_UP, 0, m)
+    dial_navigate(mut d, KEY_TAB, MOD_SHIFT, m)
+    assert d.g.slot == .Some(3) && !d.g.fan
+    dial_navigate(mut d, KEY_DOWN, 0, m)
+    assert !d.g.fan && d.g.action is .None
+    dial_navigate(mut d, KEY_DOWN, MOD_SHIFT, m)
+    assert d.g.fan && d.g.action == .Some(0)
+    dial_navigate(mut d, KEY_UP, 0, m)
+    dial_navigate(mut d, KEY_RIGHT, 0, m)
+    assert d.g.slot == .Some(1)
+    d.items = [DialItem {}, DialItem {}]
+    dial_navigate(mut d, KEY_LEFT, 0, m)
+    assert d.g.slot is .None
+    assert dial_next([], .None, .None, true, false) is .None
+}
+
+test "Mouse Dial navigation takes ownership from a held press" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 105)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 110)
+        assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot == .Some(0)
+        assert st.dial.g.hold_mods == 0 && st.live.timers.items.len() == 0
+        dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 115)
+        assert !st.visible
+    }
+}
+
+test "Practice rehearses a primary, an outer action and cancellation without running commands" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let saved = dial_encode(st.dial_config)
+        for run: u64 in 0..4 {
+            app_begin_event_batch(mut st)
+            dial_open(mut st, mut vs, HostHandle { raw: 0 }, 100)
+            dial_test_event(mut st, mut vs, 7, KEY_F1.to_i32(), 0, 0, 105)
+            assert app_footer_announcement(mut st).contains("Practice")
+            // An unmatched release and text edits never escape practice.
+            dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 110)
+            dial_test_event(mut st, mut vs, 8, 0, 'x', 0, 111)
+            dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, 0, 112)
+            assert st.dial.practice && st.dial.g.slot is .None
+            if run == 0 {
+                dial_test_event(mut st, mut vs, 4, 6000, 3680, 0, 120)
+                dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 130)
+                assert st.overlay.toast == "Would start a 25m timer"
+            } else if run == 1 {
+                dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 120)
+                dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 122)
+                dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 124)
+                dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 130)
+                assert st.overlay.toast == "Would run Clipboard · Paste Deck"
+            } else if run == 2 {
+                dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 130)
+                assert st.overlay.toast == "Practice canceled"
+            } else {
+                dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 120)
+                dial_test_event(mut st, mut vs, 5, 6000, 3680, 0, 130)
+                assert st.overlay.toast == "Practice canceled"
+            }
+            let announcement = app_footer_announcement(mut st)
+            assert announcement == st.overlay.toast
+            dial_update(mut st, mut vs, HostHandle { raw: 0 }, 400_000_000)
+            assert !st.dial.practice && st.dial.g.phase == DialPhase.Closed
+            assert st.visible && st.mode is ViewMode.Root
+            assert !st.overlay.paste_deck.open && st.live.timers.items.len() == 0
+            assert dial_encode(st.dial_config) == saved
+        }
+    }
+}
+
+test "Mouse Dial changes theme, reorders slots and assigns a search result without launching it" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_open(mut st, mut vs, host, 100)
+        dial_test_event(mut st, mut vs, 7, KEY_PAGEDOWN.to_i32(), 0, 0, 101)
+        assert st.dial_config.skin == "disc"
+        dial_test_event(mut st, mut vs, 7, KEY_PAGEUP.to_i32(), 0, 0, 102)
+        assert st.dial_config.skin == "arc"
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 103)
+        dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, MOD_CMD, 104)
+        assert st.dial.g.slot == .Some(1) && st.dial.items[1].primary.title == "Clipboard"
+        dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 105)
+        for ch in "clipboard".chars() { dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 106) }
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, MOD_CMD, 107)
+        assert st.dial_config.slot(1).actions[0] == "cmd:clipboard"
+        assert st.dial.g.phase is DialPhase.Wheel && st.mode is ViewMode.Root
+        dial_open(mut st, mut vs, host, 110)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 111)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 112)
+        dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 113)
+        dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, MOD_CMD, 114)
+        assert st.dial_config.slot(1).actions[0].is_empty()
+    }
+}
+
+test "Clearing a file search restores Root results and the Search handoff" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_config_fixture(.Linux)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_open(mut st, mut vs, host, 1)
+        dial_test_event(mut st, mut vs, ui.EV_KEY, ' ', 0, 0, 2)
+        for ch in "notes".chars() { dial_test_event(mut st, mut vs, ui.EV_TEXT, 0, ch.to_i32(), 0, 3) }
+        assert st.scope is SearchScope.Files && st.dial.items[0].primary.row is .Some(file) && file.kind is DisplayRowKind.Entry
+        for _ in 0..5 { dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_BACKSPACE.to_i32(), 0, 0, 4) }
+        assert st.scope is SearchScope.Root && st.dial.query.is_empty()
+        for ch in "clipboard".chars() { dial_test_event(mut st, mut vs, ui.EV_TEXT, 0, ch.to_i32(), 0, 5) }
+        assert st.dial.items[0].primary.row is .Some(row) && row.uri_key == "cmd:clipboard"
+
+        dial_open(mut st, mut vs, host, 6)
+        dial_test_event(mut st, mut vs, ui.EV_KEY, ' ', 0, 0, 7)
+        assert st.scope is SearchScope.Files
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_BACKSPACE.to_i32(), 0, 0, 8)
+        assert st.scope is SearchScope.Root && st.overlay.toast.is_empty()
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_LEFT.to_i32(), 0, 0, 9)
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_RETURN.to_i32(), 0, 0, 10)
+        dial_update(mut st, mut vs, host, 400_000_000)
+        assert st.visible && st.scope is SearchScope.Root && st.dial.g.phase is DialPhase.Closed
+    }
+}
+
+test "The dial hotkey closes panel cards before accepting composed text" {
+    provide { std.sys.Host, OnbPanelSpyStore, AppTest } { provide { OnbPanelSpy } {
+        let host = HostHandle { raw: 0 }
+        for picker in [true, false] {
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            st.visible = true
+            if picker {
+                OpenWithState.open_for(mut st.overlay.open_with, "/sample/notes.txt", open_with_demo_apps())
+                app_open_with_sync_card(mut st)
+            } else { st.overlay.card = PanelCard.AxPrimer { copied: "x", emoji: false, window_mgmt: false } }
+            dial_test_event(mut st, mut vs, ui.EV_HOTKEY, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+            assert st.dial.g.phase is DialPhase.Wheel && st.overlay.card is PanelCard.None && !st.overlay.open_with.open
+            dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_TAB.to_i32(), 0, 0, 2)
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 3)
+            assert st.input.preedit.marked == "ni" && st.query.is_empty()
+            dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_RETURN.to_i32(), 0, 0, 4)
+            assert st.dial.g.phase is DialPhase.Wheel
+            ime_dispatch_commit(mut st, mut vs, host, "你", true, 5)
+            assert st.dial.query == "你" && st.input.preedit.marked.is_empty()
+        }
+    } }
+}
+
+test "Mouse Dial honors silent run and explicit reveal paths" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.visible = false
+        let run = "{\"op\":\"run\",\"command\":\"cmd:mouse_dial\"}"
+        for req in [run.clone(), "{\"op\":\"run\",\"command\":\"Open Mouse Dial\",\"reveal\":false}"] {
+            let reply = ctl_dispatch_live(mut st, mut vs, host, req, 1)
+            assert ctl_response_is_ok(reply) && reply.contains("\"visible\":false") && reply.contains("\"key\":\"cmd:mouse_dial\"")
+            assert !st.visible && !st.panel.pending_show && st.dial.g.phase is DialPhase.Closed
+        }
+        for req in [
+            "{\"op\":\"run\",\"command\":\"cmd:mouse_dial\",\"reveal\":true}",
+            "{\"op\":\"dial\"}",
+            "{\"op\":\"open_url\",\"url\":\"switchblade://command/mouse_dial\"}",
+        ] {
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, req, 2))
+            assert st.visible && st.dial.g.phase is DialPhase.Wheel
+            app_hide(mut st, host)
+        }
+        st.visible = true
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, run, 3))
+        assert st.visible && st.dial.g.phase is DialPhase.Wheel
+    }
+}
+
+test "Mouse Dial inspection distinguishes no selection from slot zero" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_open(mut st, mut vs, HostHandle { raw: 0 }, 1)
+        let empty = snap_render(mut st, .Root)
+        assert empty.selected is .None && ui_snapshot_json(empty).contains("\"selected\":null")
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_TAB.to_i32(), 0, 0, 2)
+        let primary = snap_render(mut st, .Root)
+        assert primary.selected == .Some(0) && ui_snapshot_json(primary).contains("\"selected\":0")
+        assert snap_find(primary, "dial:slot:0") is .Some(UiElement { selected: true, .. })
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_DOWN.to_i32(), 0, 0, 3)
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_RIGHT.to_i32(), 0, 0, 4)
+        let child = snap_render(mut st, .Root)
+        assert child.selected == .Some(0) && snap_find(child, "dial:action:1") is .Some(UiElement { selected: true, .. })
+        dial_test_event(mut st, mut vs, ui.EV_KEY, KEY_RETURN.to_i32(), 0, 0, 5)
+        assert snap_render(mut st, .Root).selected is .None
+    }
+}
+
+test "Inspection exposes unavailable dial choices and omits empty results" {
+    let st = dial_fixture()
+    dial_proof(mut st, "dial-actions")
+    st.dial.items[0].primary = DialChoice { title: "Missing" }
+    st.dial.items[2] = DialItem {}
+    st.dial.items[1].children[0] = DialChoice { title: "Unavailable" }
+    st.dial.items[1].children[2] = DialChoice {}
+    let snap = snap_render(mut st, .Root)
+    assert snap_find(snap, "dial:slot:0") is .Some(UiElement { disabled: true, .. })
+    assert snap_find(snap, "dial:slot:1") is .Some(UiElement { disabled: false, .. })
+    assert snap_find(snap, "dial:slot:2") is .None
+    assert snap_find(snap, "dial:action:0") is .Some(UiElement { disabled: true, .. })
+    assert snap_find(snap, "dial:action:1") is .Some(UiElement { disabled: false, .. })
+    assert snap_find(snap, "dial:action:2") is .None
+}
+
+test "Mouse Dial reuses Root file scope and rejects Return during composition" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_config_fixture(Platform.Linux)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_open(mut st, mut vs, host, 1)
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 2)
+        st.input.preedit = QueryPreedit { marked: "x" }
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 3)
+        assert st.dial.g.phase is DialPhase.Wheel
+        dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 4)
+        assert st.input.preedit.marked.is_empty() && st.visible && st.dial.g.slot == .Some(0)
+        dial_test_event(mut st, mut vs, 7, ' ', 0, 0, 5)
+        assert st.scope is SearchScope.Files
+        for ch in "meeting".chars() { dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 6) }
+        assert st.dial.destination is .Some((0, 0))
+        assert st.dial.items[0].primary.row is .Some(file) && file.kind is DisplayRowKind.Entry
+        dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, MOD_CMD, 7)
+        assert st.dial_config.slot(0).key == st.rows[0].uri_key
+        st.rows.clear()
+        st.dirty = true
+        dial_update(mut st, mut vs, host, 9)
+        assert st.dial.items[0].primary.row is .None
+    }
+}

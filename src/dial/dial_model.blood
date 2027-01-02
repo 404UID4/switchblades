@@ -1,0 +1,153 @@
+/// A frame reads a snapshot of labels and targets. Catalog indices are only used after revalidation.
+namespace switchblade
+
+pub struct DialChoice {
+    pub title: str = ""
+    pub hint: str = ""
+    pub row: Option<DisplayRow> = .None
+    pub action: Option<RowActionKind> = .None
+    pub search: bool = false
+    pub explicit: bool = false
+}
+
+pub struct DialItem {
+    pub primary: DialChoice = DialChoice {}
+    pub symbol: str = ""
+    pub app_icon: str = ""
+    pub children: Vec<DialChoice> = []
+    pub value: str = ""
+    pub detail: str = ""
+}
+
+pub struct DialSession {
+    pub packs: Vec<DialPack> = []
+    pub pack_index: u64 = 0
+    pub g: DialGesture = DialGesture {}
+    pub motion: DialMotion = DialMotion {}
+    pub moving: bool = false
+    pub close_ns: u64 = 0
+    pub items: Vec<DialItem> = []
+    pub query: str = ""
+    /// Home slot and optional outer position selected before typing a search.
+    pub destination: Option<(u64, u64)> = .None
+    pub announced: str = ""
+    pub practice: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialSession.metrics(d: DialSession) -> DialMetrics {
+    d.packs[d.pack_index].metrics.clone()
+}
+
+pub fn DialChoice.enabled(c: DialChoice) -> bool { c.search || c.row is .Some }
+
+/// Offer supported row actions in unassigned outer slots. Root handles confirmations.
+priv fn dial_context(st: LauncherState, row: DisplayRow, now_s: i64) -> Vec<RowAction> {
+    let actions = build_actions_for_row(row, st.idx, st.catalog.usage, st.overrides, std.text.lower(st.query), now_s, st.platform)
+    filter_platform_actions(mut actions, row, st.platform)
+    actions.retain(|a: RowAction| -> bool {
+        a.kind is RowActionKind.Open | RowActionKind.OpenUrl | RowActionKind.RevealInFinder
+            | RowActionKind.CopyPath | RowActionKind.CopyName | RowActionKind.CopyResult
+            | RowActionKind.CopyFile | RowActionKind.CopyUrl | RowActionKind.CopyRgb
+            | RowActionKind.CopyHsl | RowActionKind.CopyOklch | RowActionKind.RunCommand
+            | RowActionKind.QuickLook | RowActionKind.PasteClip | RowActionKind.ToggleFavorite
+    })
+    actions
+}
+
+priv fn dial_context_label(a: RowAction) -> str {
+    match a.kind {
+        .RevealInFinder => "Reveal"
+        .QuickLook => "Preview"
+        .ToggleFavorite => if a.title.starts_with("Unpin") { "Unpin" } else { "Pin" }
+        _ => a.title.clone()
+    }
+}
+
+priv fn dial_item(st: LauncherState, i: u64, results: bool, now_s: i64) -> DialItem {
+    let targets = if results { DialTargets {} } else { dial_targets(st.dial_config, i) }
+    let target = if results { st.rows.get_cloned(i) } else { dial_resolve_row(st, targets.key, now_s) }
+    let search = targets.key == DIAL_SEARCH_KEY
+    let title = if !targets.title.is_empty() { targets.title.clone() }
+        else if search { "Search" }
+        else if target is .Some(row) { row.title.clone() }
+        else if results { "" }
+        else {
+            let tail = alias_key_tail(targets.key)
+            if targets.key.starts_with("app:") || targets.key.starts_with("file:") { path_basename(tail, st.platform) } else { tail }
+        }
+    let symbol = targets.symbol.clone()
+    let icon = ""
+    let value = title.clone()
+    let detail = if search { "everything" } else { "Unavailable" }
+    let context: Vec<RowAction> = []
+    if target is .Some(row) {
+        if symbol.len() == 0 { symbol = if row.sf_symbol.len() > 0 { row.sf_symbol.clone() } else { "circle" } }
+        if row.kind is DisplayRowKind.App { icon = row.copy_text.clone() }
+        detail = row.kind_label.clone()
+        for pos: u64 in 0..DIAL_ACTION_COUNT {
+            if targets.actions[pos].is_empty() {
+                context = dial_context(st, row, now_s)
+                break
+            }
+        }
+        if !results {
+            match row.uri_key {
+                "cmd:clipboard" => { value = "${st.clipboard.items.len()}"; detail = "saved clips" }
+                "cmd:window_center" => detail = "Center window"
+                "cmd:media_play_pause" => detail = "Play or pause"
+                "cmd:search_files" => { value = "Find"; detail = "local files" }
+                "cmd:scratchpad" => detail = "Write a note"
+                "cmd:emoji" => detail = "Browse emoji"
+                "dial:timer:25m" => { value = "25"; detail = "minutes ready" }
+                _ => ()
+            }
+        }
+    } else if search {
+        value = "Find"
+        detail = "All sources"
+    }
+    let children: Vec<DialChoice> = Vec.with_capacity(DIAL_ACTION_COUNT)
+    for a: u64 in 0..DIAL_ACTION_COUNT {
+        if !targets.actions[a].is_empty() {
+            let alt = dial_resolve_row(st, targets.actions[a], now_s)
+            let name = targets.labels[a].clone()
+            if name.is_empty() {
+                name = if alt is .Some(row) { row.title.clone() } else { "Unavailable" }
+            }
+            children.push(DialChoice { title: name, row: alt, explicit: true })
+        } else if a < context.len() {
+            children.push(DialChoice { title: dial_context_label(context[a]), row: target.clone(), action: .Some(context[a].kind) })
+        } else {
+            children.push(DialChoice { title: if results { "" } else { "Empty" } })
+        }
+    }
+    let has_actions = false
+    for j: u64 in 0..children.len() {
+        if children[j].enabled() {
+            has_actions = true
+            children[j].hint = "$title · ${children[j].title}"
+        } else { children[j].hint = "No action here" }
+    }
+    let hint = if title.is_empty() { "No result here" }
+        else if !search && target is .None { "$title is unavailable" }
+        else if has_actions { "$title — pull farther for actions" }
+        else { title.clone() }
+    DialItem { primary: DialChoice { title, hint, row: target, search }, symbol, app_icon: icon, children, value, detail }
+}
+
+priv fn dial_items(st: LauncherState, results: bool, now_s: i64) -> Vec<DialItem> {
+    let items: Vec<DialItem> = Vec.with_capacity(DIAL_SLOT_COUNT)
+    for i: u64 in 0..DIAL_SLOT_COUNT { items.push(dial_item(st, i, results, now_s)) }
+    items
+}
+
+priv fn dial_selected(d: DialSession) -> Option<DialChoice> {
+    let i = d.g.slot ?? return .None
+    if i >= d.items.len() { return .None }
+    if d.g.fan {
+        let a = d.g.action ?? return .None
+        return d.items[i].children.get_cloned(a)
+    }
+    .Some(d.items[i].primary.clone())
+}

@@ -672,3 +672,61 @@ pub fn ColorRow.with_alpha(row: ColorRow, a: f32) -> ui.Color {
 pub fn Theme.signal(th: Theme, s: Signal, st: State) -> ui.Color {
     th.signal_row(s, st).to_ui()
 }
+
+// End of generated tables and lookups. Keep the app-specific palette below when regenerating.
+
+@budget(max_heap_allocs: 0)
+priv fn dial_rgb(rgb: u32) -> ThemeRgba { theme_unpack_rgba((rgb << 8) | 255, false) }
+
+@budget(max_heap_allocs: 0)
+priv fn dial_skin(pack: DialPack, th: Palette) -> DialSkin {
+    let mode = match pack.mode { .Dark => Theme.Dark, .Light => Theme.Light, .Auto => th.mode }
+    let p = Palette { mode, ..th }
+    if mode == Theme.Dark && pack.dark is .Some(colors) { return dial_resolve_skin(pack, colors, p) }
+    dial_resolve_skin(pack, pack.colors, p)
+}
+
+/// Explicit launcher colors take precedence over pack defaults.
+@budget(max_heap_allocs: 0)
+priv fn dial_resolve_skin(pack: DialPack, colors: DialColors, p: Palette) -> DialSkin {
+    let hub = p.custom.get(.Surface) ?? parse_theme_hex(colors.hub) ?? dial_rgb(p.surface_row(.Base, .Rest).srgb)
+    let text = dial_rgb(p.ink_row(.Text, .Rest).srgb)
+    let ink = dial_contrast(p.custom.get(.Text) ?? parse_theme_hex(colors.ink) ?? text, hub)
+    let tint = dial_rgb(p.ink_row(.Accent, .Rest).srgb)
+    let accent = p.custom.get(.Accent) ?? (if p.accent != AccentPreset.Sapphire { tint }
+        else if colors.accent == "ink" { text } else { parse_theme_hex(colors.accent) ?? tint })
+    let selected = p.custom.get(.Selection) ?? parse_theme_hex(colors.selected) ?? (if colors.selected == "accent" { accent } else { ink })
+    let raised = dial_rgb(p.surface_row(.Raised, .Rest).srgb)
+    let tile = if colors.tile == "hub" { hub } else {
+        p.custom.get(.SurfaceElevated) ?? parse_theme_hex(colors.tile)
+            ?? (if p.mode == Theme.Dark { theme_mix_rgba(raised, ink, 0.17) } else { raised })
+    }
+    let skin = DialSkin {
+        m: pack.metrics.clone(), hub, tile, selected, ink, accent,
+        rim: p.custom.get(.Border) ?? parse_theme_hex(colors.rim) ?? dial_rgb(p.border_row(.Strong, .Rest).srgb),
+        quiet: dial_contrast(p.custom.get(.TextMuted) ?? dial_rgb(p.ink_row(.Quiet, .Rest).srgb), hub),
+        inverse: dial_contrast(p.custom.get(.AccentText) ?? dial_rgb(p.ink_row(.OnAccent, .Rest).srgb), selected),
+    }
+    if pack.metrics.shape is DialShape.Tiles {
+        for i: u64 in 0..DIAL_SLOT_COUNT {
+            let color = if i < pack.tiles.len() { parse_theme_hex(pack.tiles[i]) ?? accent } else { accent }
+            skin.tiles[i] = color.srgb_u32()
+        }
+    }
+    skin
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_contrast(fg: ThemeRgba, bg: ThemeRgba) -> ThemeRgba {
+    let a = fg.luminance() + 0.05
+    let b = bg.luminance() + 0.05
+    if std.num.max(a, b) >= 4.5 * std.num.min(a, b) { return fg }
+    if b > 0.23 { dial_rgb(0x000000) } else { dial_rgb(0xffffff) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_tile_gradient(skin: DialSkin, slot: u64) -> (ThemeRgba, ThemeRgba, ThemeRgba) {
+    let tone = dial_rgb(skin.tiles[slot])
+    let white = dial_rgb(0xffffff)
+    (theme_mix_rgba(tone, white, 0.22), theme_mix_rgba(tone, dial_rgb(0x000000), 0.12), white)
+}

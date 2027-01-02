@@ -57,6 +57,8 @@ pub struct LauncherState {
     pub idx: SearchIndex
     pub overrides: OverrideStore = OverrideStore.new()
     pub clipboard: ClipboardHistory = ClipboardHistory.new()
+    pub dial: DialSession = DialSession {}
+    pub dial_config: DialConfig = DialConfig {}
     pub storage: StorageState = StorageState {}
     pub screenshots: ScreenshotsState = ScreenshotsState {}
     pub weather: WeatherState = WeatherState.new()
@@ -254,6 +256,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
     let kind = host_event_kind(ev)
     if st.rt.stale_actions_in_batch && (kind is HostEventKind.Key | HostEventKind.Text |
         HostEventKind.Down | HostEventKind.Scroll | HostEventKind.Move) { return () }
+    if !(st.dial.g.phase is DialPhase.Closed) && dial_event(mut st, mut vs, host, ev, kind, latest_t) { return () }
     if !st.rt.stale_actions_in_batch && (kind is HostEventKind.Down | HostEventKind.Blur | HostEventKind.Key | HostEventKind.Text | HostEventKind.Commit) {
         vs.audio_scrub = .None
         vs.file_drag = .None
@@ -597,6 +600,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
         if st.headless && !st.rt.headless_daemon && ev.t_ns > 0 { latest_t = ev.t_ns }
         app_dispatch_event(mut st, mut vs, host, ev, latest_t)
     }
+    if !(st.dial.g.phase is DialPhase.Closed) { dial_update(mut st, mut vs, host, latest_t) }
     if st.mode is ViewMode.Onboarding {
         if st.visible { app_onboarding_tick(mut st, host, latest_t) }
     } else if app_wants_ax_watch(st) && app_sync_ax_trust(mut st, host, latest_t) && st.panel.ax_trusted {

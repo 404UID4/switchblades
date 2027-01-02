@@ -14,6 +14,7 @@ commands:
   commands                      list view, command, and Settings tab IDs as JSON
   toast <message> [--reveal]    set status toast text
   logs [--limit N] [--clear]    tail in-memory diagnostic ring buffer
+  dial                          show Mouse Dial in the launcher
   show | hide | quit            show/hide panel or cleanly stop daemon
   pin [toggle|on|off]           toggle or set dev blur-pin state
   reload [path.dylib]           synchronously swap the resident dev generation
@@ -239,7 +240,7 @@ priv fn cli_try_forward_startup_url(home: str, explicit_sock: str, raw_url: str)
 priv fn cli_is_subcommand_word(w: str) -> bool {
     match w {
         "mcp" | "ctl" | "config" | "ai-model" | "status" | "state" | "inspect" | "screenshot" | "logs" | "quit" => true,
-        "show" | "hide" | "pin" | "reload" | "reload-shaders" | "active-tab" | "mode" | "toast" | "search" | "run" | "open" | "commands" | "quicklinks" | "snippets" | "import" | "ext" | "extensions" => true,
+        "dial" | "show" | "hide" | "pin" | "reload" | "reload-shaders" | "active-tab" | "mode" | "toast" | "search" | "run" | "open" | "commands" | "quicklinks" | "snippets" | "import" | "ext" | "extensions" => true,
         _ => false,
     }
 }
@@ -562,7 +563,7 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
         return mcp_run_stdio(home, sock)
     }
     if cmd == "ext" || cmd == "extensions" { return cli_run_ext_subcommand(sub_args, home) }
-    if cmd == "status" || cmd == "state" || cmd == "quit" || cmd == "show" || cmd == "hide" || cmd == "active-tab" || cmd == "commands" {
+    if cmd == "status" || cmd == "state" || cmd == "quit" || cmd == "dial" || cmd == "show" || cmd == "hide" || cmd == "active-tab" || cmd == "commands" {
         let usage = "usage: switchblade $cmd"
         if cli_wants_help(sub_args) { return cli_print_usage(usage, 0) }
         if sub_args.len() != 1 { return cli_print_usage(usage, 2) }
@@ -676,7 +677,7 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
 }
 
 /// Dispatch CLI subcommands (`mcp`, `ctl`, `status`, `inspect`, `screenshot`, `logs`, `quit`, `show`,
-/// `hide`, `mode`, `search`, `run`, `toast`, `active-tab`, `quicklinks ...`, `snippets ...`) before
+/// `hide`, `dial`, `mode`, `search`, `run`, `toast`, `active-tab`, `quicklinks ...`, `snippets ...`) before
 /// GUI launch; returns None for GUI or `--headless-daemon` startup.
 pub fn cli_try_run_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     if args.len() == 0 { return .None }

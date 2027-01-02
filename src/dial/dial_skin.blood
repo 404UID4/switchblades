@@ -1,0 +1,129 @@
+/// Presentation-only contract. A skin never owns an input threshold, action, or slot ID.
+namespace switchblade
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum DialShape { Wedges, Circles, Tiles, Disc, Frost, Chrome, Liquid }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum DialAppearance { Auto, Light, Dark }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DialColors {
+    pub hub: str = ""
+    pub tile: str = ""
+    pub ink: str = ""
+    pub selected: str = ""
+    pub rim: str = ""
+    pub accent: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DialPack {
+    pub id: str
+    pub name: str
+    pub metrics: DialMetrics = DialMetrics {}
+    pub mode: DialAppearance = .Auto
+    pub colors: DialColors = DialColors {}
+    pub dark: Option<DialColors> = .None
+    pub tiles: Vec<str> = []
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_valid(m: DialMetrics) -> bool {
+    m.hub >= 46.0 && m.hub + 3.0 <= m.inner && m.inner + 30.0 <= m.edge
+        && m.edge <= m.raised && m.raised + 3.0 <= m.fan_inner
+        && m.fan_inner + 26.0 <= m.fan_edge && m.fan_edge <= 176.0
+        && m.fan_span >= 66.0 && m.fan_span <= 90.0
+        && m.span > 45.0 && m.span <= 90.0 && m.gap >= 0.25 && m.gap <= 4.0
+        && m.corner >= 1.0 && m.corner <= 14.0 && m.icon >= 12.0 && m.icon <= 32.0
+        && m.label >= 10.0 && m.label <= 15.0 && m.caption >= 9.0 && m.caption <= 13.0
+        && m.value >= 18.0 && m.value <= 34.0 && m.weight <= 3 && m.icon_weight <= 3
+        && m.prompt >= 10.0 && m.prompt <= 15.0
+        && m.tick_major >= 2 && m.tick_major <= 12 && m.tick_count <= 144 && m.rim >= 0.0 && m.rim <= 2.0 && m.glow >= 0.0 && m.glow <= 1.0
+        && m.open_s >= 0.05 && m.open_s <= 0.5 && m.select_s >= 0.05 && m.select_s <= 0.3
+        && m.close_s >= 0.05 && m.close_s <= 0.3
+}
+
+priv fn dial_pack_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 || id == "glow" { return false }
+    for i: u64 in 0..id.len() {
+        let c = id.byte(i)
+        if c >= 'a' && c <= 'z' { continue }
+        if i == 0 || !(std.text.is_ascii_digit(c) || c == '-') { return false }
+    }
+    true
+}
+
+priv fn dial_color_valid(s: str) -> bool { s.len() == 7 && parse_theme_hex(s) is .Some }
+
+priv fn dial_colors_valid(c: DialColors) -> bool {
+    (c.hub.is_empty() || dial_color_valid(c.hub))
+        && (c.ink.is_empty() || dial_color_valid(c.ink))
+        && (c.rim.is_empty() || dial_color_valid(c.rim))
+        && (c.tile.is_empty() || c.tile == "hub" || dial_color_valid(c.tile))
+        && (c.accent.is_empty() || c.accent == "ink" || dial_color_valid(c.accent))
+        && (c.selected.is_empty() || c.selected == "accent" || dial_color_valid(c.selected))
+}
+
+priv fn dial_packs(data: [u8]) -> Vec<DialPack> {
+    let packs = (try std.json.decode_bytes<Vec<DialPack>>(data)).ok() ?? return []
+    if packs.len() > 32 { return [] }
+    for i: u64 in 0..packs.len() {
+        let p = packs[i]
+        if !dial_pack_id_valid(p.id) || p.name.is_empty() || p.name != glass_sanitize_preset_name(p.name)
+            || !dial_valid(p.metrics) || !dial_colors_valid(p.colors) { return [] }
+        if p.dark is .Some(dark) && !dial_colors_valid(dark) { return [] }
+        if !p.tiles.is_empty() && p.tiles.len() != DIAL_SLOT_COUNT { return [] }
+        for tile in p.tiles { if !dial_color_valid(tile) { return [] } }
+        for j: u64 in 0..i { if packs[j].id == p.id { return [] } }
+    }
+    packs
+}
+
+priv fn dial_builtin_packs() -> Vec<DialPack> {
+    dial_packs(std.bytes.of_str(DIAL_SKINS).view_of())
+}
+
+priv fn dial_user_packs(home: str) -> Vec<DialPack> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if home.is_empty() { return [] }
+    let fd = std.sys.Fs.open(host_config_path(home, "mouse-dial.json"), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > 65536 { return [] }
+    let buf = std.bytes.Bytes.with_capacity(meta.len + 1)
+    if std.sys.Fs.read_at(fd, 0, meta.len + 1, mut buf)? != meta.len { return [] }
+    dial_packs(buf.view_of())
+}
+
+priv fn dial_pack_index(packs: Vec<DialPack>, id: str) -> Option<u64> {
+    for i: u64 in 0..packs.len() { if packs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A user pack with an existing ID replaces that entry without rearranging the cycle.
+priv fn dial_set_packs(mut d: DialSession, id: str, move custom: Vec<DialPack>) {
+    d.packs = dial_builtin_packs()
+    if d.packs.is_empty() { d.packs.push(DialPack { id: "arc", name: "Arc" }) }
+    for pack in move custom {
+        if dial_pack_index(d.packs, pack.id) is .Some(i) { d.packs[i] = move pack }
+        else { d.packs.push(move pack) }
+    }
+    d.pack_index = dial_pack_index(d.packs, id) ?? 0
+}
+
+pub struct DialSkin {
+    pub m: DialMetrics
+    pub hub: ThemeRgba
+    pub tile: ThemeRgba
+    pub selected: ThemeRgba
+    pub rim: ThemeRgba
+    pub ink: ThemeRgba
+    pub quiet: ThemeRgba
+    pub inverse: ThemeRgba
+    pub accent: ThemeRgba
+    pub tiles: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}

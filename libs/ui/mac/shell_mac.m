@@ -2528,6 +2528,7 @@ static bool ui_drag_has_file_url(id<NSDraggingInfo> sender) {
             win = s->window;
             mv = s->metal_view;
             inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
+            inbox_push(s, (HostEvent){ .kind = UI_EV_MODS, .mods = translate_mods(NSEvent.modifierFlags), .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
     }

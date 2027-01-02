@@ -33,6 +33,7 @@ static void wl_kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl
     LinuxShell *s = (LinuxShell *)d;
     if (!sf || sf != s->wl_surf) return;
     sb_sh_focus_on_enter(&s->focus);
+    s->reported_mods = UINT32_MAX; // The compositor follows enter with the current modifier state.
     sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_FOCUS, .t_ns = sb_sh_mono_ns() });
 }
 static void wl_kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
@@ -57,8 +58,8 @@ static void wl_kbd_key(void *data, struct wl_keyboard *k, uint32_t ser, uint32_t
     }
 }
 static void wl_kbd_mods(void *data, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
-    (void)k;(void)ser; LinuxShell *s = (LinuxShell *)data;
-    if (s->xkb_st) xkb_state_update_mask(s->xkb_st, dep, lat, lock, 0, 0, grp);
+    (void)k; (void)ser;
+    sb_sh_xkb_update_mods(data, dep, lat, lock, grp);
 }
 static void wl_kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
     (void)k;
@@ -569,18 +570,14 @@ static void pump_xcb_events(LinuxShell *s) {
                 xcb_flush(s->xcb_conn);
             }
         } else if (rt == XCB_FOCUS_IN) {
-            xcb_focus_in_event_t *fi = (xcb_focus_in_event_t *)ev;
-            if (fi->detail != XCB_NOTIFY_DETAIL_INFERIOR && fi->detail != XCB_NOTIFY_DETAIL_POINTER) {
-                sb_sh_xcb_repeat_reset(&s->xcb_rep);
-                sb_sh_focus_on_enter(&s->focus);
-            }
-            sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_FOCUS, .t_ns = sb_sh_mono_ns() });
+            sb_sh_xcb_xkb_focus_in(s, (const xcb_focus_in_event_t *)ev);
         } else if (rt == XCB_FOCUS_OUT) {
             xcb_focus_out_event_t *fo = (xcb_focus_out_event_t *)ev;
             bool non_ptr = fo->detail != XCB_NOTIFY_DETAIL_INFERIOR && fo->detail != XCB_NOTIFY_DETAIL_POINTER;
             if (non_ptr) sb_sh_xcb_repeat_reset(&s->xcb_rep);
             bool real_blur = non_ptr && (fo->mode == XCB_NOTIFY_MODE_NORMAL || fo->mode == XCB_NOTIFY_MODE_WHILE_GRABBED);
             if (real_blur) {
+                s->xcb_mods_focused = false;
                 sb_sh_xkb_compose_reset(s);
                 sb_sh_focus_on_leave(&s->focus, sb_sh_mono_ns(), s->daemon_mode, s->visible, s->shown_at_ns);
             }
@@ -681,6 +678,7 @@ void sb_sh_display_hide(LinuxShell *s) {
     if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
         wayland_destroy_window(s);
     } else if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn) {
+        s->xcb_mods_focused = false;
         sb_sh_xcb_repeat_reset(&s->xcb_rep);
         xcb_unmap_window(s->xcb_conn, s->xcb_win);
         xcb_flush(s->xcb_conn);

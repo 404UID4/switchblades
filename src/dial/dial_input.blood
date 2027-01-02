@@ -1,0 +1,156 @@
+/// The launcher owns the shortcut, panel and keyboard focus. A held modifier
+/// commits only after the same deliberate movement used by the window switcher.
+namespace switchblade
+
+priv fn dial_modifiers(mut st: LauncherState, host: HostHandle, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let held = st.dial.g.hold_mods
+    if held != 0 {
+        // The first focus snapshot may already be neutral after a quick tap.
+        let awaiting = st.dial.g.awaiting_mods
+        st.dial.g.awaiting_mods = false
+        if mods != 0 && (mods & held) == mods { return () }
+        st.dial.g.hold_mods = 0
+        if !awaiting && mods == 0 && st.dial.g.hover is SwitcherHover.Armed {
+            dial_finish(mut st, host, dial_release(st.dial.g), now_ns)
+        }
+    } else if mods == MOD_SHIFT && !st.dial.g.local && st.query.is_empty() {
+        st.dial.g.hold_mods = MOD_SHIFT
+        st.dial.g.awaiting_mods = false
+        st.dial.g.hover = .Unanchored
+    }
+}
+
+priv fn dial_pointer(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent, kind: HostEventKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if (ev.mods & MOD_RIGHT_BUTTON) != 0 { return () }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if kind is HostEventKind.Move && !DIAL_CLIP.contains(x, y) {
+        st.dial.g.clear_pick()
+        st.dial.g.hover = if st.dial.g.local { .Armed } else { .Unanchored }
+        st.dirty = true
+        return ()
+    }
+    let m = st.dial.metrics()
+    let dx = x - DIAL_CX
+    let dy = y - DIAL_CY
+    if kind is HostEventKind.Down {
+        st.dial.g.hold_mods = 0
+        st.dial.g.local = true
+        st.dial.g.hover = .Anchored { x, y }
+        st.dial.g.press(st.dial.motion, m, st.dial.items, dx, dy)
+    } else if kind is HostEventKind.Up && !st.dial.g.local {
+        return ()
+    } else if (st.dial.g.local || st.dial.g.hold_mods != 0) && !switcher_hover_move(mut st.dial.g.hover, x, y) {
+        if !st.dial.g.local && dx * dx + dy * dy < m.hub * m.hub {
+            st.dial.g.aim_x = dx
+            st.dial.g.aim_y = dy
+            st.dirty = true
+        }
+        if !(kind is HostEventKind.Up) { return () }
+    } else {
+        st.dial.g.point(st.dial.motion, m, dx, dy)
+    }
+    st.dirty = true
+    if kind is HostEventKind.Up { dial_finish(mut st, host, dial_release(st.dial.g), now_ns) }
+}
+
+// Keep editing local to the dial. Root hotkeys, selection actions and previews must
+// never run against the invisible list, including when a multiword query has a space.
+priv const DIAL_QUERY_MAX: u64 = 1024
+
+priv fn dial_insert(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, text: str) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if text == " " && st.query.is_empty() { return () }
+    if ti_insert_capped(st.query, st.input.query_cursor, st.input.query_anchor, text, DIAL_QUERY_MAX) is .Some((q, c, a)) {
+        app_commit_query_edit(mut st, mut vs, host, (q, c, a))
+    }
+}
+
+priv fn dial_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !st.input.preedit.marked.is_empty() {
+        if key == KEY_ESCAPE { app_discard_query_preedit(mut st, host) }
+        return ()
+    }
+    if (mods & MOD_REPEAT) != 0 && (key == KEY_RETURN || key == KEY_F1 || key == KEY_PAGEUP || key == KEY_PAGEDOWN || (mods & MOD_CMD) != 0) { return () }
+    if key == KEY_ESCAPE { return dial_finish(mut st, host, .Cancel, now_ns) }
+    if !st.dial.practice && dial_customize(mut st, key, mods, now_ns) { return () }
+    if key == KEY_RETURN {
+        if st.dial.g.slot is .None && !st.dial.query.is_empty() {
+            st.dial.g.slot = dial_next(st.dial.items, .None, .None, true, false)
+        }
+        if dial_selected(st.dial) is .Some(choice) && choice.enabled() { dial_finish(mut st, host, .Commit, now_ns) }
+    } else if key == KEY_LEFT || key == KEY_RIGHT || key == KEY_TAB || key == KEY_UP || key == KEY_DOWN {
+        let m = st.dial.metrics()
+        dial_navigate(mut st.dial, key, mods, m)
+    } else if st.dial.practice {
+        return ()
+    } else if key == KEY_BACKSPACE && st.query.is_empty() && st.scope is SearchScope.Files {
+        let _ = app_pop_root_pill(mut st, mut vs, host)
+        app_clear_toast(mut st)
+    } else if key == KEY_BACKSPACE || key == KEY_DELETE || (key == 'v' && (mods & (MOD_CTRL | MOD_CMD)) != 0) {
+        let edit = ti_field_key(mut st, host, st.query, st.input.query_cursor, st.input.query_anchor,
+            DIAL_QUERY_MAX, key, KeyMods.from_bits(mods), now_ns)
+        if edit is TiKeyResult.Edited { text, caret, anchor } {
+            if text.is_empty() { st.scope = .Root }
+            app_commit_query_edit(mut st, mut vs, host, (text, caret, anchor))
+        }
+    } else if key == ' ' && st.query.is_empty() && st.scope is SearchScope.Root {
+        app_handle_text(mut st, mut vs, host, ' ', now_ns)
+        if st.scope is SearchScope.Files { app_set_toast(mut st, "Search files", now_ns) }
+    } else if key == ' ' {
+        dial_insert(mut st, mut vs, host, " ")
+    }
+    st.dirty = true
+}
+
+priv fn dial_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, kind: HostEventKind, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if kind is HostEventKind.Blur {
+        // Cancel a queued release even if the launcher defers hiding while focus settles.
+        st.dial.g = DialGesture { phase: .Wheel }
+        st.dirty = true
+        return false
+    }
+    if kind is HostEventKind.Hotkey {
+        if ev.a >= HOTKEY_CUSTOM_BASE.to_i32() {
+            let slot = ev.a.to_u64() - HOTKEY_CUSTOM_BASE
+            if slot < st.overrides.hotkeys.len() && st.overrides.hotkeys[slot].key == cmd_slug(SystemAction.OpenMouseDial) {
+                if st.dial.g.hold_mods == 0 { app_hide(mut st, host) }
+                return true
+            }
+        }
+        dial_detach(mut st)
+        return false
+    }
+    if kind is HostEventKind.Mods {
+        if st.dial.g.phase is DialPhase.Wheel { dial_modifiers(mut st, host, ev.mods, now_ns) }
+        return true
+    }
+    if !(kind is HostEventKind.Key | HostEventKind.Text | HostEventKind.Preedit | HostEventKind.Commit |
+        HostEventKind.Down | HostEventKind.Move | HostEventKind.Up | HostEventKind.Scroll) { return false }
+    if st.dial.g.phase is DialPhase.Closing {
+        if kind is HostEventKind.Preedit | HostEventKind.Commit { let _ = host_tr_ime_text(host, kind is HostEventKind.Commit, ev.mods) }
+        if kind is HostEventKind.Key && ev.a == KEY_ESCAPE.to_i32() { app_hide(mut st, host) }
+        return true
+    }
+    if kind is HostEventKind.Down | HostEventKind.Move | HostEventKind.Up {
+        dial_pointer(mut st, host, ev, kind, now_ns)
+        return true
+    }
+    if kind is HostEventKind.Scroll { return true }
+    // Typing or navigating takes control from any outstanding pointer or shortcut release.
+    st.dial.g.hold_mods = 0
+    st.dial.g.local = false
+    st.dial.g.aim_x = 0.0
+    st.dial.g.aim_y = 0.0
+    if kind is HostEventKind.Key && ev.a >= 0 {
+        dial_key(mut st, mut vs, host, ev.a.to_u32(), ev.mods, now_ns)
+    } else if kind is HostEventKind.Text && !st.dial.practice {
+        if ev.b >= ' ' { dial_insert(mut st, mut vs, host, std.text.from_scalar(ev.b.to_u32())) }
+    } else if kind is HostEventKind.Preedit | HostEventKind.Commit {
+        if st.dial.practice { let _ = host_tr_ime_text(host, kind is HostEventKind.Commit, ev.mods) }
+        else { app_handle_ime_event(mut st, mut vs, host, kind is HostEventKind.Commit, ev, now_ns) }
+    }
+    if st.dial.g.phase is DialPhase.Wheel && st.query != st.dial.query {
+        dial_refresh_query(mut st, now_epoch_s())
+    }
+    true
+}

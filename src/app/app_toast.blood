@@ -79,6 +79,7 @@ priv fn app_show_feedback(mut st: LauncherState, generation: u64, phase: ToastPh
 
 /// Consume the focused-row transition too, so the same exit isn't spoken twice.
 priv fn app_footer_announcement(mut st: LauncherState) -> str {
+    if !(st.dial.g.phase is DialPhase.Closed) { return dial_announcement(mut st.dial) }
     let running = app_running_announcement(mut st)
     if st.overlay.feedback.announce {
         st.overlay.feedback.announce = false

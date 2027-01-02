@@ -1,0 +1,113 @@
+/// A shortcut release only confirms a deliberate sweep. Clicks own their matching release.
+namespace switchblade
+
+priv const DIAL_RETREAT_PT: f32 = 12.0
+
+@derive(Eq, Copy)
+pub enum DialPhase { Closed, Wheel, Closing }
+
+@derive(Eq, Copy)
+pub enum DialOutcome { Commit, Cancel }
+
+@derive(Copy)
+pub struct DialGesture {
+    pub phase: DialPhase = .Closed
+    pub hold_mods: u32 = 0
+    pub awaiting_mods: bool = false
+    pub hover: SwitcherHover = .Unanchored
+    pub local: bool = false
+    pub slot: Option<u64> = .None
+    pub fan: bool = false
+    pub action: Option<u64> = .None
+    // A bearing inside the hub is feedback only. Release still requires a slot.
+    pub aim_x: f32 = 0.0
+    pub aim_y: f32 = 0.0
+    pub turn: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DialGesture.clear_pick(mut g: DialGesture) {
+    g.aim_x = 0.0
+    g.aim_y = 0.0
+    g.slot = .None
+    g.fan = false
+    g.action = .None
+}
+
+/// Capture what was drawn at press time. A press in a gap cannot open its own target.
+@budget(max_heap_allocs: 0)
+pub fn DialGesture.press(mut g: DialGesture, p: DialMotion, m: DialMetrics, items: Vec<DialItem>, dx: f32, dy: f32) {
+    let parent = g.slot
+    g.clear_pick()
+    let scale = p.scale()
+    if scale == 0.0 { return () }
+    let x = dx / scale
+    let y = dy / scale
+    g.turn = dial_wrap(std.f32.atan2(x, -y) / ui.motion.TAU)
+    if parent is .Some(i) && i < items.len() {
+        let r = std.f32.sqrt(x * x + y * y)
+        for j: u64 in 0..items[i].children.len() {
+            let s = dial_fan(m, i, j)
+            let (band, _, label) = dial_action_face(s, p, items[i].children[j]) ?? continue
+            let box = dial_action_rect(s, m)
+            let pill = label > 0.0 && dial_inside_corner(std.num.max(box.x - x, x - box.right()),
+                std.num.max(box.y - y, y - box.bottom()), box.h * 0.5, 1.0)
+            if pill || dial_arc_hit(band, m.gap, DIAL_ACTION_BAND, r, g.turn, 0.0) {
+                g.slot = parent
+                g.fan = true
+                g.action = .Some(j)
+                g.turn = s.start + 0.5 * s.span
+                return ()
+            }
+        }
+    }
+    g.slot = dial_primary_hit(p, m, x, y, g.turn)
+}
+
+/// Slight radial hysteresis lets a user sweep between child actions without losing the parent.
+/// The gap between tiles is a forgiving angular target, but the hub and outside ring cancel.
+@budget(max_heap_allocs: 0)
+pub fn DialGesture.point(mut g: DialGesture, p: DialMotion, m: DialMetrics, x: f32, y: f32) {
+    if !(g.phase is DialPhase.Wheel) { return () }
+    g.aim_x = 0.0
+    g.aim_y = 0.0
+    if g.fan && g.slot is .Some(i) {
+        for j: u64 in 0..DIAL_ACTION_COUNT {
+            let sector = dial_fan(m, i, j)
+            if dial_action_rect(sector, m).contains(x, y) {
+                g.action = .Some(j)
+                g.turn = sector.start + sector.span * 0.5
+                return ()
+            }
+        }
+    }
+    let r = std.f32.sqrt(x * x + y * y)
+    if !(r >= m.inner - 4.0 && r <= m.fan_edge + 12.0) {
+        g.clear_pick()
+        if r < m.inner - 4.0 { g.aim_x = x; g.aim_y = y }
+        return ()
+    }
+    let t = dial_wrap(std.f32.atan2(x, -y) / ui.motion.TAU)
+    g.turn = t
+    g.action = .None
+    if r < m.fan_inner - (if g.fan { DIAL_RETREAT_PT } else { 2.0 }) {
+        g.fan = false
+        g.slot = .Some(dial_direction(p, t))
+        return ()
+    }
+    // Keep the current fan across its overlap. Outside it, aim at the nearest fixed bearing.
+    let slot = g.slot ?? dial_direction(p, t)
+    let fan = dial_fan(m, slot, 0)
+    let offset = dial_wrap(t - fan.start)
+    if offset >= fan.span * 3.0 {
+        slot = (t / DIAL_SLOT_WIDTH).to_u64() % DIAL_SLOT_COUNT
+        offset = dial_wrap(t - dial_fan(m, slot, 0).start)
+    }
+    g.slot = .Some(slot)
+    g.fan = true
+    g.action = .Some(std.num.min(2, (offset / fan.span).to_u64()))
+}
+
+priv fn dial_release(g: DialGesture) -> DialOutcome {
+    if g.slot is .None || (g.fan && g.action is .None) { .Cancel } else { .Commit }
+}

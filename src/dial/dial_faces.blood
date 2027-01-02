@@ -1,0 +1,109 @@
+/// Dial faces share sector geometry with hit testing and inspection.
+namespace switchblade
+
+@budget(max_heap_allocs: 0)
+priv fn dial_button_face(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, slot: u64, s: DialSector, selected: bool, proximity: f32) {
+    let m = c.skin.m
+    let (cx, cy, side, radius) = dial_button_geometry(s, m.shape)
+    let k = c.scale
+    let x = c.x + cx * k
+    let y = c.y + cy * k
+    let size = side * k
+    let r = dial_rect(x, y, size, size)
+    let opacity: f32 = if item.primary.enabled() { 1.0 } else { 0.35 }
+    let tiles = m.shape is DialShape.Tiles
+    let corner = radius * k
+    let bg = if selected { c.skin.selected } else { dial_preview_fill(c, c.skin.tile, proximity) }
+    let ink = if selected { c.skin.inverse } else { dial_contrast(c.skin.ink, bg) }
+    let lift: f32 = if selected { 4.5 } else { 2.5 }
+    if tiles && selected {
+        let d = DIAL_TILE_RING_PAD * k
+        view_box(mut vs, dial_rect(x, y, size + d * 2.0, size + d * 2.0), DIAL_CLIP, corner + d,
+            DIAL_TILE_RING_W * k, c.skin.hub.to_ui_alpha(opacity * c.alpha), c.skin.selected.to_ui_alpha(opacity * c.alpha))
+    }
+    dial_surface(mut vs, c, r, corner, bg, opacity, lift)
+    if tiles && item.app_icon.is_empty() {
+        let (top, bottom, glyph) = dial_tile_gradient(c.skin, slot)
+        let a = c.alpha * opacity
+        let from = dial_preview_fill(c, top, 0.5 * proximity)
+        let to = dial_preview_fill(c, bottom, 0.5 * proximity)
+        view_gradient(mut vs, r, DIAL_CLIP, 0, corner, from.to_ui_alpha(a), to.to_ui_alpha(a), true, k, 0.28 + 0.42 * proximity)
+        ink = glyph
+    }
+    let magnify = (s.edge - s.inner) / (m.edge - m.inner)
+    if !item.symbol.is_empty() || !item.app_icon.is_empty() {
+        dial_icon(mut vs, item.symbol, item.app_icon, x, y, m.icon * k * magnify, m.icon_weight, ink, opacity * c.alpha)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_liquid_rim(mut vs: LauncherViewState, c: DialCanvas, s: DialSector, light: f32, alpha: f32) {
+    let skin = c.skin
+    let edge = s.edge - skin.m.rim - 1.0
+    let rim = DialSector { start: s.start + 0.14 * s.span, span: 0.72 * s.span, inner: edge - 1.3, edge }
+    let turn = s.start + 0.5 * s.span
+    let sky = 0.5 + 0.5 * std.f32.cos(turn * ui.motion.TAU)
+    let gleam = if skin.hub.luminance() > skin.ink.luminance() { skin.hub } else { skin.ink }
+    dial_arc(mut vs, c, rim, 0.0, 0.65, gleam, alpha * (0.32 + 0.3 * sky + 0.35 * light))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_sector_content(mut vs: LauncherViewState, c: DialCanvas, item: DialItem, s: DialSector, label: bool, ink: ThemeRgba, alpha: f32) {
+    let m = c.skin.m
+    let k = c.scale
+    let (x, y) = c.at(s.start + 0.5 * s.span, (s.inner + s.edge) * 0.5)
+    if !item.symbol.is_empty() || !item.app_icon.is_empty() {
+        let icon_y = if label { y + DIAL_SECTOR_ICON_Y * k } else { y }
+        let size = m.icon * k * std.num.min(1.0, s.span * 12.0)
+        dial_icon(mut vs, item.symbol, item.app_icon, x, icon_y, size, m.icon_weight, ink, alpha)
+    }
+    if label {
+        let width = if m.shape is DialShape.Disc { DIAL_DISC_LABEL_W } else { DIAL_SECTOR_LABEL_W }
+        dial_text(mut vs, item.primary.title, x, y + DIAL_CAPTION_Y * k, width * k, m.label * k, m.weight, ink, alpha)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_bezel(mut vs: LauncherViewState, c: DialCanvas, inner: f32, edge: f32, tint: ThemeRgba, alpha: f32) {
+    dial_arc(mut vs, c, DialSector { start: 0.0, span: 1.0, inner, edge }, 0.0, 0.5, tint, alpha)
+}
+
+/// Anchor ticks to the bezel so they stay fixed as the outer actions expand.
+@budget(max_heap_allocs: 0)
+priv fn dial_chrome(mut vs: LauncherViewState, c: DialCanvas, g: DialGesture) {
+    let m = c.skin.m
+    let low = m.inner - 5.0
+    let high = m.edge + 14.0
+    let metal = c.skin.tile
+    let shade = theme_mix_rgba(metal, c.skin.ink, 0.29)
+    let bright = c.skin.hub
+    dial_bezel(mut vs, c, low, high, shade, 1.0)
+    dial_bezel(mut vs, c, low + 0.8, high - 0.8, bright, 1.0)
+    dial_bezel(mut vs, c, low + 2.8, high - 2.8, metal, 1.0)
+    dial_bezel(mut vs, c, m.edge + 1.0, m.edge + 2.0, shade, 0.9)
+    dial_bezel(mut vs, c, low + 1.5, low + 3.5, shade, 0.45)
+    for i: u64 in 0..96 {
+        let major = i % 6 == 0
+        let len: f32 = if major { 6.5 } else { 3.5 }
+        dial_tick(mut vs, c, i.to_f32() / 96.0, high - len - 3.0, len, if major { 1.2 } else { 0.75 },
+            c.skin.ink, if major { 0.78 } else { 0.37 })
+    }
+    if g.slot is .Some(slot) {
+        let t = (slot.to_f32() + 0.5) * DIAL_SLOT_WIDTH
+        dial_tick(mut vs, c, t, m.edge + 2.5, 9.0, 3.0, c.skin.accent, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dial_frost(mut vs: LauncherViewState, c: DialCanvas) {
+    let m = c.skin.m
+    let side = (m.raised + 4.0) * 2.0 * c.scale
+    let r = dial_rect(c.x, c.y, side, side)
+    let tint = theme_mix_rgba(c.skin.tile, c.skin.accent, 0.20)
+    dial_surface(mut vs, c, r, side * 0.5, tint, 0.79, 5.0)
+    view_gradient(mut vs, r, DIAL_CLIP, 0, side * 0.5, c.skin.hub.to_ui_alpha(0.45 * c.alpha),
+        tint.to_ui_alpha(0.1 * c.alpha), true, 1.25 * c.scale, 0.85 * c.alpha)
+    let d = m.hub * 2.0 * c.scale
+    let hub = dial_rect(c.x, c.y, d, d)
+    view_box(mut vs, hub, DIAL_CLIP, d * 0.5, c.scale, c.skin.hub.to_ui_alpha(0.88 * c.alpha), c.skin.tile.to_ui_alpha(c.alpha))
+}

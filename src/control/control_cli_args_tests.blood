@@ -13,7 +13,7 @@ test "ctl subcommands print usage on --help and reject invalid arguments without
 
         provide { CtlCaptureSocket(cap.clone()) } {
             let help_cmds: Vec<str> = [
-                "status", "state", "quit", "show", "hide", "active-tab", "commands",
+                "status", "state", "quit", "dial", "show", "hide", "active-tab", "commands",
                 "inspect", "screenshot", "logs", "pin", "reload", "reload-shaders",
                 "mode", "toast", "search", "run", "open", "quicklinks", "snippets", "mcp",
             ]
@@ -28,6 +28,7 @@ test "ctl subcommands print usage on --help and reject invalid arguments without
                 ["state", "extra"],
                 ["quit", "now"],
                 ["quit", "--help", "--extra"],
+                ["dial", "extra"],
                 ["show", "--bogus"],
                 ["hide", "extra"],
                 ["active-tab", "--bogus"],

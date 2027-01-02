@@ -104,6 +104,50 @@ static void fake_ungrab(void *ctx, uint8_t kc, uint16_t mods) {
     (void)ctx; (void)kc; (void)mods;
 }
 
+static void init_test_keymap(LinuxShell *s) {
+    s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s->xkb_ctx);
+    struct xkb_rule_names rn = { .rules = "evdev", .model = "pc105", .layout = "us" };
+    s->xkb_map = xkb_keymap_new_from_names(s->xkb_ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(s->xkb_map);
+    s->xkb_st = xkb_state_new(s->xkb_map);
+    assert(s->xkb_st);
+}
+
+static void test_wayland_modifiers(void) {
+    static int panel_tag;
+    struct wl_surface *panel = (struct wl_surface *)&panel_tag;
+    LinuxShell s = { .kind = GUI2_LINUX_SURFACE_WAYLAND, .visible = true, .wl_surf = panel };
+    init_test_keymap(&s);
+    g_nev = 0u;
+
+    // The compositor can also send modifier updates to the surface under the pointer.
+    kbd_l.modifiers(&s, NULL, 1u, XCB_MOD_MASK_CONTROL, 0u, 0u, 0u);
+    kbd_l.enter(&s, NULL, 2u, panel, NULL);
+    kbd_l.modifiers(&s, NULL, 2u, XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_SHIFT, 0u, 0u, 0u);
+    kbd_l.modifiers(&s, NULL, 3u, XCB_MOD_MASK_4 | XCB_MOD_MASK_1, 0u, 0u, 0u);
+
+    // Latched Shift still affects the next character, although no key is held.
+    kbd_l.modifiers(&s, NULL, 4u, 0u, XCB_MOD_MASK_SHIFT, 0u, 0u);
+    kbd_l.key(&s, NULL, 5u, 0u, KEY_A, WL_KEYBOARD_KEY_STATE_PRESSED);
+
+    // Refocusing reports a fresh zero mask, even when it matches the last emitted edge.
+    kbd_l.leave(&s, NULL, 6u, panel);
+    kbd_l.modifiers(&s, NULL, 7u, XCB_MOD_MASK_SHIFT, 0u, 0u, 0u);
+    kbd_l.enter(&s, NULL, 8u, panel, NULL);
+    kbd_l.modifiers(&s, NULL, 8u, 0u, 0u, 0u, 0u);
+    s.visible = false;
+    kbd_l.modifiers(&s, NULL, 9u, XCB_MOD_MASK_SHIFT, 0u, 0u, 0u);
+
+    assert(g_nev == 7u && g_evs[0].kind == GUI2_EV_FOCUS && g_evs[5].kind == GUI2_EV_FOCUS);
+    assert(g_evs[1].kind == GUI2_EV_MODS && g_evs[1].mods == (UI_MOD_CMD | UI_MOD_SHIFT));
+    assert(g_evs[2].kind == GUI2_EV_MODS && g_evs[2].mods == (UI_MOD_CTRL | UI_MOD_OPT));
+    assert(g_evs[3].kind == GUI2_EV_MODS && g_evs[3].mods == 0u);
+    assert(g_evs[4].kind == GUI2_EV_TEXT && g_evs[4].b == 'A');
+    assert(g_evs[6].kind == GUI2_EV_MODS && g_evs[6].mods == 0u);
+    sb_sh_xkb_cleanup(&s);
+}
+
 static void test_wayland_pointer_leave(void) {
     static int surf_tag = 0;
     static int backdrop_tag = 0;
@@ -196,15 +240,44 @@ static void init_xcb_shell(LinuxShell *s, SbHotkeyMgr *mgr, bool detectable) {
     s->xcb_rep.detectable = detectable;
     s->xcb_hk_rep.detectable = detectable;
     s->hk = mgr;
-    s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    assert(s->xkb_ctx);
-    struct xkb_rule_names rn = { .rules = "evdev", .model = "pc105", .layout = "us" };
-    s->xkb_map = xkb_keymap_new_from_names(s->xkb_ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    assert(s->xkb_map);
-    s->xkb_st = xkb_state_new(s->xkb_map);
-    assert(s->xkb_st);
+    init_test_keymap(s);
     q_reset();
     g_nev = 0u;
+}
+
+static void push_xkb_state(uint8_t event_base, uint8_t held, uint8_t locked, uint8_t group) {
+    // XKB StateNotify reports baseMods, lockedMods and group at these wire offsets.
+    uint8_t wire[32] = { [0] = event_base, [1] = 2u, [10] = held, [12] = locked, [13] = group };
+    q_push(wire, sizeof(wire));
+}
+
+static void test_x11_modifiers(void) {
+    LinuxShell s;
+    SbHotkeyMgr mgr;
+    init_xcb_shell(&s, &mgr, true);
+    s.xcb_xkb_event_base = 85u;
+
+    xcb_focus_in_event_t focus = { .response_type = XCB_FOCUS_IN, .event = s.xcb_win,
+        .detail = XCB_NOTIFY_DETAIL_NONLINEAR, .mode = XCB_NOTIFY_MODE_GRAB };
+    q_push(&focus, sizeof(focus));
+    push_xkb_state(s.xcb_xkb_event_base, XCB_MOD_MASK_CONTROL, 0u, 0u);
+    sb_sh_display_pump(&s);
+    assert(g_nev == 1u && g_evs[0].kind == GUI2_EV_FOCUS && s.focus.has_focus);
+
+    // Seed the state on real focus, then forward only changes to held modifiers.
+    g_nev = 0u;
+    focus.mode = XCB_NOTIFY_MODE_NORMAL;
+    q_push(&focus, sizeof(focus));
+    push_xkb_state(s.xcb_xkb_event_base, XCB_MOD_MASK_CONTROL, XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2, 1u);
+    push_xkb_state(s.xcb_xkb_event_base, 0u, 0u, 0u);
+    focus.response_type = XCB_FOCUS_OUT;
+    q_push(&focus, sizeof(focus));
+    push_xkb_state(s.xcb_xkb_event_base, XCB_MOD_MASK_SHIFT, 0u, 0u);
+    sb_sh_display_pump(&s);
+    assert(g_nev == 3u && g_evs[0].kind == GUI2_EV_FOCUS && !s.focus.has_focus);
+    assert(g_evs[1].kind == GUI2_EV_MODS && g_evs[1].mods == UI_MOD_CMD);
+    assert(g_evs[2].kind == GUI2_EV_MODS && g_evs[2].mods == 0u);
+    sb_sh_display_cleanup(&s);
 }
 
 static void push_leave(xcb_window_t win, uint8_t detail, uint8_t mode, uint16_t state) {
@@ -665,9 +738,11 @@ static void test_wayland_destroy_window_backdrop_before_gpu(void) {
 }
 
 int main(void) {
+    test_wayland_modifiers();
     test_wayland_pointer_leave();
     test_wayland_pointer_cursor();
     test_wayland_destroy_window_backdrop_before_gpu();
+    test_x11_modifiers();
     test_x11_pointer_leave();
     test_x11_right_click();
     test_x11_hotkey_repeat_detectable();

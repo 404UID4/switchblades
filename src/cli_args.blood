@@ -111,7 +111,7 @@ pub const CLI_USAGE: str = "usage: switchblade [flag...] [switchblade://...]
 
 agent control & headless daemon (zero windows, zero CUA):
   --headless-daemon            persistent offscreen Metal/D3D12/Vulkan daemon controlled over --socket
-  switchblade <op> ...         status, inspect, screenshot, mode, search, run, open, commands, toast, logs, quit
+  switchblade <op> ...         status, inspect, screenshot, mode, dial, search, run, open, commands, toast, logs, quit
   switchblade config <op> ...  list, get, set or reset settings (config --help)
   switchblade ai-model         get, set or reset the default AI command model (ai-model --help)
   switchblade ext <op> ...     new, install, remove, validate, list, icons, logs (ext --help)
@@ -129,7 +129,9 @@ proofs (synthetic data only):
   --headless-ticks N           render N 120 Hz frames before the capture (default 36)
   --headless-actions           open the Cmd-K actions menu
   --headless-actions-query T   open it and type T
-  --headless-card NAME         open a card over the first frame: ax, ax-windows, open-with,
+  --headless-card NAME         dial, dial-tool, dial-timer, dial-actions, dial-search, dial-practice
+                               (append a bundled theme ID such as -liquid, then optionally -dark),
+                               ax, ax-windows, open-with,
                                uninstall, uninstall-running, uninstall-cask, uninstall-zap, uninstall-empty, the Cmd-K hotkey recorder: hotkey, hotkey-hyper,
                                hotkey-error, the Set Alias editor: alias, alias-new,
                                alias-hover, alias-error, alias-deleted (demo), the
@@ -174,7 +176,7 @@ proofs (synthetic data only):
 diagnostics (print and exit):
   --explain QUERY              how QUERY ranks
   --motion-trace [NAME|all]    motion audits: popover_open, popover_close, mode_switch, scroll_down,
-                               pin_reorder, pin_drag, storage_scan
+                               pin_reorder, pin_drag, storage_scan, mouse_dial
   --bench, --bench-summon      benchmarks
   --bench-json                 deterministic benchmark metrics as JSON
   --bench-screens              per-screen interaction benchmark across all 31 views (--bench-screens-json)

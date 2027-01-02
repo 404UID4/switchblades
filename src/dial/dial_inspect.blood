@@ -1,0 +1,128 @@
+/// Dial hit targets, selection announcements and motion checks.
+namespace switchblade
+
+/// Announce a selection once, even when the pointer moves within the sector.
+priv fn dial_speak(mut d: DialSession, hint: str) -> str {
+    if hint == d.announced { return "" }
+    d.announced = hint.clone()
+    hint.clone()
+}
+
+priv fn dial_announcement(mut d: DialSession) -> str {
+    if !(d.g.phase is DialPhase.Wheel) { return "" }
+    if d.g.slot is .Some(i) && i < d.items.len() {
+        if d.g.action is .Some(a) && a < d.items[i].children.len() {
+            if d.announced == d.items[i].children[a].hint { return "" }
+            let hint = d.items[i].children[a].hint.clone()
+            return dial_speak(mut d, hint)
+        }
+        if d.announced == d.items[i].primary.hint { return "" }
+        let hint = d.items[i].primary.hint.clone()
+        return dial_speak(mut d, hint)
+    }
+    if d.practice { return dial_speak(mut d, "Practice. Actions are disabled. Escape returns to the launcher.") }
+    dial_speak(mut d, "Mouse Dial. Type to search, or use arrow keys to choose a tool.")
+}
+
+priv fn dial_inspect_rect(s: DialSector) -> ui.Rect {
+    let (x, y) = dial_point(s.start + 0.5 * s.span, (s.inner + s.edge) * 0.5)
+    let side = std.num.min(26.0, std.num.min(s.edge - s.inner, s.span * ui.motion.TAU * s.inner) - 5.0)
+    dial_rect(x + DIAL_CX, y + DIAL_CY, side, side)
+}
+
+priv fn ui_emit_dial(st: LauncherState, redact: bool, mut els: Vec<UiElement>) {
+    let m = st.dial.metrics()
+    let g = st.dial.g
+    if g.phase is DialPhase.Closing { return () }
+    if st.dial.practice {
+        els.push(UiElement { ref_id: "dial:practice", role: .SectionHeader, label: "Practice · Actions are disabled",
+            rect: dial_rect(DIAL_CX, 22.0, 210.0, 27.0) })
+    } else {
+        els.push(UiElement { ref_id: "dial:query", role: .SearchBox, label: "Search", value: ui_redacted_query(st, redact),
+            rect: dial_rect(DIAL_CX, DIAL_CY, m.hub * 1.5, m.hub * 0.7) })
+    }
+    for i: u64 in 0..st.dial.items.len() {
+        let item = st.dial.items[i]
+        if item.primary.title.is_empty() { continue }
+        let selected = g.slot == .Some(i)
+        els.push(UiElement { ref_id: "dial:slot:$i", role: .Button, selected: selected && !g.fan,
+            label: ui_redact_text(redact, item.primary.title), disabled: !item.primary.enabled(),
+            rect: dial_inspect_rect(dial_sector(st.dial.motion, m, i)) })
+        if selected && g.fan {
+            for j: u64 in 0..item.children.len() {
+                let choice = item.children[j]
+                if !choice.title.is_empty() {
+                    els.push(UiElement { ref_id: "dial:action:$j", role: .Button, selected: g.action == .Some(j),
+                        label: ui_redact_text(redact, choice.title), disabled: !choice.enabled(),
+                        rect: dial_action_rect(dial_fan(m, i, j), m).offset(DIAL_CX, DIAL_CY) })
+                }
+            }
+        }
+    }
+}
+
+/// Trace a sweep across the last and first slots, then open the fan and close the dial.
+priv fn ma_trace_dial() -> MotionTrace {
+    let st = ma_demo_state()
+    let vs = LauncherViewState.new()
+    dial_set_packs(mut st.dial, st.dial_config.skin, [])
+    st.dial.items = dial_items(st, false, MOTION_NOW_S)
+    let m = st.dial.metrics()
+    let g = DialGesture { phase: .Wheel }
+    let p = DialMotion {}
+    let report = MotionReport {
+        name: "mouse_dial", frames: 0, settle_ms: 0.0, settled: false,
+        max_step_pt: 0.0, max_shear_x_pt: 0.0, max_shear_y_pt: 0.0, max_drift_x_pt: 0.0,
+        reversals: 0, clip_violations: 0, exit_pop_alpha: 0.0,
+    }
+    let samples: Vec<MotionFrameSample> = []
+    for frame in 0u64..160 {
+        if frame == 18 { g.slot = .Some(7) }
+        if frame == 24 { g.slot = .Some(0) }
+        if frame == 29 { g.slot = .Some(1) }
+        if frame == 45 { g.fan = true; g.action = .Some(1) }
+        if frame == 72 { g.phase = .Closing }
+        let prev = p.opening.x
+        let edge = dial_sector(p, m, 1).edge
+        let t = MOTION_T0_NS + frame * 1000000000 / 120
+        let active = p.step(g, m, t, false)
+        st.dial.g = g
+        st.dial.motion = p.clone()
+        if frame == 72 { st.dial.close_ns = t }
+        provide { TextMeasure.Fixed } {
+            render_launcher(mut vs, st, FrameOptions { mode: .Root }, MOTION_NOW_S, t)
+        }
+        if frame == 71 && (vs.icons.len() < 8 || vs.buffers.strokes.len() < 11) {
+            report.issue(frame, "fan", "missing tool or action")
+        }
+        for icon in vs.icons {
+            let r = ma_rect4(icon.rect)
+            if r.x < 0.0 || r.y < 0.0 || r.right() > PANEL_W || r.bottom() > PANEL_H {
+                report.clip_violations += 1
+            }
+        }
+        let y = dial_sector(p, m, 1).edge
+        report.max_step_pt = std.num.max(report.max_step_pt, (y - edge).abs())
+        report.max_alpha_step = std.num.max(report.max_alpha_step, (p.opening.x - prev).abs())
+        let sum: f32 = 0.0
+        for i: u64 in 0..8 {
+            let sector = dial_sector(p, m, i)
+            sum += sector.span
+            if !(sector.span > 0.05 && sector.edge > sector.inner && sector.edge < m.fan_inner) {
+                report.issue(frame, "sector", "collapsed or overlapping")
+            }
+        }
+        if (sum - 1.0).abs() > 0.0001 { report.issue(frame, "turn", "sector gap") }
+        if frame == 71 && (p.opening.x < 0.99 || p.reveal.x < 0.99) { report.issue(frame, "fan", "did not open") }
+        let t_ms = frame.to_f32() * 1000.0 / 120.0
+        samples.push(MotionFrameSample { frame, t_ms, primary_y: y, content_alpha: p.opening.x, active,
+            shear_x_pt: 0.0, shear_y_pt: 0.0, drift_x_pt: 0.0, clip_violations: 0 })
+        report.frames = frame + 1
+        if frame >= 72 && !active {
+            report.settled = p.opening.x == 0.0 && p.reveal.x == 0.0
+            report.settle_ms = (frame - 72).to_f32() * 1000.0 / 120.0
+            break ()
+        }
+    }
+    MotionTrace { report, samples }
+}

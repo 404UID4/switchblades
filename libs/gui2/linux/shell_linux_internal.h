@@ -88,6 +88,7 @@ typedef struct LinuxShell {
     bool                 animating;
     uint64_t             shown_at_ns;
     SbFocusBlur          focus;
+    uint32_t             reported_mods; // UINT32_MAX until the first snapshot after keyboard focus.
 
     // Single-instance Unix daemon socket + thread-safe wake pipe
     int              daemon_fd;
@@ -165,6 +166,7 @@ typedef struct LinuxShell {
     uint8_t           xcb_xkb_event_base;
     uint8_t           xcb_randr_event_base;
     uint8_t           xcb_xkb_group;
+    bool              xcb_mods_focused;
     SbXcbKeyRepeat    xcb_rep;
     SbXcbKeyRepeat    xcb_hk_rep;
     uint8_t           xcb_hk_grab_kc;
@@ -219,12 +221,14 @@ void     sb_sh_wake(LinuxShell *s);
 // XKB keyboard translation, Compose, and XCB XKB extension helpers (shell_linux_xkb.c)
 uint32_t sb_sh_xkb_mods(struct xkb_state *st);
 uint32_t sb_sh_normalize_mods(uint32_t m);
+void     sb_sh_xkb_update_mods(LinuxShell *s, uint32_t held, uint32_t latched, uint32_t locked, uint32_t group);
 void     sb_sh_xkb_compose_init(LinuxShell *s);
 void     sb_sh_xkb_compose_reset(LinuxShell *s);
 void     sb_sh_push_xkb_key(LinuxShell *s, uint32_t kc_xkb, uint32_t override_mods, bool use_override, bool is_repeat);
 void     sb_sh_xkb_cleanup(LinuxShell *s);
 void     sb_sh_xcb_xkb_init(LinuxShell *s);
 void     sb_sh_xcb_xkb_reload(LinuxShell *s, bool force);
+void     sb_sh_xcb_xkb_focus_in(LinuxShell *s, const xcb_focus_in_event_t *ev);
 void     sb_sh_xcb_xkb_handle_event(LinuxShell *s, const xcb_generic_event_t *ev);
 
 // Single-instance daemon socket + CLI parsing (shell_linux_daemon.c)

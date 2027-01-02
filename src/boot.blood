@@ -687,6 +687,9 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             app_log(mut st.logs, "switchblade: ignored startup deep link: ${deep_link_error_text(err)}")
         }
     }
+    if options.demo && options.headless && options.proof_card.starts_with("dial") {
+        dial_proof(mut st, options.proof_card)
+    }
     LauncherViewState.settle_motion(mut vs)
     (st, vs)
 }

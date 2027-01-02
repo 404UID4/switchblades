@@ -1,0 +1,332 @@
+/// Replay actual panel events without opening a window or installing an input hook.
+namespace switchblade
+
+priv fn dial_fixture() -> LauncherState {
+    let st = test_launcher(.Root, true)
+    st.platform = .Linux
+    st.catalog.cmds = builtin_commands_for(st.platform)
+    st.overrides.hotkeys = [UserHotkey { key: cmd_slug(SystemAction.OpenMouseDial), mac_keycode: 2, mods: MOD_ALT, label: "⌥D" }]
+    st
+}
+
+priv fn dial_test_event(mut st: LauncherState, mut vs: LauncherViewState, kind: u32, a: i32, b: i32, mods: u32, ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let event = ui.HostEvent { kind, a, b, mods, t_ns: ns }
+    app_dispatch_event(mut st, mut vs, HostHandle { raw: 0 }, event, ns)
+}
+
+test "Mouse Dial has eight continuous sectors and three reachable actions in every theme pack" {
+    for pack in dial_builtin_packs() {
+        let m = pack.metrics
+        assert dial_valid(m)
+        assert !dial_valid(DialMetrics { inner: 120.0, ..m.clone() })
+        for i: u64 in 0..8 {
+            let p = DialMotion {}
+            let g = DialGesture { phase: .Wheel }
+            let turn = (i.to_f32() + 0.5) / 8.0
+            let (x, y) = dial_point(turn, 90.0)
+            g.point(p, m, x, y)
+            assert g.slot == .Some(i) && !g.fan
+            assert !p.step(g, m, 1, true)
+            let sum: f32 = 0.0
+            for j: u64 in 0..8 {
+                let s = dial_sector(p, m, j)
+                sum += s.span
+                assert s.span > 0.05 && s.edge > s.inner
+                assert dial_direction(p, s.start + s.span * 0.5) == j
+            }
+            assert (sum - 1.0).abs() < 0.0001
+            for a: u64 in 0..3 {
+                let fan = dial_fan(m, i, a)
+                let width = dial_action_width(fan, m)
+                let arc = fan.span * ui.motion.TAU * (fan.inner + fan.edge) * 0.5
+                assert width >= 42.0 && width + 2.0 * (m.gap + m.rim) + 7.0 <= arc
+                let (fx, fy) = dial_point(fan.start + fan.span * 0.5, (fan.inner + fan.edge) * 0.5)
+                g.point(p, m, fx, fy)
+                assert g.slot == .Some(i) && g.fan && g.action == .Some(a)
+                let pill = dial_action_rect(fan, m)
+                for px in [pill.x + 1.0, pill.right() - 1.0] {
+                    g.point(p, m, px, pill.y + pill.h * 0.5)
+                    assert g.action == .Some(a)
+                }
+            }
+            let (rx, ry) = dial_point(turn, m.fan_inner - 6.0)
+            g.point(p, m, rx, ry)
+            assert g.fan
+            g.point(p, m, x, y)
+            assert !g.fan && g.slot == .Some(i)
+            g.point(p, m, 0.0, 0.0)
+            assert g.slot is .None
+        }
+    }
+}
+
+test "A shortcut tap, initial hover, small motion and unmatched releases never run a tool" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+        assert st.dial.g.hold_mods == MOD_ALT
+        dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 2)
+        dial_test_event(mut st, mut vs, 3, 4610, 3050, 0, 3)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 4)
+        dial_test_event(mut st, mut vs, 5, 4560, 3040, 0, 5)
+        assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
+        assert st.dial.g.hold_mods == 0 && st.live.timers.items.len() == 0
+        // Shift can take ownership again while the wheel is focused.
+        dial_test_event(mut st, mut vs, 14, 0, 0, MOD_SHIFT, 6)
+        dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 7)
+        dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 8)
+        dial_test_event(mut st, mut vs, 3, 6464, 3504, 0, 9)
+        assert st.dial.g.slot is .None && st.dial.g.aim_x > 0.0
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 10)
+        assert !st.visible && st.live.timers.items.len() == 0
+    }
+}
+
+test "Holding the configured shortcut commits once on modifier release" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.visible = false
+        for t in [1u64, 2u64] { dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, t) }
+        assert st.visible && st.dial.g.hold_mods == MOD_ALT
+        dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT, 2)
+        dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 3)
+        dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 4)
+        assert st.dial.g.slot == .Some(6) && st.live.timers.items.len() == 0
+        dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT, 5)
+        assert st.dial.g.phase == DialPhase.Wheel
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 6)
+        assert st.dial.g.phase == DialPhase.Closing
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 7)
+        dial_update(mut st, mut vs, host, 500_000_000)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 600_000_000)
+        assert st.dial.g.phase == DialPhase.Closed && st.live.timers.items.len() == 1
+    }
+}
+
+test "Mouse Dial typing disarms a held press and a changed result never executes" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
+            for ch: u32 in "clipboard".chars() {
+                dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 110)
+            }
+            assert st.dial.query == "clipboard" && st.dial.g.hold_mods == 0
+            assert st.dial.items[0].primary.title == "Clipboard"
+            dial_test_event(mut st, mut vs, 14, 0, 0, 0, 120)
+            assert st.dial.g.phase == DialPhase.Wheel
+            dial_test_event(mut st, mut vs, 7, KEY_RETURN.to_i32(), 0, 0, 140)
+            assert st.dial.g.phase == DialPhase.Closing
+            st.rows.clear()
+            dial_update(mut st, mut vs, host, 500_000_000)
+            assert !st.visible && st.mode == ViewMode.Root
+        }
+    }
+}
+
+test "Mouse Dial cancellation, tap, action arc and label use the panel event path" {
+    provide { std.sys.Host, AppTest } {
+        for arc in [true, false] {
+            let host = HostHandle { raw: 0 }
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 100)
+            dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 102)
+            assert !st.visible && st.dial.g.phase == DialPhase.Closed
+            app_begin_event_batch(mut st)
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 120)
+            dial_test_event(mut st, mut vs, 14, 0, 0, 0, 130)
+            assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.slot is .None
+            dial_test_event(mut st, mut vs, 3, 6640, 2240, 0, 160)
+            assert st.dial.g.slot == .Some(0)
+            dial_test_event(mut st, mut vs, ui.EV_MOVE, 6960, 1376, 0, 170)
+            assert st.dial.g.action == .Some(1)
+            dial_update(mut st, mut vs, host, 171)
+            let m = st.dial.metrics()
+            let s = dial_fan(m, 0, 1)
+            let r = if arc { s.inner + DIAL_ACTION_BAND * 0.5 } else { s.edge + DIAL_ACTION_OFFSET }
+            let (dx, dy) = dial_point(s.start + s.span * 0.5, r)
+            let x = ((DIAL_CX + dx) * 16.0).to_i32()
+            let y = ((DIAL_CY + dy) * 16.0).to_i32()
+            dial_test_event(mut st, mut vs, ui.EV_DOWN, x, y, 0, 175)
+            dial_test_event(mut st, mut vs, ui.EV_UP, x, y, 0, 180)
+            dial_update(mut st, mut vs, host, 300_000_000)
+            assert st.mode == ViewMode.Clipboard && st.overlay.paste_deck.open
+            assert st.dial.g.phase == DialPhase.Closed
+        }
+    }
+}
+
+test "Stationary clicks need a visible target but a drag can sweep into the action band" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for radius in [95.0f32, 132.0] {
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            st.dial_config.skin = "chrome"
+            dial_open(mut st, mut vs, host, 1)
+            dial_update(mut st, mut vs, host, 2)
+            let (dx, dy) = dial_point(1.5 * DIAL_SLOT_WIDTH, radius)
+            let x = ((DIAL_CX + dx) * 16.0).to_i32()
+            let y = ((DIAL_CY + dy) * 16.0).to_i32()
+            dial_test_event(mut st, mut vs, ui.EV_MOVE, x, y, 0, 3)
+            assert st.dial.g.slot == .Some(1)
+            dial_test_event(mut st, mut vs, ui.EV_DOWN, x, y, 0, 4)
+            dial_update(mut st, mut vs, host, 5)
+            dial_test_event(mut st, mut vs, ui.EV_UP, x + 1, y, 0, 6)
+            if radius > 115.0 { assert !st.visible && st.dial.g.phase is DialPhase.Closed }
+            else { assert st.dial.g.phase is DialPhase.Closing && st.dial.g.slot == .Some(1) }
+        }
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        dial_open(mut st, mut vs, host, 7)
+        dial_update(mut st, mut vs, host, 8)
+        dial_test_event(mut st, mut vs, ui.EV_DOWN, 6640, 2240, 0, 9)
+        dial_test_event(mut st, mut vs, ui.EV_UP, 6960, 1376, 0, 10)
+        assert st.dial.g.phase is DialPhase.Closing && st.dial.g.slot == .Some(0) && st.dial.g.action == .Some(1)
+    }
+}
+
+test "Mouse Dial keyboard navigation, typing, blur and a late release each retain one owner" {
+    provide { std.sys.Host, AppTest } {
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 2)
+        assert st.dial.g.phase == DialPhase.Wheel
+        assert app_footer_announcement(mut st).contains("arrow keys")
+        assert app_footer_announcement(mut st).is_empty()
+        st.panel.reduced_motion = true
+        dial_update(mut st, mut vs, host, 150000000)
+        assert st.dirty && st.dial.g.phase == DialPhase.Wheel && st.dial.motion.opening.x == 1.0
+        dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 200000001)
+        dial_test_event(mut st, mut vs, 7, KEY_DOWN.to_i32(), 0, 0, 200000002)
+        dial_test_event(mut st, mut vs, 7, KEY_RIGHT.to_i32(), 0, 0, 200000003)
+        assert st.dial.g.slot == .Some(0) && st.dial.g.action == .Some(1)
+        assert app_footer_announcement(mut st).contains("Paste Deck")
+        dial_test_event(mut st, mut vs, 7, KEY_UP.to_i32(), 0, 0, 200000004)
+        assert !st.dial.g.fan && st.dial.g.action is .None
+        for ch: u32 in "paste deck".chars() { dial_test_event(mut st, mut vs, 8, 0, ch.to_i32(), 0, 200000005) }
+        assert st.query == "paste deck" && st.dial.g.slot is .None
+        dial_test_event(mut st, mut vs, 7, KEY_BACKSPACE.to_i32(), 0, 0, 200000006)
+        assert st.query == "paste dec" && st.dial.query == st.query
+        st.headless = false
+        st.panel.pending_show = false
+        dial_test_event(mut st, mut vs, 12, 0, 0, 0, 200000007)
+        dial_test_event(mut st, mut vs, 14, 0, 0, 0, 200000008)
+        assert !st.visible && st.dial.g.phase == DialPhase.Closed && st.live.timers.items.len() == 0
+    }
+}
+
+test "A late focus snapshot, crossing the panel boundary and changing chords cannot confirm a hold" {
+    for scenario in ["tap", "leave", "chord", "blur"] {
+        provide { std.sys.Host, AppTest } {
+            let st = dial_fixture()
+            let vs = LauncherViewState.new()
+            st.visible = false
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 1)
+            assert st.dial.g.awaiting_mods
+            if scenario != "tap" { dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT, 2) }
+            dial_test_event(mut st, mut vs, 3, 6000, 3680, 0, 3)
+            if scenario == "leave" { dial_test_event(mut st, mut vs, 3, -16, -16, 0, 4) }
+            dial_test_event(mut st, mut vs, 3, 4560, 3040, 0, 5)
+            if scenario == "chord" { dial_test_event(mut st, mut vs, 14, 0, 0, MOD_ALT | MOD_CTRL, 6) }
+            dial_test_event(mut st, mut vs, 14, 0, 0, 0, 7)
+            if scenario == "blur" { dial_test_event(mut st, mut vs, 12, 0, 0, 0, 8) }
+            dial_update(mut st, mut vs, HostHandle { raw: 0 }, 500_000_000)
+            assert st.dial.g.phase == DialPhase.Wheel && st.dial.g.hold_mods == 0
+            assert st.live.timers.items.len() == 0
+        }
+    }
+}
+
+test "Mouse Dial refuses a changed assignment and Escape interrupts the closing animation" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = dial_fixture()
+        let vs = LauncherViewState.new()
+        for escape in [true, false] {
+            app_begin_event_batch(mut st)
+            dial_test_event(mut st, mut vs, 11, HOTKEY_CUSTOM_BASE.to_i32(), 0, 0, 10)
+            dial_update(mut st, mut vs, host, 11)
+            dial_test_event(mut st, mut vs, 4, 6640, 2240, 0, 12)
+            dial_test_event(mut st, mut vs, 5, 6640, 2240, 0, 15)
+            assert st.dial.g.phase == DialPhase.Closing
+            if escape {
+                dial_test_event(mut st, mut vs, 7, KEY_ESCAPE.to_i32(), 0, 0, 20)
+            } else {
+                dial_assign(mut st.dial_config, 0, 0, "cmd:does_not_exist")
+            }
+            dial_update(mut st, mut vs, host, 400_000_000)
+            assert !st.visible && st.dial.g.phase == DialPhase.Closed && st.mode == ViewMode.Root
+        }
+    }
+}
+
+test "Mouse Dial inherits the launcher palette and keeps each pack's appearance" {
+    let packs = dial_builtin_packs()
+    for mode in [Theme.Light, Theme.Dark] {
+        for preset in [AccentPreset.Sapphire, AccentPreset.Copper, AccentPreset.Teal, AccentPreset.Monochrome] {
+            let th = Palette { mode, accent: preset }
+            let arc = dial_skin(packs[0], th)
+            assert arc.hub.srgb_u32() == th.surface_row(.Base, .Rest).srgb
+            if mode == Theme.Light {
+                assert arc.tile.srgb_u32() == th.surface_row(.Raised, .Rest).srgb
+            } else {
+                assert arc.tile.luminance() > arc.hub.luminance() + 0.02
+            }
+            assert arc.ink.srgb_u32() == th.ink_row(.Text, .Rest).srgb
+            assert arc.accent.srgb_u32() == th.ink_row(.Accent, .Rest).srgb
+            for pack in packs {
+                if pack.id == "disc" {
+                    assert dial_skin(pack, th).hub.srgb_u32() == Theme.Dark.surface_row(.Base, .Rest).srgb
+                } else if pack.id == "frost" || pack.id == "chrome" {
+                    assert dial_skin(pack, th).hub.srgb_u32() == Theme.Light.surface_row(.Base, .Rest).srgb
+                }
+            }
+        }
+    }
+}
+
+test "Mouse Dial partial theme overrides take precedence over pack colors" {
+    let th = Palette { mode: .Dark }
+    let accent = ThemeRgba { r: 82, g: 37, b: 121 }
+    let selection = ThemeRgba { r: 29, g: 58, b: 90, a: 220, has_alpha: true }
+    let face = ThemeRgba { r: 44, g: 52, b: 61 }
+    th.custom.set(.Accent, accent)
+    let packs = dial_builtin_packs()
+    for pack in packs {
+        if pack.colors.selected == "accent" { assert dial_skin(pack, th).selected == accent }
+    }
+    th.custom.set(.Selection, selection)
+    th.custom.set(.SurfaceElevated, face)
+    for kind in packs {
+        let skin = dial_skin(kind, th)
+        assert skin.selected == selection && skin.accent == accent
+        if kind.colors.tile != "hub" { assert skin.tile == face }
+        assert skin.hub == dial_skin(kind, Palette { mode: .Dark }).hub
+    }
+}
+
+test "Mouse Dial skins meet text contrast and motion retargeting bounds" {
+    for appearance in [Theme.Light, Theme.Dark] {
+        for kind in dial_builtin_packs() {
+            let skin = dial_skin(kind, Palette { mode: appearance })
+            assert (skin.m.glow > 0.0) == (kind.id == "prism")
+            for (ink, bg) in [(skin.ink, skin.hub), (skin.inverse, skin.selected), (skin.quiet, skin.hub)] {
+                let a = ink.luminance() + 0.05
+                let b = bg.luminance() + 0.05
+                assert std.num.max(a, b) >= 4.5 * std.num.min(a, b)
+            }
+        }
+    }
+    let trace = ma_trace_dial()
+    assert motion_report_passes(trace.report)
+    assert trace.report.max_step_pt > 0.5 && trace.report.max_step_pt < 12.0
+}
