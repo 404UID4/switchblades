@@ -1,22 +1,6 @@
 [
   { "id": "arc", "name": "Arc" },
   {
-    "id": "orbit", "name": "Orbit",
-    "metrics": {
-      "shape": "circles", "hub": 50, "inner": 62, "raised": 126, "fan_inner": 135, "fan_edge": 171,
-      "span": 50, "corner": 14, "icon": 24, "open_s": 0.19, "select_s": 0.10, "close_s": 0.11
-    },
-    "colors": { "tile": "hub", "accent": "#6558DE", "selected": "accent" }
-  },
-  {
-    "id": "tiles", "name": "Tiles",
-    "metrics": {
-      "shape": "tiles", "hub": 51, "inner": 68, "edge": 116, "raised": 126, "fan_inner": 138, "fan_edge": 174,
-      "span": 48, "icon": 27, "open_s": 0.22, "close_s": 0.13
-    },
-    "tiles": ["#5362CC", "#197FB5", "#C63C66", "#C17920", "#297BCD", "#047E71", "#C24E32", "#804AC2"]
-  },
-  {
     "id": "disc", "name": "Disc", "mode": "dark",
     "metrics": {
       "shape": "disc", "hub": 47, "inner": 52, "edge": 127, "raised": 127, "fan_inner": 133, "fan_edge": 170,

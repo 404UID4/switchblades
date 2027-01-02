@@ -244,9 +244,12 @@ test "Mouse Dial inherits the launcher palette and keeps each pack's appearance"
             }
             assert arc.ink.srgb_u32() == th.ink_row(.Text, .Rest).srgb
             assert arc.accent.srgb_u32() == th.ink_row(.Accent, .Rest).srgb
-            assert dial_skin(packs[3], th).hub.srgb_u32() == Theme.Dark.surface_row(.Base, .Rest).srgb
-            for i: u64 in 4..6 {
-                assert dial_skin(packs[i], th).hub.srgb_u32() == Theme.Light.surface_row(.Base, .Rest).srgb
+            for pack in packs {
+                if pack.id == "disc" {
+                    assert dial_skin(pack, th).hub.srgb_u32() == Theme.Dark.surface_row(.Base, .Rest).srgb
+                } else if pack.id == "frost" || pack.id == "chrome" {
+                    assert dial_skin(pack, th).hub.srgb_u32() == Theme.Light.surface_row(.Base, .Rest).srgb
+                }
             }
         }
     }
@@ -259,7 +262,9 @@ test "Mouse Dial partial theme overrides take precedence over pack colors" {
     let face = ThemeRgba { r: 44, g: 52, b: 61 }
     th.custom.set(.Accent, accent)
     let packs = dial_builtin_packs()
-    assert dial_skin(packs[1], th).selected == accent
+    for pack in packs {
+        if pack.colors.selected == "accent" { assert dial_skin(pack, th).selected == accent }
+    }
     th.custom.set(.Selection, selection)
     th.custom.set(.SurfaceElevated, face)
     for kind in packs {

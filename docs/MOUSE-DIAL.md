@@ -2,7 +2,7 @@
 
 Run **Open Mouse Dial** or `switchblade ctl dial` to see eight shortcuts in the launcher. Press **F1** to practice a selection without running it.
 
-[Watch Windows → Maximize](images/mouse-dial/mouse-dial.mp4?raw=true) · [Browse nine themes](#theme-packs) · [Add a theme](#add-a-theme)
+[Watch Windows → Maximize](images/mouse-dial/mouse-dial.mp4?raw=true) · [Browse seven themes](#theme-packs) · [Add a theme](#add-a-theme)
 
 ## Hold a shortcut
 
@@ -31,13 +31,11 @@ Your theme and shortcuts live in [`mouse-launcher.tsv`](SYNC.md). Copy that file
 
 ## Theme packs
 
-Arc is the default. Disc stays dark, Frost and Chrome stay light, and the other packs follow the system appearance. All nine packs respect [theme overrides](THEMES.md) and reduced motion. These examples show **Windows → Maximize**.
+Arc is the default and the fallback when a saved theme is unavailable. Disc stays dark, Frost and Chrome stay light, and the other packs follow the system appearance. All packs respect [theme overrides](THEMES.md) and reduced motion. These examples show **Windows → Maximize**.
 
 | Pack | Light background | Dark background |
 | --- | :---: | :---: |
 | **Arc**<br>Rounded wedges (default) | ![Arc, dark Windows wedge on light](images/mouse-dial/arc-light.webp) | ![Arc, light Windows wedge on dark](images/mouse-dial/arc-dark.webp) |
-| **Orbit**<br>Circular buttons | ![Orbit, violet Windows button on light](images/mouse-dial/orbit-light.webp) | ![Orbit, violet Windows button on dark](images/mouse-dial/orbit-dark.webp) |
-| **Tiles**<br>Color-coded shortcuts | ![Tiles, dark selection ring on light](images/mouse-dial/tiles-light.webp) | ![Tiles, light selection ring on dark](images/mouse-dial/tiles-dark.webp) |
 | **Disc**<br>Labeled sectors | ![Disc, mint selection on light](images/mouse-dial/disc-light.webp) | ![Disc, mint selection on dark](images/mouse-dial/disc-dark.webp) |
 | **Frost**<br>Translucent ring | ![Frost, blue selection on light](images/mouse-dial/frost-light.webp) | ![Frost, blue selection on dark](images/mouse-dial/frost-dark.webp) |
 | **Chrome**<br>Graduated bezel | ![Chrome, copper pointer on light](images/mouse-dial/chrome-light.webp) | ![Chrome, copper pointer on dark](images/mouse-dial/chrome-dark.webp) |

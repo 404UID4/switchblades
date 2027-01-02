@@ -147,7 +147,7 @@ test "Mouse Dial changes theme, reorders slots and assigns a search result witho
         let host = HostHandle { raw: 0 }
         dial_open(mut st, mut vs, host, 100)
         dial_test_event(mut st, mut vs, 7, KEY_PAGEDOWN.to_i32(), 0, 0, 101)
-        assert st.dial_config.skin == "orbit"
+        assert st.dial_config.skin == "disc"
         dial_test_event(mut st, mut vs, 7, KEY_PAGEUP.to_i32(), 0, 0, 102)
         assert st.dial_config.skin == "arc"
         dial_test_event(mut st, mut vs, 7, KEY_TAB.to_i32(), 0, 0, 103)

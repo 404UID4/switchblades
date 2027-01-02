@@ -27,7 +27,7 @@ test "Mouse Dial settings round-trip reordered groups and escaped catalog keys" 
 
 test "Mouse Dial saves each theme pack under a stable ID" {
     let packs = dial_builtin_packs()
-    let ids: [str; 9] = ["arc", "orbit", "tiles", "disc", "frost", "chrome", "outline", "prism", "liquid"]
+    let ids: [str; 7] = ["arc", "disc", "frost", "chrome", "outline", "prism", "liquid"]
     assert packs.len() == ids.len()
     for i: u64 in 0..packs.len() {
         let id = ids[i]
@@ -172,7 +172,7 @@ test "Mouse Dial loads local packs and preserves an unavailable selection" {
         """
     let d = DialSession {}
     dial_set_packs(mut d, "lagoon", dial_packs(std.bytes.of_str(data).view_of()))
-    assert d.packs.len() == 10 && d.packs[0].name == "Ink"
+    assert d.packs.len() == dial_builtin_packs().len() + 1 && d.packs[0].name == "Ink"
     assert d.metrics().shape is DialShape.Liquid && d.metrics().icon == 21.0
     assert dial_skin(d.packs[d.pack_index], Palette { mode: .Dark }).ink.srgb_u32() == 0xcceeff
     let cfg = dial_decode("$DIAL_CONFIG_HEADER\nskin\tlagoon\n")
